@@ -6,8 +6,8 @@ use super::github_inspect::{
     added_capabilities, classify_pe32_file, discover_archive_candidates, find_unpacked_repo_root,
     is_safe_subpath, is_valid_commit_sha, is_valid_git_path, is_valid_github_owner,
     is_valid_github_repo, parse_git_smart_http_refs, parse_github_repo_input,
-    scan_dir_capabilities_and_hash, CapabilityFlag, GithubInspectReport, PeDllClassification,
-    GITHUB_TREE_MAX_DEPTH,
+    scan_dir_capabilities_and_hash, verified_legacy_files, CapabilityFlag, GithubInspectReport,
+    PeDllClassification, GITHUB_TREE_MAX_DEPTH,
 };
 use super::windower::install_windower_plugin_with_opts;
 use super::windower_scripts::{toggle_windower_autoload, windower_init_loads_item};
@@ -18,10 +18,11 @@ use crate::http::{
 };
 use crate::installer::extract_zip_archive;
 use crate::tool_updates::{find_case_insensitive_dir, find_case_insensitive_file};
+use crate::util::addons::{Previous, marker_present, protected_merge};
 use crate::util::{
-    canonicalize_with_tail_no_symlink, copy_file_atomic_retry, copy_tree_with, is_real_dir,
-    is_real_file, reject_if_symlink, reject_symlinks_in_tree, sha256_file_hex, unix_now_secs,
-    write_private_atomic, ScratchDir, TreeCopyAction, TreeCopyOpts,
+    canonicalize_with_tail_no_symlink, case_conflict, is_real_dir, is_real_file, move_new_file,
+    join_case_insensitive, reject_if_symlink, replace_verified, sha256_file_hex, unix_now_secs,
+    write_private_atomic, ScratchDir,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -273,35 +274,36 @@ fn resolve_confined_subpath(repo_root: &Path, subpath: &str) -> Result<PathBuf, 
 
 /// Copy a GitHub addon tree using the exact same dotfile, max-depth, symlink, and `data/`
 /// filters enforced by `scan_dir_capabilities_and_hash` so no unscanned file is ever written.
-pub(super) fn copy_github_addon_tree(src: &Path, dst: &Path, skip_top_data: bool) -> std::io::Result<()> {
-    let opts = TreeCopyOpts {
-        max_depth: GITHUB_TREE_MAX_DEPTH,
-        case_insensitive_dest: true,
-        atomic_files: true,
-        reject_src_symlinks: true,
-        reject_dst_symlinks: true,
-        ignore_io_errors: false,
-    };
-    reject_if_symlink(src)?;
-    copy_tree_with(src, dst, &opts, |rel, dst_path, is_dir| {
-        let leaf = rel.last().map(String::as_str).unwrap_or("");
-        if leaf.starts_with('.') {
-            return TreeCopyAction::Skip;
+pub(super) fn copy_github_addon_tree(
+    src: &Path,
+    dst: &Path,
+    skip_top_data: bool,
+    scope: &str,
+    installed_hash: &str,
+) -> std::io::Result<()> {
+    let mut previous = None;
+    if installed_hash.len() == 64 && is_real_dir(dst) && !marker_present(dst) {
+        previous = verified_legacy_files(dst, skip_top_data, installed_hash)?;
+        // An initial install may have included packaged data before the player had a data folder.
+        if previous.is_none() && skip_top_data {
+            previous = verified_legacy_files(dst, false, installed_hash)?;
         }
-        if skip_top_data && rel.len() == 1 && is_dir && leaf == "data" {
-            return TreeCopyAction::Skip;
-        }
-        if !is_dir && leaf == "settings.xml" && fs::symlink_metadata(dst_path).is_ok() {
-            return TreeCopyAction::Skip;
-        }
-        TreeCopyAction::Copy
-    })
+    }
+    let report = protected_merge(src, dst, scope, previous.map(Previous::Verified), |rel| {
+        rel.iter().count() <= GITHUB_TREE_MAX_DEPTH + 1
+            && !rel.iter().any(|part| part.to_string_lossy().starts_with('.'))
+            && !(skip_top_data && rel.iter().next().is_some_and(|s| s.eq_ignore_ascii_case("data")))
+    })?;
+    if let Some(path) = report.preserved {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("Kept local addon. Review '{}' before updating.", path.display()),
+        ));
+    }
+    Ok(())
 }
 
-fn should_skip_top_data_for_addon(tool_dir: &Path, tool: HookManagerTool, name: &str) -> bool {
-    if tool != HookManagerTool::Windower4 {
-        return false;
-    }
+fn should_skip_top_data_for_addon(tool_dir: &Path, name: &str) -> bool {
     find_case_insensitive_dir(tool_dir, "addons")
         .and_then(|ad| find_case_insensitive_dir(&ad, name))
         .and_then(|d| find_case_insensitive_dir(&d, "data"))
@@ -314,51 +316,86 @@ enum CopyEnableMode {
     Enable { windower_prefer_init_txt: bool },
 }
 
+// Approval of a new release does not authorize replacing a different local build.
+fn install_ashita_plugin(
+    src: &Path,
+    dir: &Path,
+    dst: &Path,
+    previous: &str,
+    incoming: &str,
+) -> std::io::Result<()> {
+    use std::io;
+    reject_if_symlink(dst)?;
+    if case_conflict(dir)? || case_conflict(dst)? {
+        return Err(io::Error::other("Ambiguous plugin path"));
+    }
+    let exists = dst.try_exists()?;
+    if exists {
+        let metadata = fs::symlink_metadata(dst)?;
+        if !metadata.is_file() {
+            return Err(io::Error::other("Invalid plugin file"));
+        }
+        let current = sha256_file_hex(dst)?;
+        if current == incoming {
+            return Ok(());
+        }
+        if current != previous || metadata.permissions().readonly() {
+            return Err(io::Error::other("Local plugin changed or is read-only"));
+        }
+    } else if !previous.is_empty() {
+        return Err(io::Error::other("Previously installed plugin was removed"));
+    }
+    let stage = ScratchDir::new_in(dir, ".crystal-plugin")?;
+    let temp = stage.path().join("new");
+    fs::copy(src, &temp)?;
+    if exists {
+        replace_verified(dir, &temp, dst, || Ok(sha256_file_hex(dst)? == previous))
+    } else {
+        move_new_file(&temp, dst)
+    }
+}
+
 fn copy_candidate_into_tool(
     tool_dir: &Path,
     ashita_ini: &str,
-    tool: HookManagerTool,
-    kind: HookItemKind,
-    name: &str,
+    item: &TrackedGithubItem,
     src_path: &Path,
     enable_mode: CopyEnableMode,
 ) -> Result<(Vec<CapabilityFlag>, String), String> {
+    let (tool, kind, name) = (item.tool, item.kind, item.name.as_str());
     if !is_real_dir(tool_dir) || !is_safe_hook_item_name(name) {
         return Err("Invalid target folder or item name.".into());
     }
-    let prefer_init = matches!(
-        enable_mode,
-        CopyEnableMode::Enable {
-            windower_prefer_init_txt: true
-        }
-    );
     match (tool, kind) {
         (_, HookItemKind::Addon) => {
             if !is_real_dir(src_path) {
                 return Err(format!("Addon folder '{name}' was not found in archive."));
             }
-            if tool == HookManagerTool::Windower4
-                && find_case_insensitive_dir(tool_dir, "plugins")
-                    .and_then(|d| find_case_insensitive_file(&d, "LuaCore.dll"))
-                    .is_none()
-            {
-                let _ = install_windower_plugin_with_opts(tool_dir, "LuaCore", prefer_init);
-            }
-            let dst_addons = find_case_insensitive_dir(tool_dir, "addons").unwrap_or_else(|| tool_dir.join("addons"));
+            let dst_addons = join_case_insensitive(tool_dir, "addons".as_ref());
             reject_if_symlink(&dst_addons).map_err(|_| "Refused symbolic link for addons dir.".to_string())?;
             fs::create_dir_all(&dst_addons).map_err(|e| format!("Create addons dir failed: {e}"))?;
-            let dst_dir = find_case_insensitive_dir(&dst_addons, name).unwrap_or_else(|| dst_addons.join(name));
-            let skip_top_data = tool == HookManagerTool::Windower4
-                && find_case_insensitive_dir(&dst_dir, "data").is_some();
+            let dst_dir = join_case_insensitive(&dst_addons, name.as_ref());
+            let skip_top_data = find_case_insensitive_dir(&dst_dir, "data").is_some();
             let (caps, hash) = scan_dir_capabilities_and_hash(src_path, skip_top_data);
-            copy_github_addon_tree(src_path, &dst_dir, skip_top_data)
-                .map_err(|e| format!("Install {} addon '{name}' failed: {e}", tool.label()))?;
+            let scope = format!(
+                "github:{}:{}:{}",
+                item.repo_slug().to_ascii_lowercase(), item.branch, item.subpath
+            );
+            copy_github_addon_tree(src_path, &dst_dir, skip_top_data, &scope, &item.installed_content_hash)
+                .map_err(|e| e.to_string())?;
             if let CopyEnableMode::Enable {
                 windower_prefer_init_txt,
             } = enable_mode
             {
                 match tool {
                     HookManagerTool::Windower4 => {
+                        if find_case_insensitive_dir(tool_dir, "plugins")
+                            .and_then(|d| find_case_insensitive_file(&d, "LuaCore.dll"))
+                            .is_none()
+                        {
+                            install_windower_plugin_with_opts(tool_dir, "LuaCore", windower_prefer_init_txt)
+                                .map_err(|e| format!("Copied '{name}' but LuaCore is not ready. Autoload was left unchanged. {e}"))?;
+                        }
                         if !windower_prefer_init_txt
                             && !windower_init_loads_item(tool_dir, HookItemKind::Addon, name)
                         {
@@ -389,8 +426,8 @@ fn copy_candidate_into_tool(
             fs::create_dir_all(&dst_dir).map_err(|e| format!("Create {folder} dir failed: {e}"))?;
             let fname = format!("{name}.dll");
             let dst = find_case_insensitive_file(&dst_dir, &fname).unwrap_or_else(|| dst_dir.join(&fname));
-            copy_file_atomic_retry(src_path, &dst)
-                .map_err(|e| format!("Install '{fname}' failed: {e}"))?;
+            install_ashita_plugin(src_path, &dst_dir, &dst, &item.installed_content_hash, &hash)
+                .map_err(|_| format!("Could not install '{fname}'. Check for a local change or a read-only file."))?;
             if matches!(enable_mode, CopyEnableMode::Enable { .. }) {
                 toggle_ashita_item(tool_dir, ashita_ini, kind, name, true)?;
             }
@@ -438,19 +475,7 @@ pub fn install_github_item_with_opts(
 
     let repo_root = find_unpacked_repo_root(&unpacked);
     let src_path = resolve_confined_subpath(&repo_root, &req.subpath)?;
-    let (caps, content_hash) = copy_candidate_into_tool(
-        tool_dir,
-        ashita_ini,
-        req.tool,
-        req.kind,
-        &req.name,
-        &src_path,
-        CopyEnableMode::Enable {
-            windower_prefer_init_txt,
-        },
-    )?;
-
-    Ok(TrackedGithubItem {
+    let mut item = TrackedGithubItem {
         tool: req.tool,
         kind: req.kind,
         name: req.name.clone(),
@@ -459,12 +484,42 @@ pub fn install_github_item_with_opts(
         branch: req.branch.clone(),
         subpath: req.subpath.clone(),
         installed_sha: req.commit_sha.to_ascii_lowercase(),
-        installed_content_hash: content_hash,
-        approved_capabilities: caps,
+        installed_content_hash: String::new(),
+        approved_capabilities: Vec::new(),
         latest_remote_sha: None,
         pending_capability_review: Vec::new(),
         last_checked_unix: unix_now_secs(),
-    })
+    };
+    (item.approved_capabilities, item.installed_content_hash) = copy_candidate_into_tool(
+        tool_dir,
+        ashita_ini,
+        &item,
+        &src_path,
+        CopyEnableMode::Enable { windower_prefer_init_txt },
+    )?;
+    Ok(item)
+}
+
+// Pasted tree URLs may include a folder after the branch. A tracked
+// install already has the exact branch name and must never drop a suffix.
+pub(super) fn tracked_branch_sha(
+    branch: &str,
+    (resolved, sha): (String, String),
+) -> Result<String, String> {
+    if !branch.is_empty() && branch != "HEAD" && resolved != branch {
+        return Err(format!(
+            "Tracked branch '{branch}' was not found in this repository."
+        ));
+    }
+    Ok(sha)
+}
+
+fn tracked_head(item: &TrackedGithubItem) -> Result<String, String> {
+    let branch = (!item.branch.is_empty() && item.branch != "HEAD").then_some(item.branch.as_str());
+    tracked_branch_sha(
+        &item.branch,
+        fetch_github_head_sha(&item.owner, &item.repo, branch)?,
+    )
 }
 
 /// Outcome of checking remote HEAD SHAs across all tracked GitHub addons (deduped by repo+branch).
@@ -485,10 +540,7 @@ pub fn check_tracked_github_updates(items: &[TrackedGithubItem]) -> GithubUpdate
 
     for it in &mut out {
         let key = (it.owner.to_ascii_lowercase(), it.repo.to_ascii_lowercase(), it.branch.clone());
-        let res = repo_cache.entry(key).or_insert_with(|| {
-            let br_opt = (!it.branch.is_empty() && it.branch != "HEAD").then_some(it.branch.as_str());
-            fetch_github_head_sha(&it.owner, &it.repo, br_opt).map(|(_, sha)| sha)
-        });
+        let res = repo_cache.entry(key).or_insert_with(|| tracked_head(it));
         match res {
             Ok(remote_sha) => {
                 it.last_checked_unix = now;
@@ -543,7 +595,7 @@ pub(super) fn apply_unpacked_github_update(
             if !is_real_dir(&src_path) {
                 return Err(format!("Path '{}' no longer exists in {}.", item.subpath, item.repo_slug()));
             }
-            let skip_top_data = should_skip_top_data_for_addon(tool_dir, item.tool, &item.name);
+            let skip_top_data = should_skip_top_data_for_addon(tool_dir, &item.name);
             scan_dir_capabilities_and_hash(&src_path, skip_top_data)
         }
         HookItemKind::Plugin | HookItemKind::PolPlugin => {
@@ -593,9 +645,7 @@ pub(super) fn apply_unpacked_github_update(
     let _ = copy_candidate_into_tool(
         tool_dir,
         ashita_ini,
-        item.tool,
-        item.kind,
-        &item.name,
+        item,
         &src_path,
         CopyEnableMode::Skip,
     )?;
@@ -627,10 +677,7 @@ pub fn update_tracked_github_item(
     }
     let target_sha = match item.latest_remote_sha.as_deref().filter(|s| is_valid_commit_sha(s)) {
         Some(sha) => sha.to_ascii_lowercase(),
-        None => {
-            let br_opt = (!item.branch.is_empty() && item.branch != "HEAD").then_some(item.branch.as_str());
-            fetch_github_head_sha(&item.owner, &item.repo, br_opt)?.1
-        }
+        None => tracked_head(item)?,
     };
     if target_sha.eq_ignore_ascii_case(&item.installed_sha) {
         let mut clean = item.clone();
@@ -663,46 +710,65 @@ pub fn uninstall_ashita_item(
     if kind == HookItemKind::Plugin && name.eq_ignore_ascii_case("addons") {
         return Err("Cannot uninstall Ashita's core addons plugin.".into());
     }
-    let _ = toggle_ashita_item(ashita_dir, ashita_ini, kind, name, false);
-    let canon_root = canonicalize_with_tail_no_symlink(ashita_dir)?;
-    match kind {
-        HookItemKind::Plugin | HookItemKind::PolPlugin => {
-            let folder = if kind == HookItemKind::PolPlugin { "polplugins" } else { "plugins" };
-            if let Some(pdir) = find_case_insensitive_dir(ashita_dir, folder)
-                && let Some(dll) = find_case_insensitive_file(&pdir, &format!("{name}.dll"))
-            {
-                let (canon_pdir, canon_dll) = (
-                    canonicalize_with_tail_no_symlink(&pdir)?,
-                    canonicalize_with_tail_no_symlink(&dll)?,
-                );
-                if !canon_pdir.starts_with(&canon_root)
-                    || canon_pdir == canon_root
-                    || !canon_dll.starts_with(&canon_pdir)
-                    || !is_real_dir(&pdir)
-                    || !is_real_file(&dll)
-                {
-                    return Err("Refused unconfined plugin path.".into());
-                }
-                fs::remove_file(&dll).map_err(|e| format!("Remove '{name}.dll' failed: {e}"))?;
-            }
-        }
-        HookItemKind::Addon => {
-            if let Some(adir) = find_case_insensitive_dir(ashita_dir, "addons")
-                && let Some(target) = find_case_insensitive_dir(&adir, name)
-            {
-                let (canon_adir, canon_target) =
-                    (canonicalize_with_tail_no_symlink(&adir)?, canonicalize_with_tail_no_symlink(&target)?);
-                if !canon_adir.starts_with(&canon_root)
-                    || !canon_target.starts_with(&canon_adir)
-                    || canon_target == canon_adir
-                    || !is_real_dir(&target)
-                {
-                    return Err("Refused unconfined addon folder.".into());
-                }
-                reject_symlinks_in_tree(&target).map_err(|_| format!("Refused symbolic link inside '{name}'."))?;
-                fs::remove_dir_all(&target).map_err(|e| format!("Remove '{name}' failed: {e}"))?;
-            }
-        }
-    }
-    Ok(())
+    super::uninstall_hook_item(ashita_dir, kind, name, || {
+        toggle_ashita_item(ashita_dir, ashita_ini, kind, name, false)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn windower_github_install_does_not_enable_an_addon_without_luacore() {
+    let root = crate::util::TestDir::new("gh-windower-dependency");
+    let tool = root.join("Windower");
+    let src = root.join("Sample");
+    fs::create_dir_all(tool.join("updates")).unwrap();
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("Sample.lua"), "-- local fixture").unwrap();
+    // A cached, incomplete catalog makes this an entirely offline install failure.
+    fs::write(
+        tool.join("updates/manifest.xml"),
+        "<hook><version>1</version></hook>",
+    )
+    .unwrap();
+    let path = tool.join("settings.xml");
+    let settings = "<settings><autoload/><profile name=\"Local\"/></settings>";
+    fs::write(&path, settings).unwrap();
+    let item = TrackedGithubItem {
+        tool: HookManagerTool::Windower4,
+        kind: HookItemKind::Addon,
+        name: "Sample".into(),
+        owner: "Author".into(),
+        repo: "Sample".into(),
+        branch: "main".into(),
+        subpath: String::new(),
+        installed_sha: "1".repeat(40),
+        installed_content_hash: String::new(),
+        approved_capabilities: Vec::new(),
+        latest_remote_sha: None,
+        pending_capability_review: Vec::new(),
+        last_checked_unix: 0,
+    };
+    let install = || {
+        copy_candidate_into_tool(
+            &tool,
+            "",
+            &item,
+            &src,
+            CopyEnableMode::Enable {
+                windower_prefer_init_txt: false,
+            },
+        )
+    };
+    let result = install();
+    assert_eq!(fs::read_to_string(&path).unwrap(), settings);
+    assert!(result.unwrap_err().contains("LuaCore"));
+    assert!(!tool.join("settings.xml.crystal-orig").exists());
+    // A retry with the dependency present should finish without duplicating the addon.
+    fs::create_dir_all(tool.join("plugins")).unwrap();
+    fs::write(tool.join("plugins/LuaCore.dll"), b"fixture").unwrap();
+    install().unwrap();
+    let xml = fs::read_to_string(path).unwrap();
+    assert_eq!(xml.matches("<plugin>LuaCore</plugin>").count(), 1);
+    assert_eq!(xml.matches("<addon>Sample</addon>").count(), 1);
+    assert!(xml.contains("<profile name=\"Local\"/>"));
 }

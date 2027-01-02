@@ -23,7 +23,6 @@ use crystal_core::{
     format_pad_mask_for_family, is_japanese, phrase, t, AppSnapshot, BindingStatus, EngineAction,
     HotkeyAction, PadBinding,
 };
-use crystal_ipc::{EcoMode, EcoPolicy};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use windows::render_windows_pane;
@@ -114,11 +113,9 @@ pub fn render_features_page(
         .first()
         .map(|b| fmt::last_backup(&b.timestamp))
         .unwrap_or_else(|| t("No backups yet").into());
-    let eco_count = snap.accounts.iter().filter(|a| !matches!(a.eco, EcoMode::Full)).count();
-    let clients_sub = fmt::clients_eco_summary(
-        eco_count,
+    let clients_sub = crate::settings_page::clients_summary(
+        snap.accounts.iter().map(|a| a.eco),
         snap.settings.eco_policy.foreground_fps_cap,
-        EcoPolicy::peek_label(snap.settings.eco_policy.zero_gpu_peek_x10),
     );
     let hm = &snap.hook_manager;
     let w_enabled = addons_order::count_active_hook_items(&hm.windower_items);

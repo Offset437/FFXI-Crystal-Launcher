@@ -148,6 +148,22 @@ pub fn monitor_for_point(monitors: &[MonitorInfo], x: i32, y: i32) -> Option<&Mo
         })
 }
 
+/// Convert the saved logical window size for the same Wayland monitor at preview and launch.
+pub(crate) fn physical_window_size(
+    monitors: &[MonitorInfo],
+    origin: Option<(i32, i32)>,
+    (w, h): (u32, u32),
+) -> (u32, u32) {
+    let (x, y) = origin.unwrap_or_default();
+    monitor_for_point(
+        monitors,
+        x.saturating_add(w as i32 / 2),
+        y.saturating_add(h as i32 / 2),
+    )
+    .filter(|mon| mon.scale_percent != 100)
+    .map_or((w, h), |mon| mon.scale_to_physical(w as i32, h as i32))
+}
+
 /// Active resize handle edge on the Multi-Monitor Layout Canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeEdge {

@@ -3,17 +3,19 @@ use crate::widgets::{is_bidi_control, spawn_path_picker};
 use crate::{CrystalApp, RailMenu};
 use crystal_core::{
     ffxiah_server_id, i18n_fmt as fmt, is_japanese, t, windows_desktop, AppSnapshot, Engine,
-    EngineAction, HookUpdateState, LogEntry, MonitorInfo, ReleaseUpdateState, VanaClock,
+    EngineAction, HookUpdateState, LogEntry, MonitorInfo, ReleaseUpdateState, UpdateJobProgress,
+    VanaClock,
 };
 use crystal_ipc::LogLevel;
 use gpui_kit::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, Default)]
 struct CloseWorkInputs<'a> {
     running_count: usize,
-    update_job_active: bool,
+    pending_sign_ins: bool,
+    update_job: Option<&'a UpdateJobProgress>,
     install_job_active: bool,
     prereq_job_active: bool,
     tool_install_job_active: bool,
@@ -29,8 +31,9 @@ struct CloseWorkInputs<'a> {
 impl CloseWorkInputs<'_> {
     fn from_snapshot(snap: &AppSnapshot) -> CloseWorkInputs<'_> {
         CloseWorkInputs {
-            running_count: snap.running_count,
-            update_job_active: snap.update_job.as_ref().is_some_and(|j| j.active),
+            running_count: snap.shutdown_all.count,
+            pending_sign_ins: snap.has_pending_sign_ins(),
+            update_job: snap.update_job.as_ref(),
             install_job_active: snap.install_job.as_ref().is_some_and(|j| j.active),
             prereq_job_active: snap.prereq_job.as_ref().is_some_and(|j| j.active),
             tool_install_job_active: snap.tool_install_job.as_ref().is_some_and(|j| j.active),
@@ -59,16 +62,68 @@ impl CloseWorkInputs<'_> {
             )
     }
 
+    fn task_warning(&self) -> Option<&'static str> {
+        if self.install_job_active {
+            Some(t("An official FFXI download or setup task is in progress. Wait for it to finish before closing."))
+        } else if self.dg_job_active {
+            Some(t("Crystal is setting up dgVoodoo2. Wait for setup to finish before closing."))
+        } else if self.has_active_tool_or_update_task() {
+            Some(t("A setup or update is in progress. Wait for it to finish before closing."))
+        } else {
+            let job = self.update_job.filter(|job| job.active)?;
+            Some(if job.is_verify {
+                t("File verification is currently in progress. Wait for it to finish or cancel before closing.")
+            } else {
+                t("Game files are being updated. Wait for the update to finish or cancel it before closing.")
+            })
+        }
+    }
+
     fn has_active_background_work(&self) -> bool {
-        self.running_count > 0
-            || self.update_job_active
-            || self.install_job_active
-            || self.has_active_tool_or_update_task()
+        self.pending_sign_ins || self.running_count > 0 || self.task_warning().is_some()
+    }
+
+    fn message(&self) -> String {
+        // Work can finish while the prompt is open. Leave the decision with the player.
+        match (self.running_count, self.task_warning()) {
+            (0, None) if self.pending_sign_ins => {
+                t("Keep the launcher open and retry on Home to save your changes.").into()
+            }
+            (0, None) => t("Crystal is ready to close.").into(),
+            (0, Some(warning)) => warning.into(),
+            (count, None) => fmt::close_running_only(count),
+            (count, Some(_)) => fmt::close_running_and_bg(count),
+        }
     }
 }
 
-pub(crate) fn has_active_tool_or_update_task(snap: &AppSnapshot) -> bool {
-    CloseWorkInputs::from_snapshot(snap).has_active_tool_or_update_task()
+pub(crate) enum ClosePrompt {
+    Confirm(crystal_core::engine::GameQuitScope),
+    Waiting { deadline: Instant, games: Vec<String> },
+    Stopped,
+}
+
+impl ClosePrompt {
+    // Only a completed wait can request automatic quit. Refusal and timeout disarm it.
+    fn finished(&mut self, now: Instant, pending: impl FnOnce(&[String]) -> Option<usize>) -> bool {
+        let Self::Waiting { deadline, games } = self else { return false };
+        if now < *deadline {
+            match pending(games) {
+                Some(0) => {
+                    *self = Self::Confirm(Default::default());
+                    return true;
+                }
+                Some(_) => return false,
+                None => {}
+            }
+        }
+        *self = Self::Stopped;
+        false
+    }
+}
+
+pub(crate) fn close_confirmation_message(snap: &AppSnapshot) -> String {
+    CloseWorkInputs::from_snapshot(snap).message()
 }
 
 impl CrystalApp {
@@ -76,7 +131,42 @@ impl CrystalApp {
         CloseWorkInputs::from_snapshot(snap).has_active_background_work()
     }
 
+    pub(crate) fn poll_game_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(prompt @ ClosePrompt::Waiting { .. }) = self.close_prompt.as_mut() else {
+            return false;
+        };
+        if prompt.finished(Instant::now(), |ids| self.engine.pending_quit_games(ids))
+            && !Self::has_active_background_work(&self.engine.snapshot())
+        {
+            self.quit_launcher(false, cx);
+            return true;
+        }
+        if !matches!(prompt, ClosePrompt::Waiting { .. }) {
+            cx.notify();
+        }
+        false
+    }
+
     pub(crate) fn quit_launcher(&mut self, shutdown_games: bool, cx: &mut Context<Self>) {
+        if shutdown_games {
+            let Some(ClosePrompt::Confirm(scope)) = self.close_prompt.as_ref() else {
+                return;
+            };
+            if *scope != self.engine.game_quit_scope() {
+                // Never extend an old confirmation to a newly launched or replaced game.
+                self.close_prompt = Some(ClosePrompt::Stopped);
+                cx.notify();
+                return;
+            }
+            if let Some(games) = self.engine.begin_game_quit() {
+                self.close_prompt = Some(ClosePrompt::Waiting {
+                    deadline: Instant::now() + Duration::from_secs(45),
+                    games,
+                });
+                cx.notify();
+                return;
+            }
+        }
         self.force_quit = true;
         windows_desktop::clear_tray();
         if shutdown_games {
@@ -102,10 +192,13 @@ impl CrystalApp {
         if snap.settings.close_to_tray && windows_desktop::close_to_tray() {
             return false;
         }
-        if Self::has_active_background_work(&snap) {
+        if matches!(self.close_prompt, Some(ClosePrompt::Waiting { .. }))
+            || Self::has_active_background_work(&snap)
+        {
             windows_desktop::activate_existing_instance();
             window.activate_window();
-            self.close_confirm_open = true;
+            self.close_prompt
+                .get_or_insert_with(|| ClosePrompt::Confirm(self.engine.game_quit_scope()));
             cx.notify();
             return false;
         }
@@ -428,72 +521,87 @@ pub(crate) fn collect_platform_monitors(cx: &App) -> Vec<MonitorInfo> {
 
 static EMBEDDED_HOST_EXE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embedded_pol.exe"));
 
-fn is_dev_cargo_exe(exe: &std::path::Path) -> bool {
-    let mut cur = exe.parent();
-    for _ in 0..4 {
-        let Some(dir) = cur else { break };
-        if dir.join("Cargo.toml").is_file() {
-            return true;
-        }
-        cur = dir.parent();
-    }
-    false
-}
-
-fn extract_embedded_host(data_dir: &std::path::Path, bytes: &[u8]) -> Option<PathBuf> {
-    let hash = crystal_core::util::sha256_hex(bytes);
-    let runtime_dir = data_dir.join("runtime");
-    let _ = std::fs::create_dir_all(&runtime_dir);
-    let standard = runtime_dir.join("pol.exe");
-    let matches_hash = |p: &std::path::Path| {
-        crystal_core::util::sha256_file_hex(p)
-            .map(|h| h == hash)
-            .unwrap_or(false)
+fn host_entry_allowed(path: &Path, directory: bool) -> bool {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => return err.kind() == std::io::ErrorKind::NotFound,
     };
-    let chosen = if matches_hash(&standard)
-        || crystal_core::util::write_private_atomic(&standard, bytes).is_ok()
-        || matches_hash(&standard)
+    #[cfg(windows)]
     {
-        standard
-    } else {
-        // An active FFXI process holds `runtime/pol.exe` open on Windows: stage beside it by hash.
-        let versioned = runtime_dir.join(&hash[..8.min(hash.len())]).join("pol.exe");
-        if !matches_hash(&versioned) {
-            crystal_core::util::write_private_atomic(&versioned, bytes).ok()?;
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
         }
-        versioned
-    };
+    }
+    if directory {
+        return meta.is_dir();
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&chosen, std::fs::Permissions::from_mode(0o700));
-    }
-    // Best-effort cleanup of older versioned host folders no longer held open.
-    if let Ok(rd) = std::fs::read_dir(&runtime_dir) {
-        let keep_dir = chosen.parent();
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir() && Some(p.as_path()) != keep_dir {
-                let _ = std::fs::remove_dir_all(&p);
-            }
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return false;
         }
     }
-    Some(chosen)
+    meta.is_file()
 }
 
-pub(crate) fn discover_host_exe(data_dir: &std::path::Path) -> PathBuf {
-    let running_in_dev = std::env::current_exe()
-        .ok()
-        .is_some_and(|exe| is_dev_cargo_exe(&exe));
-    // Packaged release binaries embed the exact matching 32-bit `pol.exe` so single-exe
-    // installs and 1.2.9 in-place updates always run the matching host build.
-    if !running_in_dev
-        && !EMBEDDED_HOST_EXE.is_empty()
-        && let Some(extracted) = extract_embedded_host(data_dir, EMBEDDED_HOST_EXE)
-    {
-        return extracted;
+fn packaged_host(data_dir: &Path, launcher_dir: Option<&Path>, bytes: &[u8]) -> Option<PathBuf> {
+    use crystal_core::util::{sha256_file_hex, sha256_hex, write_private_atomic};
+
+    let hash = sha256_hex(bytes);
+    let matches = |path: &Path| sha256_file_hex(path).is_ok_and(|h| h == hash);
+    let stage = |dir: &Path| {
+        let path = dir.join("pol.exe");
+        if !host_entry_allowed(&path, false) {
+            return None;
+        }
+        if !matches(&path) {
+            // A second instance may have published the same host during our write.
+            let _ = write_private_atomic(&path, bytes);
+            if !matches(&path) {
+                return None;
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+        }
+        Some(path)
+    };
+
+    // Windows also uses Runtime for 1.2.x ReShade and dgVoodoo data. Never
+    // sweep this directory, even after upgrading or reusing a matching host.
+    let runtime = data_dir.join("runtime");
+    if host_entry_allowed(&runtime, true) {
+        if let Some(path) = stage(&runtime) {
+            return Some(path);
+        }
+        // A running Windows client can hold the standard host open.
+        let slot = runtime.join(&hash[..8]);
+        if host_entry_allowed(&slot, true)
+            && let Some(path) = stage(&slot)
+        {
+            return Some(path);
+        }
     }
 
+    let beside = launcher_dir?.join("pol.exe");
+    (host_entry_allowed(&beside, false) && matches(&beside)).then_some(beside)
+}
+
+pub(crate) fn discover_host_exe(data_dir: &Path) -> PathBuf {
+    let exe = std::env::current_exe().ok();
+    if !EMBEDDED_HOST_EXE.is_empty() {
+        // An empty path leaves launch unavailable. Never pick an unrelated
+        // host from a working directory or parent of a packaged launcher.
+        let dir = exe.as_deref().and_then(Path::parent);
+        return packaged_host(data_dir, dir, EMBEDDED_HOST_EXE).unwrap_or_default();
+    }
+
+    // Development builds without an embedded host can use Cargo outputs.
     let rel_candidates = [
         "pol.exe",
         "dist/CrystalLauncher/pol.exe",
@@ -502,7 +610,7 @@ pub(crate) fn discover_host_exe(data_dir: &std::path::Path) -> PathBuf {
         "target/i686-pc-windows-gnu/release/pol.exe",
         "target/i686-pc-windows-gnu/debug/pol.exe",
     ];
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = exe {
         let mut dir = exe.parent();
         for _ in 0..4 {
             let Some(cur) = dir else { break };
@@ -520,11 +628,6 @@ pub(crate) fn discover_host_exe(data_dir: &std::path::Path) -> PathBuf {
         if cand.is_file() {
             return cand;
         }
-    }
-    if !EMBEDDED_HOST_EXE.is_empty()
-        && let Some(extracted) = extract_embedded_host(data_dir, EMBEDDED_HOST_EXE)
-    {
-        return extracted;
     }
     if cfg!(target_os = "windows") {
         PathBuf::from("target/i686-pc-windows-msvc/debug/pol.exe")
@@ -619,6 +722,91 @@ pub(crate) fn japanese_font_fallbacks() -> FontFallbacks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn host_fixture(name: &str) -> PathBuf {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("crystal-{name}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    #[core::prelude::v1::test]
+    fn host_install_upgrade_and_reuse_preserve_runtime_files() {
+        use std::fs;
+        let root = host_fixture("upgrade");
+        let runtime = root.join(if cfg!(windows) { "Runtime" } else { "runtime" });
+        let files = [
+            "reshade/ReShade.ini",
+            "reshade/reshade-shaders/Shaders/Saved.fx",
+            "dgvoodoo/2.87.6/dgVoodoo.conf",
+            "Windower/addons/custom/user.lua",
+            "12345678/keep.ini",
+        ];
+        for file in files {
+            let path = runtime.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, file).unwrap();
+        }
+        for bytes in [b"old", b"new", b"new"] {
+            let host = packaged_host(&root, None, bytes).unwrap();
+            assert_eq!(host, root.join("runtime/pol.exe"));
+            assert_eq!(fs::read(host).unwrap(), bytes);
+            for file in files {
+                assert_eq!(fs::read_to_string(runtime.join(file)).unwrap(), file);
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[core::prelude::v1::test]
+    fn blocked_host_uses_a_matching_slot_or_identical_sidecar() {
+        use std::fs;
+        let root = host_fixture("blocked");
+        let runtime = root.join("runtime");
+        let standard = runtime.join("pol.exe");
+        let slot = runtime.join(&crystal_core::util::sha256_hex(b"new")[..8]);
+        let beside = root.join("pol.exe");
+        fs::create_dir_all(&standard).unwrap();
+        fs::write(standard.join("keep"), "player").unwrap();
+        fs::create_dir(&slot).unwrap();
+        fs::write(slot.join("keep"), "player").unwrap();
+        fs::write(&beside, "old").unwrap();
+        let fallback = packaged_host(&root, Some(&root), b"new").unwrap();
+        assert_eq!(fallback, slot.join("pol.exe"));
+        assert_eq!(fs::read(&fallback).unwrap(), b"new");
+        fs::remove_file(&fallback).unwrap();
+        fs::create_dir(fallback).unwrap();
+        assert!(packaged_host(&root, Some(&root), b"new").is_none());
+        assert_eq!(fs::read(&beside).unwrap(), b"old");
+        fs::write(&beside, "new").unwrap();
+        assert_eq!(packaged_host(&root, Some(&root), b"new"), Some(beside));
+        for dir in [slot, standard] {
+            assert_eq!(fs::read(dir.join("keep")).unwrap(), b"player");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[core::prelude::v1::test]
+    fn host_install_does_not_follow_redirected_paths() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let root = host_fixture("links");
+        let runtime = root.join("runtime");
+        let user = root.join("custom");
+        fs::create_dir(&user).unwrap();
+        symlink(&user, &runtime).unwrap();
+        assert!(packaged_host(&root, None, b"new").is_none());
+        fs::remove_file(&runtime).unwrap();
+        fs::create_dir(&runtime).unwrap();
+        let external = user.join("pol.exe");
+        fs::write(&external, "player").unwrap();
+        symlink(&external, runtime.join("pol.exe")).unwrap();
+        symlink(&user, runtime.join(&crystal_core::util::sha256_hex(b"new")[..8])).unwrap();
+        assert!(packaged_host(&root, None, b"new").is_none());
+        assert_eq!(fs::read(external).unwrap(), b"player");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[core::prelude::v1::test]
     fn poll_interval_adapts_by_foreground_and_activity() {
@@ -764,6 +952,64 @@ mod tests {
         let ((w2, h2), (mw2, mh2)) = compute_initial_window_dims(1280.0, 720.0);
         assert_eq!((w2, h2), (1248.0, 672.0));
         assert_eq!((mw2, mh2), (900.0, 650.0));
+    }
+
+    #[core::prelude::v1::test]
+    fn unsaved_sign_ins_require_a_choice_before_quit() {
+        let work = CloseWorkInputs {
+            pending_sign_ins: true,
+            ..Default::default()
+        };
+        assert!(work.has_active_background_work());
+        assert!(work.message().contains(t(
+            "Keep the launcher open and retry on Home to save your changes."
+        )));
+        let saved = CloseWorkInputs {
+            pending_sign_ins: false,
+            ..work
+        };
+        assert!(!saved.has_active_background_work());
+    }
+
+    #[core::prelude::v1::test]
+    fn game_quit_wait_completes_once_and_disarms_on_refusal_or_timeout() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(45);
+        let waiting = || ClosePrompt::Waiting { deadline, games: vec!["one".into()] };
+        let mut prompt = waiting();
+        assert!(!prompt.finished(now + Duration::from_secs(30), |_| Some(1)));
+        assert!(prompt.finished(now + Duration::from_secs(31), |_| Some(0)));
+        assert!(!prompt.finished(now + Duration::from_secs(32), |_| Some(0)));
+
+        for (at, remaining) in [(now, None), (deadline, Some(1)), (deadline, Some(0))] {
+            let mut prompt = waiting();
+            assert!(!prompt.finished(at, |_| remaining));
+            assert!(matches!(prompt, ClosePrompt::Stopped));
+            assert!(!prompt.finished(deadline + Duration::from_secs(1), |_| Some(0)));
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn open_close_prompt_tracks_setup_update_verification_and_completion() {
+        let idle = CloseWorkInputs::default();
+        let setup = CloseWorkInputs { dg_job_active: true, ..idle };
+        assert!(setup.message().contains("dgVoodoo2"));
+        let mut job = UpdateJobProgress { active: true, ..Default::default() };
+        let during = CloseWorkInputs { update_job: Some(&job), ..idle };
+        assert!(during.has_active_background_work());
+        let updating = during.message();
+        assert_eq!(updating, t("Game files are being updated. Wait for the update to finish or cancel it before closing."));
+        job.is_verify = true;
+        let checking = CloseWorkInputs { update_job: Some(&job), ..idle };
+        assert_ne!(checking.message(), updating);
+        assert_eq!(checking.message(), t("File verification is currently in progress. Wait for it to finish or cancel before closing."));
+        job.active = false;
+        let done = CloseWorkInputs { update_job: Some(&job), ..idle };
+        assert!(!done.has_active_background_work());
+        assert_eq!(done.message(), t("Crystal is ready to close."));
+        assert_eq!(idle.message(), done.message());
+        assert_eq!(CloseWorkInputs { running_count: 2, ..setup }.message(), fmt::close_running_and_bg(2));
+        assert_eq!(CloseWorkInputs { running_count: 2, ..done }.message(), fmt::close_running_only(2));
     }
 
     #[core::prelude::v1::test]

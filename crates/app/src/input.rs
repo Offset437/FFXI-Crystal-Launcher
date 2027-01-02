@@ -199,8 +199,8 @@ impl CrystalApp {
     }
 
     fn handle_escape(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.close_confirm_open {
-            self.close_confirm_open = false;
+        if self.close_prompt.is_some() {
+            self.close_prompt = None;
         } else if self.ah_modal_open {
             self.ah_modal_open = false;
             self.look_focused = false;
@@ -424,12 +424,7 @@ impl CrystalApp {
                 "tab" => {
                     let order: &[SheetField] = if self.sheet_draft.is_private {
                         if self.sheet_draft.is_preserving_bootloader() {
-                            &[
-                                SheetField::Name,
-                                SheetField::ServerHost,
-                                SheetField::Username,
-                                SheetField::Password,
-                            ]
+                            &[SheetField::Name, SheetField::ServerHost]
                         } else if self.sheet_draft.lsb_change_pw_open {
                             &[
                                 SheetField::Name,

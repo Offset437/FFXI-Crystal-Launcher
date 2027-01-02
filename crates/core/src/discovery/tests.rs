@@ -296,3 +296,45 @@ use crate::util::{parse_pe32_header, pe32_imports_dll_symbol};
             us_inst.wine_prefix
         );
     }
+
+    #[test]
+    fn missing_registry_viewer_keeps_product_patch_roots_separate() {
+        let root = TestDir::new("registry-viewer");
+        let game = root.join("ゲーム/FINAL FANTASY XI");
+        let viewer = root.join("ゲーム/PlayOnlineViewer");
+        std::fs::create_dir_all(&game).unwrap();
+        let game_path = game.to_string_lossy();
+        assert_eq!(Path::new(&viewer_dir_or_sibling(&game_path, None)), viewer);
+        std::fs::create_dir_all(viewer.join("viewer/com")).unwrap();
+        std::fs::write(viewer.join("viewer/com/polcoreEU.dll"), b"MZ").unwrap();
+        let found = viewer_dir_or_sibling(&game_path, None);
+        assert_eq!(viewer_region(Path::new(&found)), Some(Region::Eu));
+        let custom = root.join("Custom viewer").to_string_lossy().into_owned();
+        assert_eq!(viewer_dir_or_sibling(&game_path, Some(custom.clone())), custom);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn wine_scan_keeps_mixed_case_viewer_path() {
+        let root = TestDir::new("wine-mixed-viewer");
+        let base = root.join("drive_c/Program Files (x86)/PlayOnline/SquareEnix");
+        let viewer = base.join("PlayOnlineVIEWER");
+        let game = base.join("FINAL FANTASY XI");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(viewer.join("viewer/com")).unwrap();
+        std::fs::write(game.join("FFXiMain.dll"), b"MZ").unwrap();
+        std::fs::write(viewer.join("viewer/com/polcoreEU.dll"), b"MZ").unwrap();
+        let env = discover_environment_with_hints(&[root.path().to_owned()]);
+        let found = env.installations.iter()
+            .find(|i| Path::new(&i.ffxi_dir) == game.canonicalize().unwrap())
+            .unwrap();
+        assert_eq!(Path::new(&found.pol_dir), viewer.canonicalize().unwrap());
+        assert_eq!(found.region, Region::Eu);
+    }
+
+    #[test]
+    fn partial_install_requires_exact_japanese_path_markers() {
+        assert_eq!(region_from_path(r"C:\FFXIJP\SquareEnix\FINAL FANTASY XI"), Some(Region::Jp));
+        assert_eq!(region_from_path("FFXIJP-backup/PlayOnline/SquareEnix"), None);
+        assert_eq!(region_from_path("MySquare/PlayOnline/SquareEnix"), None);
+    }

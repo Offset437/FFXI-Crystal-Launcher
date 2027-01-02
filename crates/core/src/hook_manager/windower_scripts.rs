@@ -2,9 +2,8 @@
 //! `scripts/init.txt` / `<initcommand>` order-preserving parser & editor.
 
 use super::xml::{
-    decode_xml_entities, ensure_one_time_orig_backup, escape_xml, extract_all_tag_values,
-    extract_attr_value, extract_tag_value, find_uncommented_tag, read_bounded_utf8,
-    replace_attr_value, TagSpan,
+    decode_xml_entities, ensure_one_time_orig_backup, escape_xml, read_bounded_utf8,
+    save_checked_config,
 };
 use super::{
     first_script_arg, is_safe_hook_item_name, resolve_confined_script, strip_dll_suffix_ci,
@@ -12,8 +11,9 @@ use super::{
 };
 use crate::tool_updates::{find_case_insensitive_dir, find_case_insensitive_file};
 use crate::util::{
-    canonicalize_with_tail_no_symlink, is_real_dir, is_real_file, write_private_atomic,
+    canonicalize_with_tail_no_symlink, case_conflict, is_real_dir, is_real_file,
 };
+use crystal_ipc::windower_xml::{self, AutoloadNode};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -29,27 +29,52 @@ pub(super) fn is_safe_profile_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
-pub(super) fn load_or_seed_settings_xml(windower_dir: &Path) -> Result<(PathBuf, String), String> {
+pub(super) struct WindowerSettings {
+    path: PathBuf,
+    pub(super) xml: String,
+    existed: bool,
+}
+
+impl WindowerSettings {
+    // SETTINGS_LOCK coordinates Crystal's own writers. Windower and an editor may
+    // still save or remove the file, including during a Windows sharing violation.
+    pub(super) fn save(&self, updated: &str) -> Result<(), String> {
+        let before = self.existed.then_some(self.xml.as_bytes());
+        save_checked_config(&self.path, before, updated.as_bytes()).map_err(|_| {
+            "Could not save Windower settings.xml. Check for changes or a read-only file.".into()
+        })
+    }
+}
+
+pub(super) fn load_or_seed_settings_xml(windower_dir: &Path) -> Result<WindowerSettings, String> {
     if !is_real_dir(windower_dir) {
         return Err("Windower 4 folder was not found.".into());
     }
     let path = find_case_insensitive_file(windower_dir, "settings.xml")
         .unwrap_or_else(|| windower_dir.join("settings.xml"));
+    if case_conflict(&path).unwrap_or(true) {
+        return Err("Could not identify a unique Windower settings.xml.".into());
+    }
     ensure_one_time_orig_backup(&path)?;
     if is_real_file(&path) {
         let xml = read_bounded_utf8(&path, MAX_SETTINGS_BYTES)
             .ok_or_else(|| "Could not read Windower settings.xml.".to_string())?;
-        Ok((path, xml))
-    } else {
-        Ok((
+        Ok(WindowerSettings {
             path,
-            concat!(
+            xml,
+            existed: true,
+        })
+    } else {
+        Ok(WindowerSettings {
+            path,
+            existed: false,
+            xml: concat!(
                 "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<settings>\r\n",
                 "  <launcher>\r\n    <branch>stable</branch>\r\n  </launcher>\r\n  <autoload>\r\n  </autoload>\r\n",
                 "  <profile name=\"\">\r\n    <consolekey>Insert</consolekey>\r\n    <uiscale>1</uiscale>\r\n  </profile>\r\n</settings>\r\n"
             )
             .to_string(),
-        ))
+        })
     }
 }
 
@@ -61,38 +86,26 @@ pub fn parse_windower_profile_displays(windower_dir: &Path) -> Vec<WindowerProfi
     else {
         return Vec::new();
     };
-    let apply_body = |base: &mut WindowerProfileDisplay, body: &str| {
-        if let Some(v) = extract_tag_value(body, "width")
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&v| v > 0)
-        {
-            base.width = Some(v);
+    let apply_body = |base: &mut WindowerProfileDisplay, body: &windower_xml::Profile<'_>| {
+        // An explicit zero clears an inherited fixed dimension. An omitted tag inherits it.
+        for (tag, axis) in [
+            ("width", &mut base.width),
+            ("height", &mut base.height),
+            ("uiwidth", &mut base.ui_width),
+            ("uiheight", &mut base.ui_height),
+        ] {
+            if let Some(value) = body.value(tag).and_then(|s| s.parse::<i32>().ok()) {
+                *axis = (value > 0).then_some(value as u32);
+            }
         }
-        if let Some(v) = extract_tag_value(body, "height")
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&v| v > 0)
-        {
-            base.height = Some(v);
-        }
-        if let Some(v) = extract_tag_value(body, "uiwidth")
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&v| v > 0)
-        {
-            base.ui_width = Some(v);
-        }
-        if let Some(v) = extract_tag_value(body, "uiheight")
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&v| v > 0)
-        {
-            base.ui_height = Some(v);
-        }
-        if let Some(v) = extract_tag_value(body, "uiscale")
+        if let Some(v) = body
+            .value("uiscale")
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|v| v.is_finite())
         {
             base.ui_scale = v.clamp(0.5, 4.0);
         }
-        if let Some(mode) = extract_tag_value(body, "windowmode").filter(|s| !s.is_empty()) {
+        if let Some(mode) = body.value("windowmode").filter(|s| !s.is_empty()) {
             let canonical = match mode.to_ascii_lowercase().as_str() {
                 "fullscreen" => "Fullscreen",
                 "borderless" | "borderlesswindowed" => "Borderless",
@@ -101,25 +114,15 @@ pub fn parse_windower_profile_displays(windower_dir: &Path) -> Vec<WindowerProfi
             base.window_mode = Some(canonical.into());
         }
     };
-    let (mut default_prof, mut raw_named, mut cur) = (
-        WindowerProfileDisplay::default(),
-        Vec::<(String, String)>::new(),
-        0usize,
-    );
-    while let Some(sp) = find_uncommented_tag(&xml, cur, "profile") {
-        cur = sp.close_end;
-        let name = decode_xml_entities(
-            extract_attr_value(&xml[sp.open_start..sp.header_end], "name").unwrap_or(""),
-        );
-        let body = if sp.self_closing {
-            ""
-        } else {
-            &xml[sp.header_end..sp.inner_end]
-        };
+    let mut default_prof = WindowerProfileDisplay::default();
+    let mut raw_named = Vec::<(String, _)>::new();
+    let view = windower_xml::parse(&xml).unwrap_or_default();
+    for body in &view.profiles {
+        let name = decode_xml_entities(body.name());
         if name.is_empty() {
             apply_body(&mut default_prof, body);
         } else if !raw_named.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
-            raw_named.push((name, body.to_string()));
+            raw_named.push((name, body));
         }
     }
     let mut out = Vec::with_capacity(1 + raw_named.len());
@@ -129,34 +132,22 @@ pub fn parse_windower_profile_displays(windower_dir: &Path) -> Vec<WindowerProfi
             name,
             ..default_prof.clone()
         };
-        apply_body(&mut p, &body);
+        apply_body(&mut p, body);
         out.push(p);
     }
     out
 }
 
 pub(super) fn extract_default_init_command(raw_xml: &str) -> Option<String> {
-    let mut cur = 0usize;
-    while let Some(sp) = find_uncommented_tag(raw_xml, cur, "profile") {
-        cur = sp.close_end;
-        if sp.self_closing {
-            continue;
-        }
-        let name = decode_xml_entities(
-            extract_attr_value(&raw_xml[sp.open_start..sp.header_end], "name").unwrap_or(""),
-        );
-        if !name.is_empty() {
-            continue;
-        }
-        let body = &raw_xml[sp.header_end..sp.inner_end];
-        if let Some(cmd) = extract_tag_value(body, "initcommand")
-            .map(|s| decode_xml_entities(&s))
-            .filter(|s| !s.is_empty())
-        {
-            return Some(cmd);
-        }
-    }
-    None
+    default_init(&windower_xml::parse(raw_xml).ok()?)
+}
+
+fn default_init(block: &windower_xml::Settings<'_>) -> Option<String> {
+    let profile = block.profiles.iter().find(|p| p.name().is_empty())?;
+    let text = super::xml::strip_xml_comments(profile.value("initcommand")?);
+    (!text.contains('<'))
+        .then(|| decode_xml_entities(&text))
+        .filter(|s| !s.is_empty())
 }
 
 /// Strip Windower `//` comments outside double-quoted strings, treating `//` as a comment only at
@@ -355,19 +346,16 @@ pub fn windower_init_loads_item(windower_dir: &Path, kind: HookItemKind, name: &
 
 pub(super) fn parse_autoload_ordered(raw_settings: &str) -> (Vec<String>, Vec<String>) {
     let (mut auto_plugins, mut auto_addons) = (Vec::new(), Vec::new());
-    if let Some(sp) = find_uncommented_tag(raw_settings, 0, "autoload").filter(|s| !s.self_closing)
-    {
-        let body = &raw_settings[sp.header_end..sp.inner_end];
-        for p in extract_all_tag_values(body, "plugin") {
-            let low = p.to_ascii_lowercase();
-            if !auto_plugins.contains(&low) {
-                auto_plugins.push(low);
-            }
-        }
-        for a in extract_all_tag_values(body, "addon") {
-            let low = a.to_ascii_lowercase();
-            if !auto_addons.contains(&low) {
-                auto_addons.push(low);
+    if let Ok(block) = windower_xml::parse(raw_settings) {
+        for node in block.nodes {
+            let (items, name) = match node {
+                AutoloadNode::Plugin(name, _) => (&mut auto_plugins, name),
+                AutoloadNode::Addon(name, _) => (&mut auto_addons, name),
+                AutoloadNode::Verbatim(_) => continue,
+            };
+            let low = name.to_ascii_lowercase();
+            if !items.contains(&low) {
+                items.push(low);
             }
         }
     }
@@ -392,118 +380,54 @@ pub fn windower_init_and_overlap_counts(windower_dir: &Path) -> (usize, usize) {
     (init_count, overlap_plugins + overlap_addons)
 }
 
-#[derive(Debug, Clone)]
-enum AutoloadNode {
-    Plugin(String),
-    Addon(String),
-    Comment(String),
-}
-
-fn parse_autoload_nodes(body: &str) -> Vec<AutoloadNode> {
-    let mut nodes = Vec::new();
-    let (mut seen_p, mut seen_a) = (HashSet::new(), HashSet::new());
-    let mut cur = 0usize;
-    while cur < body.len() {
-        let next_comment = body[cur..].find("<!--").map(|rel| cur + rel);
-        let next_plugin = find_uncommented_tag(body, cur, "plugin");
-        let next_addon = find_uncommented_tag(body, cur, "addon");
-        let min_tag = [
-            next_plugin.map(|s| s.open_start),
-            next_addon.map(|s| s.open_start),
-        ]
-        .into_iter()
-        .flatten()
-        .min();
-        if let Some(cs) = next_comment
-            && min_tag.is_none_or(|ts| cs < ts)
-        {
-            let Some(ce) = body[cs + 4..].find("-->") else {
-                break;
-            };
-            let end = cs + 7 + ce;
-            nodes.push(AutoloadNode::Comment(body[cs..end].trim().to_string()));
-            cur = end;
-            continue;
-        }
-        match (next_plugin, next_addon) {
-            (Some(ps), Some(as_)) if ps.open_start <= as_.open_start => {
-                if !ps.self_closing {
-                    let v = body[ps.header_end..ps.inner_end].trim();
-                    if is_safe_hook_item_name(v) && seen_p.insert(v.to_ascii_lowercase()) {
-                        nodes.push(AutoloadNode::Plugin(v.to_string()));
-                    }
-                }
-                cur = ps.close_end;
-            }
-            (_, Some(as_)) => {
-                if !as_.self_closing {
-                    let v = body[as_.header_end..as_.inner_end].trim();
-                    if is_safe_hook_item_name(v) && seen_a.insert(v.to_ascii_lowercase()) {
-                        nodes.push(AutoloadNode::Addon(v.to_string()));
-                    }
-                }
-                cur = as_.close_end;
-            }
-            (Some(ps), None) => {
-                if !ps.self_closing {
-                    let v = body[ps.header_end..ps.inner_end].trim();
-                    if is_safe_hook_item_name(v) && seen_p.insert(v.to_ascii_lowercase()) {
-                        nodes.push(AutoloadNode::Plugin(v.to_string()));
-                    }
-                }
-                cur = ps.close_end;
-            }
-            (None, None) => break,
-        }
+fn read_autoload(raw: &str) -> Result<windower_xml::Settings<'_>, &'static str> {
+    let block = windower_xml::parse(raw)?;
+    if block.duplicate_autoload {
+        return Err("Multiple Windower autoload sections. No settings were changed.");
     }
-    nodes
-}
-
-fn serialize_autoload_nodes(nodes: &[AutoloadNode], nl: &str) -> String {
-    let mut block = format!("<autoload>{nl}");
-    for node in nodes {
-        match node {
-            AutoloadNode::Comment(c) => block.push_str(&format!("    {c}{nl}")),
-            AutoloadNode::Plugin(p) => {
-                block.push_str(&format!("    <plugin>{}</plugin>{nl}", escape_xml(p)));
-            }
-            AutoloadNode::Addon(a) => {
-                block.push_str(&format!("    <addon>{}</addon>{nl}", escape_xml(a)));
-            }
-        }
-    }
-    block.push_str("  </autoload>");
-    block
+    Ok(block)
 }
 
 fn splice_autoload_block(
     raw_xml: &str,
-    auto_span: Option<TagSpan>,
-    block: &str,
+    block: &windower_xml::Settings<'_>,
     nl: &str,
-) -> Result<String, String> {
-    if let Some(sp) = auto_span {
-        Ok(format!(
-            "{}{block}{}",
+) -> String {
+    let mut body = String::new();
+    for node in &block.nodes {
+        body.push_str(nl);
+        body.push_str("    ");
+        match node {
+            AutoloadNode::Plugin(p, "") => {
+                body.push_str(&format!("<plugin>{}</plugin>", escape_xml(p)))
+            }
+            AutoloadNode::Addon(a, "") => {
+                body.push_str(&format!("<addon>{}</addon>", escape_xml(a)))
+            }
+            AutoloadNode::Verbatim(raw)
+            | AutoloadNode::Plugin(_, raw)
+            | AutoloadNode::Addon(_, raw) => body.push_str(raw),
+        }
+    }
+    body.push_str(nl);
+    body.push_str("  ");
+    if let Some(sp) = block.span {
+        if !sp.self_closing {
+            return format!(
+                "{}{body}{}",
+                &raw_xml[..sp.header_end],
+                &raw_xml[sp.inner_end..]
+            );
+        }
+        let expanded = expand_empty_tag(raw_xml, sp, &body);
+        return format!(
+            "{}{expanded}{}",
             &raw_xml[..sp.open_start],
             &raw_xml[sp.close_end..]
-        ))
-    } else if let Some(l) = find_uncommented_tag(raw_xml, 0, "launcher") {
-        Ok(format!(
-            "{}{nl}  {block}{}",
-            &raw_xml[..l.close_end],
-            &raw_xml[l.close_end..]
-        ))
-    } else if let Some(s) = find_uncommented_tag(raw_xml, 0, "settings").filter(|s| !s.self_closing)
-    {
-        Ok(format!(
-            "{}{nl}  {block}{}",
-            &raw_xml[..s.header_end],
-            &raw_xml[s.header_end..]
-        ))
-    } else {
-        Err("Malformed Windower settings.xml (missing <settings>).".into())
+        );
     }
+    let (head, tail) = raw_xml.split_at(block.insert_at);
+    format!("{head}{nl}  <autoload>{body}</autoload>{tail}")
 }
 
 /// Toggle `<plugin>` or `<addon>` inside `<autoload>` in Windower's `settings.xml`,
@@ -521,16 +445,13 @@ pub fn toggle_windower_autoload(
         return Err("Invalid Windower item name.".into());
     }
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (settings_path, raw_xml) = load_or_seed_settings_xml(windower_dir)?;
+    let settings = load_or_seed_settings_xml(windower_dir)?;
+    let raw_xml = &settings.xml;
     let nl = if raw_xml.contains("\r\n") { "\r\n" } else { "\n" };
 
-    let auto_span = find_uncommented_tag(&raw_xml, 0, "autoload");
-    let mut nodes = auto_span
-        .filter(|s| !s.self_closing)
-        .map(|sp| parse_autoload_nodes(&raw_xml[sp.header_end..sp.inner_end]))
-        .unwrap_or_default();
-
-    let has_any_addon = nodes.iter().any(|n| matches!(n, AutoloadNode::Addon(_)));
+    let mut block = read_autoload(raw_xml)?;
+    let nodes = &mut block.nodes;
+    let has_any_addon = nodes.iter().any(|n| matches!(n, AutoloadNode::Addon(_, _)));
     if kind == HookItemKind::Plugin && name.eq_ignore_ascii_case("LuaCore") && !enable && has_any_addon
     {
         return Err("Cannot disable LuaCore while Windower addons are enabled.".into());
@@ -539,48 +460,56 @@ pub fn toggle_windower_autoload(
         (HookItemKind::Plugin, true) => {
             if !nodes
                 .iter()
-                .any(|n| matches!(n, AutoloadNode::Plugin(p) if p.eq_ignore_ascii_case(name)))
+                .any(|n| matches!(n, AutoloadNode::Plugin(p, _) if p.eq_ignore_ascii_case(name)))
             {
                 let ins = nodes
                     .iter()
-                    .rposition(|n| matches!(n, AutoloadNode::Plugin(_)))
+                    .rposition(|n| matches!(n, AutoloadNode::Plugin(_, _)))
                     .map(|i| i + 1)
-                    .or_else(|| nodes.iter().position(|n| matches!(n, AutoloadNode::Addon(_))))
+                    .or_else(|| {
+                        nodes
+                            .iter()
+                            .position(|n| matches!(n, AutoloadNode::Addon(_, _)))
+                    })
                     .unwrap_or(nodes.len());
-                nodes.insert(ins, AutoloadNode::Plugin(name.to_string()));
+                nodes.insert(ins, AutoloadNode::Plugin(name, ""));
             }
         }
         (HookItemKind::Plugin, false) => {
-            nodes.retain(|n| !matches!(n, AutoloadNode::Plugin(p) if p.eq_ignore_ascii_case(name)));
+            nodes.retain(
+                |n| !matches!(n, AutoloadNode::Plugin(p, _) if p.eq_ignore_ascii_case(name)),
+            );
         }
         (HookItemKind::Addon, true) => {
             if !nodes
                 .iter()
-                .any(|n| matches!(n, AutoloadNode::Plugin(p) if p.eq_ignore_ascii_case("LuaCore")))
+                .any(|n| matches!(n, AutoloadNode::Plugin(p, _) if p.eq_ignore_ascii_case("LuaCore")))
             {
                 let ins = nodes
                     .iter()
-                    .position(|n| matches!(n, AutoloadNode::Plugin(_) | AutoloadNode::Addon(_)))
+                    .position(|n| {
+                        matches!(n, AutoloadNode::Plugin(_, _) | AutoloadNode::Addon(_, _))
+                    })
                     .unwrap_or(0);
-                nodes.insert(ins, AutoloadNode::Plugin("LuaCore".into()));
+                nodes.insert(ins, AutoloadNode::Plugin("LuaCore", ""));
             }
             if !nodes
                 .iter()
-                .any(|n| matches!(n, AutoloadNode::Addon(a) if a.eq_ignore_ascii_case(name)))
+                .any(|n| matches!(n, AutoloadNode::Addon(a, _) if a.eq_ignore_ascii_case(name)))
             {
-                nodes.push(AutoloadNode::Addon(name.to_string()));
+                nodes.push(AutoloadNode::Addon(name, ""));
             }
         }
         (HookItemKind::Addon, false) => {
-            nodes.retain(|n| !matches!(n, AutoloadNode::Addon(a) if a.eq_ignore_ascii_case(name)));
+            nodes.retain(
+                |n| !matches!(n, AutoloadNode::Addon(a, _) if a.eq_ignore_ascii_case(name)),
+            );
         }
         _ => {}
     }
 
-    let block = serialize_autoload_nodes(&nodes, nl);
-    let updated = splice_autoload_block(&raw_xml, auto_span, &block, nl)?;
-    write_private_atomic(&settings_path, updated.as_bytes())
-        .map_err(|e| format!("Save Windower settings.xml failed: {e}"))
+    let updated = splice_autoload_block(raw_xml, &block, nl);
+    settings.save(&updated)
 }
 
 /// Move a `<plugin>` or `<addon>` up or down one slot within Windower `<autoload>`, preserving
@@ -598,35 +527,37 @@ pub fn reorder_windower_autoload(
         return Err("Invalid Windower item name.".into());
     }
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (settings_path, raw_xml) = load_or_seed_settings_xml(windower_dir)?;
+    let settings = load_or_seed_settings_xml(windower_dir)?;
+    let raw_xml = &settings.xml;
     let nl = if raw_xml.contains("\r\n") { "\r\n" } else { "\n" };
 
-    let Some(sp) = find_uncommented_tag(&raw_xml, 0, "autoload").filter(|s| !s.self_closing) else {
+    let mut block = read_autoload(raw_xml)?;
+    if block.nodes.is_empty() {
         return Ok(());
-    };
-    let init_cmd = extract_default_init_command(&raw_xml);
-    let (init_plugins, init_addons) = parse_windower_init_scripts(windower_dir, init_cmd.as_deref());
+    }
+    let (init_plugins, init_addons) =
+        parse_windower_init_scripts(windower_dir, default_init(&block).as_deref());
     let init_set = match kind {
         HookItemKind::Plugin => &init_plugins,
         HookItemKind::Addon => &init_addons,
         HookItemKind::PolPlugin => unreachable!(),
     };
-    let mut nodes = parse_autoload_nodes(&raw_xml[sp.header_end..sp.inner_end]);
+    let nodes = &mut block.nodes;
     let same_kind: Vec<usize> = nodes
         .iter()
         .enumerate()
         .filter(|(_, n)| match (kind, n) {
-            (HookItemKind::Plugin, AutoloadNode::Plugin(s))
-            | (HookItemKind::Addon, AutoloadNode::Addon(s)) => {
-                !init_set.iter().any(|x| x.eq_ignore_ascii_case(s))
+            (HookItemKind::Plugin, AutoloadNode::Plugin(s, _))
+            | (HookItemKind::Addon, AutoloadNode::Addon(s, _)) => {
+                is_safe_hook_item_name(s) && !init_set.iter().any(|x| x.eq_ignore_ascii_case(s))
             }
             _ => false,
         })
         .map(|(i, _)| i)
         .collect();
     let Some(pos) = same_kind.iter().position(|&idx| match &nodes[idx] {
-        AutoloadNode::Plugin(s) | AutoloadNode::Addon(s) => s.eq_ignore_ascii_case(name),
-        AutoloadNode::Comment(_) => false,
+        AutoloadNode::Plugin(s, _) | AutoloadNode::Addon(s, _) => s.eq_ignore_ascii_case(name),
+        AutoloadNode::Verbatim(_) => false,
     }) else {
         return Ok(());
     };
@@ -641,10 +572,8 @@ pub fn reorder_windower_autoload(
         return Ok(());
     };
     nodes.swap(same_kind[pos], same_kind[other_pos]);
-    let block = serialize_autoload_nodes(&nodes, nl);
-    let updated = splice_autoload_block(&raw_xml, Some(sp), &block, nl)?;
-    write_private_atomic(&settings_path, updated.as_bytes())
-        .map_err(|e| format!("Save Windower settings.xml failed: {e}"))
+    let updated = splice_autoload_block(raw_xml, &block, nl);
+    settings.save(&updated)
 }
 
 /// Remove `<plugin>` / `<addon>` entries from `<autoload>` that are already loaded by
@@ -652,36 +581,36 @@ pub fn reorder_windower_autoload(
 /// in `<autoload>`. Returns the number of duplicate entries removed.
 pub fn clean_windower_init_duplicates(windower_dir: &Path) -> Result<usize, String> {
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (settings_path, raw_xml) = load_or_seed_settings_xml(windower_dir)?;
+    let settings = load_or_seed_settings_xml(windower_dir)?;
+    let raw_xml = &settings.xml;
     let nl = if raw_xml.contains("\r\n") { "\r\n" } else { "\n" };
-    let Some(sp) = find_uncommented_tag(&raw_xml, 0, "autoload").filter(|s| !s.self_closing) else {
+    let mut block = read_autoload(raw_xml)?;
+    if block.nodes.is_empty() {
         return Ok(0);
-    };
-    let init_cmd = extract_default_init_command(&raw_xml);
-    let (init_plugins, init_addons) = parse_windower_init_scripts(windower_dir, init_cmd.as_deref());
-    let mut nodes = parse_autoload_nodes(&raw_xml[sp.header_end..sp.inner_end]);
+    }
+    let (init_plugins, init_addons) =
+        parse_windower_init_scripts(windower_dir, default_init(&block).as_deref());
+    let nodes = &mut block.nodes;
     let remaining_addons = nodes
         .iter()
-        .filter(|n| matches!(n, AutoloadNode::Addon(a) if !init_addons.contains(&a.to_ascii_lowercase())))
+        .filter(|n| matches!(n, AutoloadNode::Addon(a, _) if !init_addons.contains(&a.to_ascii_lowercase())))
         .count();
     let keep_luacore = remaining_addons > 0;
     let before = nodes.len();
     nodes.retain(|n| match n {
-        AutoloadNode::Addon(a) => !init_addons.contains(&a.to_ascii_lowercase()),
-        AutoloadNode::Plugin(p) => {
+        AutoloadNode::Addon(a, _) => !init_addons.contains(&a.to_ascii_lowercase()),
+        AutoloadNode::Plugin(p, _) => {
             let low = p.to_ascii_lowercase();
             !init_plugins.contains(&low) || (keep_luacore && low == "luacore")
         }
-        AutoloadNode::Comment(_) => true,
+        AutoloadNode::Verbatim(_) => true,
     });
     let removed = before.saturating_sub(nodes.len());
     if removed == 0 {
         return Ok(0);
     }
-    let block = serialize_autoload_nodes(&nodes, nl);
-    let updated = splice_autoload_block(&raw_xml, Some(sp), &block, nl)?;
-    write_private_atomic(&settings_path, updated.as_bytes())
-        .map_err(|e| format!("Save Windower settings.xml failed: {e}"))?;
+    let updated = splice_autoload_block(raw_xml, &block, nl);
+    settings.save(&updated)?;
     Ok(removed)
 }
 
@@ -699,28 +628,40 @@ pub(super) fn rename_profile_in_place(
     if new_name.is_empty() {
         return Err("Cannot rename a Windower profile to the default profile.".into());
     }
-    let (mut cur, mut old_span) = (0usize, None);
-    let case_only = old_name.eq_ignore_ascii_case(new_name);
-    while let Some(sp) = find_uncommented_tag(raw_xml, cur, "profile") {
-        let attr = decode_xml_entities(
-            extract_attr_value(&raw_xml[sp.open_start..sp.header_end], "name").unwrap_or(""),
-        );
-        if !attr.is_empty() && attr.eq_ignore_ascii_case(old_name) && old_span.is_none() {
-            old_span = Some(sp);
-        } else if !case_only && !attr.is_empty() && attr.eq_ignore_ascii_case(new_name) {
-            return Err(format!("Windower profile '{new_name}' already exists."));
-        }
-        cur = sp.close_end;
+    let view = windower_xml::parse(raw_xml)?;
+    if !old_name.eq_ignore_ascii_case(new_name) && find_profile(&view, new_name)?.is_some() {
+        return Err(format!("Windower profile '{new_name}' already exists."));
     }
-    let sp = old_span.ok_or_else(|| format!("Windower profile '{old_name}' was not found."))?;
-    let header = &raw_xml[sp.open_start..sp.header_end];
-    let new_header = replace_attr_value(header, "name", &escape_xml(new_name))
-        .ok_or_else(|| format!("Windower profile '{old_name}' has no editable name attribute."))?;
-    Ok(format!(
-        "{}{new_header}{}",
-        &raw_xml[..sp.open_start],
-        &raw_xml[sp.header_end..]
-    ))
+    let range = find_profile(&view, old_name)?
+        .and_then(|p| p.name_range())
+        .ok_or_else(|| format!("Windower profile '{old_name}' was not found."))?;
+    let mut updated = raw_xml.to_owned();
+    updated.replace_range(range, &escape_xml(new_name));
+    Ok(updated)
+}
+
+pub(super) fn find_profile<'s, 'a>(
+    view: &'s windower_xml::Settings<'a>,
+    name: &str,
+) -> Result<Option<&'s windower_xml::Profile<'a>>, String> {
+    let mut found = view
+        .profiles
+        .iter()
+        .filter(|p| decode_xml_entities(p.name()).eq_ignore_ascii_case(name));
+    let first = found.next();
+    if found.next().is_some() {
+        return Err("Multiple matching Windower profiles. No settings were changed.".into());
+    }
+    Ok(first)
+}
+
+fn expand_empty_tag(xml: &str, sp: windower_xml::TagSpan, text: &str) -> String {
+    let header = xml[sp.open_start..sp.header_end - 1]
+        .trim_end()
+        .trim_end_matches('/')
+        .trim_end();
+    let tag = header[1..].split_ascii_whitespace().next().unwrap_or("");
+    format!("{header}>{text}</{tag}>")
 }
 
 pub(super) fn upsert_profile_fields(
@@ -729,79 +670,72 @@ pub(super) fn upsert_profile_fields(
     fields: &[(&str, String)],
     nl: &str,
 ) -> Result<String, String> {
-    let (mut cur, mut matched) = (0usize, None);
-    while let Some(sp) = find_uncommented_tag(raw_xml, cur, "profile") {
-        let attr = decode_xml_entities(
-            extract_attr_value(&raw_xml[sp.open_start..sp.header_end], "name").unwrap_or(""),
-        );
-        if (pname.is_empty() && attr.is_empty())
-            || (!pname.is_empty() && attr.eq_ignore_ascii_case(pname))
-        {
-            matched = Some(sp);
-            break;
-        }
-        cur = sp.close_end;
-    }
-    if let Some(sp) = matched {
-        if sp.self_closing {
-            let mut b = format!("<profile name=\"{}\">{nl}", escape_xml(pname));
-            for (k, v) in fields {
-                b.push_str(&format!("    <{k}>{v}</{k}>{nl}"));
-            }
-            b.push_str("  </profile>");
-            Ok(format!(
-                "{}{b}{}",
-                &raw_xml[..sp.open_start],
-                &raw_xml[sp.close_end..]
-            ))
+    let view = windower_xml::parse(raw_xml)?;
+    let mut updated = raw_xml.to_owned();
+    let Some(profile) = find_profile(&view, pname)? else {
+        let end = view.profiles_end.unwrap_or(view.settings_end);
+        let indent = if view.profiles_end.is_some() {
+            "    "
         } else {
-            let mut body = raw_xml[sp.header_end..sp.inner_end].to_string();
-            for (k, v) in fields {
-                let rep = format!("<{k}>{v}</{k}>");
-                if let Some(tsp) = find_uncommented_tag(&body, 0, k) {
-                    body = format!("{}{rep}{}", &body[..tsp.open_start], &body[tsp.close_end..]);
-                } else {
-                    let trail = body.trim_end_matches([' ', '\t']);
-                    let indent = &body[trail.len()..];
-                    body = if trail.ends_with('\n') {
-                        format!("{trail}    {rep}{nl}{indent}")
-                    } else {
-                        format!("{body}{nl}    {rep}{nl}  ")
-                    };
-                }
-            }
-            Ok(format!(
-                "{}{body}{}",
-                &raw_xml[..sp.header_end],
-                &raw_xml[sp.inner_end..]
-            ))
-        }
-    } else {
-        let in_profs = find_uncommented_tag(raw_xml, 0, "profiles").filter(|p| !p.self_closing);
-        let ind = if in_profs.is_some() { "    " } else { "  " };
-        let mut b = format!("{ind}<profile name=\"{}\">{nl}", escape_xml(pname));
+            "  "
+        };
+        let mut block = format!("{indent}<profile name=\"{}\">{nl}", escape_xml(pname));
         for (k, v) in fields {
-            b.push_str(&format!("{ind}  <{k}>{v}</{k}>{nl}"));
+            block.push_str(&format!("{indent}  <{k}>{v}</{k}>{nl}"));
         }
-        b.push_str(&format!("{ind}</profile>"));
-        if let Some(ps) = in_profs {
-            Ok(format!(
-                "{}{b}{nl}  {}",
-                raw_xml[..ps.inner_end].trim_end_matches([' ', '\t']),
-                &raw_xml[ps.inner_end..]
-            ))
-        } else if let Some(ss) =
-            find_uncommented_tag(raw_xml, 0, "settings").filter(|s| !s.self_closing)
-        {
-            Ok(format!(
-                "{}{b}{nl}{}",
-                raw_xml[..ss.inner_end].trim_end_matches([' ', '\t']),
-                &raw_xml[ss.inner_end..]
-            ))
+        block.push_str(&format!("{indent}</profile>{nl}"));
+        let at = raw_xml[..end].trim_end_matches([' ', '\t']).len();
+        updated.insert_str(at, &block);
+        return Ok(updated);
+    };
+
+    let mut missing = String::new();
+    let mut edits = Vec::new();
+    let block = profile.span;
+    for (key, value) in fields {
+        let mut matches = profile
+            .fields
+            .iter()
+            .filter(|(tag, _)| tag.eq_ignore_ascii_case(key));
+        let Some((_, sp)) = matches.next() else {
+            missing.push_str(&format!("{nl}    <{key}>{value}</{key}>"));
+            continue;
+        };
+        if matches.next().is_some() || raw_xml[sp.header_end..sp.inner_end].contains('<') {
+            return Err(format!(
+                "Custom or duplicate Windower <{key}> setting. No changes were made."
+            ));
+        }
+        if sp.self_closing {
+            edits.push((
+                sp.open_start..sp.close_end,
+                expand_empty_tag(raw_xml, *sp, value),
+            ));
         } else {
-            Err("Malformed Windower settings.xml.".into())
+            edits.push((sp.header_end..sp.inner_end, value.clone()));
         }
     }
+    if block.self_closing {
+        missing.push_str(&format!("{nl}  "));
+        updated.replace_range(
+            block.open_start..block.close_end,
+            &expand_empty_tag(raw_xml, block, &missing),
+        );
+    } else {
+        if !missing.is_empty() {
+            let at = raw_xml[..block.inner_end].trim_end().len();
+            if at == block.inner_end {
+                missing.push_str(&format!("{nl}  "));
+            }
+            updated.insert_str(at, &missing);
+        }
+        // Apply from the end so every range still addresses the original bytes.
+        edits.sort_unstable_by_key(|(r, _)| std::cmp::Reverse(r.start));
+        for (range, text) in edits {
+            updated.replace_range(range, &text);
+        }
+    }
+    Ok(updated)
 }
 
 /// Sync Crystal's display resolution (`0001`/`0002`) and window mode (`0034`) into a Windower 4
@@ -818,7 +752,8 @@ pub fn sync_windower_profile_display(
         return Err("Invalid Windower profile name.".into());
     }
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (settings_path, raw_xml) = load_or_seed_settings_xml(windower_dir)?;
+    let settings = load_or_seed_settings_xml(windower_dir)?;
+    let raw_xml = &settings.xml;
     let nl = if raw_xml.contains("\r\n") { "\r\n" } else { "\n" };
     let wmode = match mode_0034 {
         0 => "Fullscreen",
@@ -830,7 +765,6 @@ pub fn sync_windower_profile_display(
         ("height", height.max(480).to_string()),
         ("windowmode", wmode.to_string()),
     ];
-    let updated = upsert_profile_fields(&raw_xml, pname, &fields, nl)?;
-    write_private_atomic(&settings_path, updated.as_bytes())
-        .map_err(|e| format!("Save Windower settings.xml failed: {e}"))
+    let updated = upsert_profile_fields(raw_xml, pname, &fields, nl)?;
+    settings.save(&updated)
 }

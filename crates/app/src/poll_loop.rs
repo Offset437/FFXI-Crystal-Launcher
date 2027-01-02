@@ -18,6 +18,27 @@ use crystal_core::{
 use gpui_kit::*;
 use std::time::{Duration, Instant};
 
+/// A surviving Linux pad can move to another slot when its neighbour disconnects.
+/// A different button in the tester is an explicit new selection and takes priority.
+#[cfg(target_os = "linux")]
+fn follow_selected_pad(
+    bench: &mut crate::settings_page::PadBenchState,
+    previous: GamepadSnapshot,
+    pads: &[GamepadSnapshot],
+) {
+    if previous.connected && bench.selected_pad_slot == Some(previous.slot) {
+        bench.selected_pad_slot = pads.iter().find(|p| p.evdev_node == previous.evdev_node).map(|p| p.slot);
+    }
+}
+
+fn same_pad(previous: GamepadSnapshot, current: GamepadSnapshot) -> bool {
+    #[cfg(target_os = "linux")]
+    let same = previous.evdev_node == current.evdev_node;
+    #[cfg(not(target_os = "linux"))]
+    let same = previous.slot == current.slot;
+    previous.connected && current.connected && same
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ControllerNavGate {
     pub(crate) hotkey_capturing: bool,
@@ -110,14 +131,14 @@ pub(crate) fn spawn_poll_task(cx: &mut Context<CrystalApp>) -> Task<()> {
                         let hidden_or_min = windows_desktop::is_window_hidden_or_minimized();
                         let ui_visible = !hidden_or_min && app.window_active;
 
-                        let mut dirty = app.engine.poll_events_with_visibility(ui_visible);
+                        let mut dirty = app.engine.poll_with_account_editor(ui_visible, app.sheet_open);
                         if let Some(cmd) = windows_desktop::take_tray_command() {
                             match cmd {
                                 windows_desktop::TrayCommand::PlayAll => {
                                     app.engine.dispatch(EngineAction::LaunchAll);
                                 }
                                 windows_desktop::TrayCommand::ShutdownAll => {
-                                    app.engine.dispatch(EngineAction::ShutdownRunning);
+                                    app.engine.dispatch(EngineAction::ShutdownFromTray);
                                 }
                             }
                             dirty = true;
@@ -126,6 +147,10 @@ pub(crate) fn spawn_poll_task(cx: &mut Context<CrystalApp>) -> Task<()> {
                             app.force_quit = true;
                             windows_desktop::clear_tray();
                             cx.quit();
+                            return;
+                        }
+
+                        if app.poll_game_quit(cx) {
                             return;
                         }
 
@@ -250,6 +275,8 @@ pub(crate) fn spawn_poll_task(cx: &mut Context<CrystalApp>) -> Task<()> {
                         }
                         if active_controller_bench {
                             let all_pads = poll_all_gamepads();
+                            #[cfg(target_os = "linux")]
+                            follow_selected_pad(&mut app.pad_bench, app.live_gamepad, &all_pads);
                             let pad_meta: Vec<(u32, &'static str, bool)> = all_pads
                                 .iter()
                                 .map(|p| {
@@ -276,10 +303,24 @@ pub(crate) fn spawn_poll_task(cx: &mut Context<CrystalApp>) -> Task<()> {
                                 .or_else(|| all_pads.first().copied())
                                 .unwrap_or_default();
                             if gp != app.live_gamepad {
-                                let prev_mask = if gp.connected
-                                    && app.live_gamepad.connected
-                                    && gp.slot == app.live_gamepad.slot
-                                {
+                                let continuing = same_pad(app.live_gamepad, gp);
+                                #[cfg(target_os = "linux")]
+                                if !continuing || app.live_gamepad.slot != gp.slot {
+                                    if !continuing {
+                                        app.pad_bench.remap_slot = None;
+                                    }
+                                    if gp.connected {
+                                        app.pad_bench.family = if gp.is_playstation {
+                                            ControllerFamily::DualSense
+                                        } else {
+                                            ControllerFamily::Xbox
+                                        };
+                                        app.pad_bench.last_event = crystal_core::locale::fmt::switched_to_pad_slot(
+                                            gp.kind_label.unwrap_or("Controller"), gp.slot + 1,
+                                        );
+                                    }
+                                }
+                                let prev_mask = if continuing {
                                     app.live_gamepad.buttons_mask
                                 } else {
                                     gp.buttons_mask
@@ -422,6 +463,30 @@ mod tests {
             buttons_mask,
             ..Default::default()
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[core::prelude::v1::test]
+    fn pad_selection_follows_device_across_peer_disconnect_and_return() {
+        let first = GamepadSnapshot { evdev_node: (4, 100), ..mk_pad(0, true, 0) };
+        let chosen = GamepadSnapshot { evdev_node: (7, 110), ..mk_pad(1, true, PAD_B) };
+        let moved = GamepadSnapshot { slot: 0, ..chosen };
+        let mut bench = crate::settings_page::PadBenchState {
+            selected_pad_slot: Some(1),
+            ..Default::default()
+        };
+        follow_selected_pad(&mut bench, chosen, &[moved]);
+        assert_eq!(bench.selected_pad_slot, Some(0));
+        assert!(same_pad(chosen, moved));
+        follow_selected_pad(&mut bench, moved, &[first, chosen]);
+        assert_eq!(bench.selected_pad_slot, Some(1));
+        bench.selected_pad_slot = Some(0);
+        follow_selected_pad(&mut bench, chosen, &[first, chosen]);
+        assert_eq!(bench.selected_pad_slot, Some(0));
+        let replacement = GamepadSnapshot { evdev_node: (4, 120), ..first };
+        follow_selected_pad(&mut bench, first, &[replacement, chosen]);
+        assert_eq!(bench.selected_pad_slot, None);
+        assert!(!same_pad(first, replacement));
     }
 
     #[core::prelude::v1::test]

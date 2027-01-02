@@ -397,7 +397,11 @@ pub(super) fn build_umu_winetricks_cmd(
     c.env("GAMEID", "umu-default")
         .env("WINEPREFIX", &compat_data)
         .env("UMU_LOG", "1");
-    crate::runner::configure_umu_session_env(&mut c, prefix_active && pfx_initialized);
+    crate::runner::configure_umu_session_env(
+        &mut c,
+        prefix_active && pfx_initialized,
+        crystal_ipc::GraphicsWrapper::Native,
+    );
     c.args(["winetricks", verb]);
     c
 }

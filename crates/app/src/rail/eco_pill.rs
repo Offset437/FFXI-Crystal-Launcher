@@ -199,6 +199,7 @@ pub(super) fn eco_pill_tooltip_text(
     }
 
     let detail: Option<String> = match eco_state {
+        // Legacy-reattach-only: current hosts run Eco / 0-GPU / Ghost natively on XIris.
         EcoRuntimeState::Passthrough => Some(phrase("XIris passthrough", "XIris パススルー").into()),
         EcoRuntimeState::ZoneSafeCap => Some(phrase("Zone cap", "エリア移動上限").into()),
         EcoRuntimeState::CutsceneBoost if !matches!(eco, EcoMode::Full) => {

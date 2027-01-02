@@ -1,7 +1,5 @@
 use super::SupervisorError;
 use crate::config::Installation;
-#[cfg(not(target_os = "windows"))]
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 #[cfg(not(target_os = "windows"))]
@@ -10,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// Normalize an installation's Linux Wine/Proton prefix root so `existing_prefix_active`
-/// (`PROTON_VERB=runinprefix` vs `waitforexitandrun`) is tracked per prefix rather than globally,
+/// is tracked per prefix rather than globally,
 /// unifying `<root>` and `<root>/pfx` for Proton layouts.
 #[cfg(target_os = "windows")]
 pub(super) fn canonical_prefix_key(_install: &Installation) -> Option<PathBuf> {
@@ -19,26 +17,14 @@ pub(super) fn canonical_prefix_key(_install: &Installation) -> Option<PathBuf> {
 
 #[cfg(not(target_os = "windows"))]
 pub(super) fn canonical_prefix_key(install: &Installation) -> Option<PathBuf> {
-    let raw = install
-        .wine_prefix
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| crate::winreg::find_wine_prefix_root(Path::new(install.ffxi_dir.trim())))
-        .or_else(|| crate::winreg::find_wine_prefix_root(Path::new(install.pol_dir.trim())))
-        .or_else(|| std::env::var_os("WINEPREFIX").map(PathBuf::from))
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".wine")))?;
-    let base = if raw
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("pfx"))
-    {
-        raw.parent().unwrap_or(&raw)
-    } else {
-        raw.as_path()
-    };
-    Some(std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf()))
+    let raw = crate::runner::resolve_install_wine_prefix(install)?;
+    let (compat, pfx) = crate::runner::resolve_linux_prefix_dirs(&raw);
+    // Follow a pfx link to its actual bottle before identifying the compatibility root.
+    // Keep new or flat prefixes stable when the launcher later creates pfx -> ".".
+    let resolved = std::fs::canonicalize(pfx)
+        .or_else(|_| std::fs::canonicalize(&compat))
+        .unwrap_or(compat);
+    Some(crate::runner::resolve_linux_prefix_dirs(&resolved).0)
 }
 
 pub(super) fn signal_host_exited(exited: &Arc<(Mutex<bool>, Condvar)>) {

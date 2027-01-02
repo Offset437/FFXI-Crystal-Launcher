@@ -7,7 +7,7 @@ use crate::discovery::{
     query_linux_compositor_window_rect, LinuxCompositor, MonitorInfo, WaylandPlacement,
     WindowControlMode,
 };
-use crystal_ipc::{HostCommand, Telemetry};
+use crystal_ipc::{HookLayer, HostCommand, Telemetry};
 use std::time::{Duration, Instant};
 
 
@@ -182,13 +182,23 @@ impl Engine {
         retry_for_map: bool,
         force_restore_size: bool,
     ) {
-        let Some(acc) = self.config.accounts.get(idx) else {
-            return;
-        };
+        if let Some(req) = self.saved_or_preset_rect_request(idx, retry_for_map, force_restore_size)
+        {
+            self.apply_window_rect_live(req);
+        }
+    }
+
+    pub(super) fn saved_or_preset_rect_request(
+        &self,
+        idx: usize,
+        retry_for_map: bool,
+        force_restore_size: bool,
+    ) -> Option<WindowRectRequest> {
+        let acc = self.config.accounts.get(idx)?;
         let eff_dwords = acc.effective_dwords(&self.config.settings);
         let win_mode = eff_dwords.get("0034").copied().unwrap_or(3);
         if win_mode == 0 {
-            return;
+            return None;
         }
         let monitors = self.effective_monitors();
         let preset = self.config.settings.layout_preset.as_str();
@@ -228,11 +238,52 @@ impl Engine {
                 fallback.3.max(480) as u32,
             )
         };
+        // Tiling Wayland applies placement after the host has created its window. Keep the
+        // saved monitor but use the profile's backbuffer size for automatic placement.
+        let (x, y, width, height) = if !force_restore_size
+            && self.config.settings.restore_window_size
+            && acc.hook == HookLayer::Windower4
+            && acc.virtual_config.windower_profile_size
+            && let Some(prof) = self.find_cached_windower_display_for(acc)
+            && let Some((pw, ph)) = prof.width.zip(prof.height)
+            && crystal_ipc::valid_windower_size((pw, ph))
+        {
+            let target = monitor_for_point(
+                &monitors,
+                x.saturating_add(width as i32 / 2),
+                y.saturating_add(height as i32 / 2),
+            );
+            target.map_or((x, y, pw, ph), |mon| {
+                let (w, h) = mon.physical_to_logical(pw, ph);
+                // Both live resize and native compositor placement select an output by center.
+                // Keep a larger profile from silently crossing onto a differently scaled display.
+                let fit = |origin: i32, size: u32, start: i32, span: i32| {
+                    let center = origin.saturating_add(size as i32 / 2);
+                    if (start..start.saturating_add(span)).contains(&center) {
+                        return origin;
+                    }
+                    let remaining = span.saturating_sub(size as i32);
+                    if remaining < 0 {
+                        start.saturating_add(remaining / 2)
+                    } else {
+                        origin.clamp(start, start.saturating_add(remaining))
+                    }
+                };
+                (
+                    fit(x, w, mon.x, mon.width),
+                    fit(y, h, mon.y, mon.height),
+                    w,
+                    h,
+                )
+            })
+        } else {
+            (x, y, width, height)
+        };
         let apply_size =
             force_restore_size || self.config.settings.restore_window_size || preset == "main_large";
         let fullscreen_preset =
             preset == "fullscreen" && (force_restore_size || !self.config.settings.restore_window_size);
-        self.apply_window_rect_live(WindowRectRequest {
+        Some(WindowRectRequest {
             idx,
             x,
             y,
@@ -241,7 +292,7 @@ impl Engine {
             apply_size,
             fullscreen_preset,
             retry_for_map,
-        });
+        })
     }
 
     pub(super) fn capture_layout_undo(&mut self) {
@@ -683,12 +734,16 @@ pub(super) fn remember_window_rect_in_memory(
     let settings = &config.settings;
     let acc = &mut config.accounts[acc_idx];
     let win_mode = acc.effective_dwords(settings).get("0034").copied().unwrap_or(3);
+    // A launch at the profile size must not replace the saved size when tracking moves.
+    let remember_size = acc.hook != HookLayer::Windower4 || !acc.virtual_config.windower_profile_size;
     if win_mode != 0
         && (acc.virtual_config.window_pos != Some((rx, ry))
-            || acc.virtual_config.window_size != Some((rw, rh)))
+            || (remember_size && acc.virtual_config.window_size != Some((rw, rh))))
     {
         acc.virtual_config.window_pos = Some((rx, ry));
-        acc.virtual_config.window_size = Some((rw, rh));
+        if remember_size {
+            acc.virtual_config.window_size = Some((rw, rh));
+        }
         true
     } else {
         false

@@ -4,14 +4,12 @@ use super::process::{
 };
 #[cfg(not(target_os = "windows"))]
 use super::{PendingSiblingRequest, SiblingAnchorHandle, SiblingSpawnAttempt, SIBLING_SPAWN_TIMEOUT};
-use super::{ActiveHost, ReattachTarget, SessionEvent, Supervisor, SupervisorError};
+use super::{ActiveHost, ReattachTarget, Supervisor, SupervisorError};
 #[cfg(not(target_os = "windows"))]
 use crate::runner;
 #[cfg(not(target_os = "windows"))]
 use crystal_ipc::GraphicsWrapper;
-use crystal_ipc::{
-    decode_token_hex, write_client_handshake, HostCommand, HostEvent, RuntimeStage,
-};
+use crystal_ipc::{HostCommand, decode_token_hex, write_client_handshake};
 use std::net::{SocketAddr, TcpStream};
 #[cfg(not(target_os = "windows"))]
 use std::path::PathBuf;
@@ -266,12 +264,8 @@ impl Supervisor {
                 }
             };
             signal_host_exited(&exited);
-            let exit_code = reported_code.unwrap_or(if clean_exit_seen { 0 } else { -1 });
+            let exit_code = ctx.finish(clean_exit_seen, reported_code, || None);
             if !detached.load(Ordering::Acquire) {
-                let _ = evt_tx.send(SessionEvent {
-                    account_id: account_id.clone(),
-                    event: HostEvent::Stage(RuntimeStage::Exited { code: exit_code }),
-                });
                 logs.info(
                     "supervisor",
                     format!("Reattached host '{account_id}' exited with code {exit_code}"),

@@ -49,6 +49,15 @@ pub(super) struct DirectProgressWire {
 }
 
 impl DirectProgressWire {
+    /// The helper can install from local media without fetching live patches.
+    /// A successful exit alone says nothing about the patch versions.
+    #[cfg(any(target_os = "windows", test))]
+    pub(super) fn setup_summary(last: Option<Self>) -> String {
+        last.filter(|p| p.done && p.error.is_none() && !p.detail.trim().is_empty())
+            .map(|p| p.detail)
+            .unwrap_or_else(|| "Check for PlayOnline and FFXI updates.".into())
+    }
+
     pub(super) fn write_to(&self, progress_file: Option<&Path>) {
         if let Some(pf) = progress_file
             && crate::util::reject_ancestor_symlinks(pf).is_ok()
@@ -403,7 +412,7 @@ pub(super) fn try_run_direct_official_setup(
                 } else {
                     "Starting fast direct PlayOnline & FFXI install…".into()
                 },
-                detail: "Approve the UAC prompt once — streams official files and patches straight to latest version.".into(),
+                detail: "Review the Windows prompt for Crystal Launcher. Live updates require an internet connection.".into(),
                 parts_done: 0,
                 parts_total: 1,
                 bytes_done: 0,
@@ -490,10 +499,7 @@ pub(super) fn try_run_direct_official_setup(
                 .unwrap_or_else(|| format!("Direct installer exited with code {code}"));
             return Err(InstallerError::Setup(detail));
         }
-        let summary = final_wire
-            .map(|w| w.detail)
-            .unwrap_or_else(|| "PlayOnline & FINAL FANTASY XI installed and patched.".into());
-        Ok(Some(summary))
+        Ok(Some(DirectProgressWire::setup_summary(final_wire)))
     }
 
     #[cfg(not(target_os = "windows"))]

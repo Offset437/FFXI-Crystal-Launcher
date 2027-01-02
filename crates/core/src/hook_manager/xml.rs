@@ -1,19 +1,15 @@
 //! Comment-preserving XML helpers and bounded file I/O for Windower 4 & Ashita v4 configs.
 
 use super::sanitize_meta_text;
-use crate::util::{is_real_file, reject_if_symlink, write_private_atomic};
+use crate::util::{
+    ScratchDir, is_real_file, move_new_file, reject_if_symlink, replace_verified,
+    write_private_atomic,
+};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct TagSpan {
-    pub open_start: usize,
-    pub header_end: usize,
-    pub inner_end: usize,
-    pub close_end: usize,
-    pub self_closing: bool,
-}
+use crystal_ipc::windower_xml::TagSpan;
 
 const MAX_ORIG_BACKUP_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -36,19 +32,52 @@ pub(super) fn ensure_one_time_orig_backup(target: &Path) -> Result<(), String> {
                 "Refused backup for {fname}: file exceeds 4 MiB safety limit."
             ));
         }
-        write_private_atomic(&orig, &bytes)
+        save_checked_config(&orig, None, &bytes)
             .map_err(|e| format!("Backup {orig_name} failed: {e}"))?;
     }
     Ok(())
 }
 
+/// The launcher lock does not cover the tool or an editor. Recheck the exact
+/// bytes on every retry and never replace a newly created file or a backup.
+pub(super) fn save_checked_config(
+    path: &Path,
+    before: Option<&[u8]>,
+    after: &[u8],
+) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing config directory"))?;
+    let unchanged = || {
+        let Some(expected) = before else {
+            return Ok(false);
+        };
+        Ok(read_bounded_bytes(path, expected.len() as u64).as_deref() == Some(expected))
+    };
+    if before == Some(after) && unchanged()? {
+        return Ok(());
+    }
+    let stage = ScratchDir::new_in(dir, ".crystal-settings")?;
+    let staged = stage.path().join("new");
+    write_private_atomic(&staged, after)?;
+    if before.is_some() {
+        replace_verified(dir, &staged, path, unchanged)
+    } else {
+        move_new_file(&staged, path)
+    }
+}
+
 pub(super) fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
+    String::from_utf8(read_bounded_bytes(path, max_bytes)?).ok()
+}
+
+pub(super) fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     if !is_real_file(path) {
         return None;
     }
     let mut raw = Vec::new();
     File::open(path).ok()?.take(max_bytes + 1).read_to_end(&mut raw).ok()?;
-    (raw.len() as u64 <= max_bytes && !raw.contains(&0)).then(|| String::from_utf8(raw).ok())?
+    (raw.len() as u64 <= max_bytes && !raw.contains(&0)).then_some(raw)
 }
 
 /// Strip all `<!-- ... -->` XML comments from `xml`.
@@ -141,59 +170,6 @@ pub(super) fn find_uncommented_tag(xml: &str, from: usize, tag: &str) -> Option<
 pub(super) fn extract_tag_value(xml: &str, tag: &str) -> Option<String> {
     let sp = find_uncommented_tag(xml, 0, tag)?;
     (!sp.self_closing).then(|| xml[sp.header_end..sp.inner_end].trim().to_string())
-}
-
-pub(super) fn extract_all_tag_values(xml: &str, tag: &str) -> Vec<String> {
-    let (mut out, mut cur) = (Vec::new(), 0usize);
-    while let Some(sp) = find_uncommented_tag(xml, cur, tag) {
-        if !sp.self_closing {
-            let v = xml[sp.header_end..sp.inner_end].trim();
-            if !v.is_empty() {
-                out.push(v.to_string());
-            }
-        }
-        cur = sp.close_end;
-    }
-    out
-}
-
-pub(super) fn extract_attr_value<'a>(header: &'a str, attr: &str) -> Option<&'a str> {
-    let (start, end) = find_attr_value_span(header, attr)?;
-    Some(&header[start..end])
-}
-
-fn find_attr_value_span(header: &str, attr: &str) -> Option<(usize, usize)> {
-    let (lower, mut cur) = (header.to_ascii_lowercase(), 0usize);
-    let attr_lower = attr.to_ascii_lowercase();
-    while let Some(rel) = lower[cur..].find(&attr_lower) {
-        let pos = cur + rel;
-        let before_ok = pos == 0 || header.as_bytes()[pos - 1].is_ascii_whitespace();
-        let after_start = pos + attr_lower.len();
-        let after = header[after_start..].trim_start();
-        if before_ok
-            && let Some(after_eq) = after.strip_prefix('=')
-            && let Some(q) = after_eq.trim_start().chars().next()
-            && (q == '"' || q == '\'')
-        {
-            let trimmed_eq = after_eq.trim_start();
-            let val_start = header.len() - trimmed_eq.len() + 1;
-            if let Some(end_rel) = header[val_start..].find(q) {
-                return Some((val_start, val_start + end_rel));
-            }
-        }
-        cur = after_start;
-    }
-    None
-}
-
-pub(super) fn replace_attr_value(header: &str, attr: &str, new_val_escaped: &str) -> Option<String> {
-    let (start, end) = find_attr_value_span(header, attr)?;
-    Some(format!(
-        "{}{}{}",
-        &header[..start],
-        new_val_escaped,
-        &header[end..]
-    ))
 }
 
 #[cfg(test)]

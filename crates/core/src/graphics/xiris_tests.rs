@@ -66,6 +66,253 @@ use super::*;
         assert!(!is_xiris_release_newer("v1.0.4", "v1.0.3"));
     }
 
+    /// Stand in for the recorded hashes of a verified release in synthetic addon fixtures.
+    pub(crate) fn record_stock_templates(dir: &Path) {
+        let mut hashes = std::collections::BTreeMap::new();
+        for sub in ["addons/xiris", "windower/xiris"] {
+            for entry in fs::read_dir(dir.join(sub)).unwrap() {
+                let file = entry.unwrap().path();
+                let key = normalize_manifest_rel(file.strip_prefix(dir).unwrap());
+                hashes.insert(key, crate::util::sha256_file_hex(&file).unwrap());
+            }
+        }
+        let manifest = XIrisManifest {
+            version: "test".into(),
+            asset_name: "test.zip".into(),
+            sha256: Some("a".repeat(64)),
+            files: hashes.keys().cloned().collect(),
+            addon_sha256: hashes,
+            linux_sha256: Default::default(),
+        };
+        fs::write(dir.join("xiris-manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn imported_player_templates_are_never_claimed_by_a_later_release() {
+        let root = TestDir::new("xiris-manual-templates");
+        let host = root.join("host.exe");
+        fs::write(&host, fake_pe_bytes()).unwrap();
+        let source = root.join("source");
+        let wrapper = xiris_dir(&root);
+        let windower = root.join("Windower");
+        let ashita = root.join("Ashita");
+        let paths = [("windower/xiris/xiris.lua", &windower), ("addons/xiris/xiris.lua", &ashita)];
+        let other = root.join("official");
+        for dir in [&source, &other] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("d3d8.dll"), fake_pe_bytes()).unwrap();
+            fs::write(dir.join("xiris-helper.exe"), fake_pe_bytes()).unwrap();
+        }
+        for (rel, tool) in paths {
+            for file in [source.join(rel), tool.join("addons/xiris/xiris.lua")] {
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, b"-- edited before import").unwrap();
+            }
+            fs::create_dir_all(other.join(rel).parent().unwrap()).unwrap();
+            fs::write(other.join(rel), b"-- upstream update").unwrap();
+            assert!(!xiris_addon_template_valid(&source, rel));
+        }
+        let imported = import_xiris_from_dir(&source, &root, &host, Some(&windower), Some(&ashita)).unwrap();
+        assert_eq!(imported.addon_warnings.len(), 2);
+        for (rel, tool) in paths {
+            assert!(!xiris_addon_template_valid(&wrapper, rel));
+            assert!(!tool.join("addons/xiris/.crystal-addon-files.json").exists());
+        }
+        let fresh = root.join("fresh");
+        fs::create_dir(&fresh).unwrap();
+        assert!(install_xiris_addons(&root, Some(&fresh), None).is_err());
+        assert!(!fresh.join("addons").exists());
+        stage_xiris_files(&wrapper, &host, &other, &xiris_fallback_release()).unwrap();
+        let (changed, warnings) = refresh_existing_xiris_addons(&wrapper, Some(&windower), Some(&ashita));
+        assert!(changed.is_empty());
+        assert_eq!(warnings.len(), 2);
+        remove_xiris(&root).unwrap();
+        for (rel, tool) in paths {
+            for file in [source.join(rel), wrapper.join(rel), tool.join("addons/xiris/xiris.lua")] {
+                assert_eq!(fs::read(file).unwrap(), b"-- edited before import");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mixed_case_manual_drop_syncs_both_linux_shims_and_can_be_removed() {
+        let root = TestDir::new("xiris-direct-case");
+        let dir = xiris_dir(&root);
+        fs::create_dir_all(dir.join("XIris")).unwrap();
+        fs::write(dir.join("D3D8.DLL"), fake_pe_bytes()).unwrap();
+        fs::write(dir.join("XIris/XIris-Helper.exe"), fake_pe_bytes()).unwrap();
+        let host = root.join("host.exe");
+        fs::write(&host, fake_pe_bytes()).unwrap();
+        assert!(xiris_installed(&dir));
+        sync_xiris_host(&dir, &host).unwrap();
+        if !XIRIS_LINUX_D3D12_SHIM32.is_empty() && !XIRIS_LINUX_D3D12_SHIM64.is_empty() {
+            assert_eq!(fs::read(dir.join("d3d12.dll")).unwrap(), XIRIS_LINUX_D3D12_SHIM32);
+            assert_eq!(fs::read(dir.join("XIris/d3d12.dll")).unwrap(), XIRIS_LINUX_D3D12_SHIM64);
+        }
+        let update = root.join("released");
+        fs::create_dir_all(update.join("xiris")).unwrap();
+        let new_dll = fake_pe_bytes_tagged(b"updated");
+        fs::write(update.join("d3d8.dll"), &new_dll).unwrap();
+        fs::write(update.join("xiris/xiris-helper.exe"), fake_pe_bytes()).unwrap();
+        stage_xiris_files(&dir, &host, &update, &xiris_fallback_release()).unwrap();
+        assert!(!dir.join("d3d8.dll").exists());
+        assert!(!dir.join("xiris").exists());
+        assert_eq!(fs::read(dir.join("D3D8.DLL")).unwrap(), new_dll);
+        remove_xiris(&root).unwrap();
+        assert!(!xiris_installed(&dir));
+        assert!(!dir.join("D3D8.DLL").exists());
+        assert!(!dir.join("XIris/XIris-Helper.exe").exists());
+        assert!(!dir.join("XIris/d3d12.dll").exists());
+    }
+
+    #[test]
+    fn xiris_addons_keep_local_edits_on_refresh_and_manual_install() {
+        let root = TestDir::new("xiris-protected-addons");
+        let dir = xiris_dir(&root);
+        let windower = root.join("Windower");
+        let ashita = root.join("Ashita");
+        let local = windower.join("Addons/XIris");
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&ashita).unwrap();
+        for path in ["windower/xiris", "addons/xiris"] {
+            fs::create_dir_all(dir.join(path)).unwrap();
+            fs::write(dir.join(path).join("xiris.lua"), "stock v1").unwrap();
+            fs::write(dir.join(path).join("helper.lua"), "helper v1").unwrap();
+        }
+        fs::write(dir.join("d3d8.dll"), fake_pe_bytes()).unwrap();
+        fs::write(dir.join("xiris-helper.exe"), fake_pe_bytes()).unwrap();
+        record_stock_templates(&dir);
+        assert!(refresh_existing_xiris_addons(&dir, Some(&windower), Some(&ashita)).0.is_empty());
+        assert!(!local.join("xiris.lua").exists());
+        #[cfg(target_os = "linux")]
+        {
+            fs::create_dir(windower.join("Addons/xiris")).unwrap();
+            let conflict = install_xiris_addons(&root, Some(&windower), None).unwrap_err();
+            assert_eq!(conflict.kind(), io::ErrorKind::AlreadyExists);
+            assert!(!windower.join("Addons/xiris/xiris.lua").exists());
+            fs::remove_dir(windower.join("Addons/xiris")).unwrap();
+        }
+        install_xiris_addons(&root, Some(&windower), Some(&ashita)).unwrap();
+        fs::write(local.join("helper.lua"), "edited by player").unwrap();
+        for path in ["windower/xiris", "addons/xiris"] {
+            fs::write(dir.join(path).join("xiris.lua"), "stock v2").unwrap();
+            fs::write(dir.join(path).join("helper.lua"), "helper v2").unwrap();
+            fs::write(dir.join(path).join("new.lua"), "new helper").unwrap();
+        }
+        record_stock_templates(&dir);
+        let (refreshed, warnings) = refresh_existing_xiris_addons(&dir, Some(&windower), Some(&ashita));
+        assert_eq!(refreshed, ["Ashita v4"]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Windower 4") && warnings[0].contains("helper.lua"));
+        assert_eq!(
+            install_xiris_addons(&root, Some(&windower), None).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(xiris_addon_status(Some(&windower), None).windower_installed);
+        assert_eq!(fs::read(local.join("xiris.lua")).unwrap(), b"stock v1");
+        assert_eq!(fs::read(local.join("helper.lua")).unwrap(), b"edited by player");
+        assert!(!local.join("new.lua").exists());
+        assert_eq!(fs::read(ashita.join("addons/xiris/xiris.lua")).unwrap(), b"stock v2");
+        assert!(refresh_existing_xiris_addons(&dir, None, Some(&ashita)).0.is_empty());
+        #[cfg(not(windows))]
+        assert!(!windower.join("addons").exists());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn xiris_respects_a_custom_d3d12_pair_on_launch_update_and_removal() {
+        for custom in ["D3D12.DLL", "xiris/D3D12.DLL"] {
+            let root = TestDir::new("xiris-custom-runtime");
+            let dir = xiris_dir(&root);
+            let host = root.join("pol.exe");
+            let src = root.join("fresh");
+            fs::write(&host, b"new host").unwrap();
+            fs::create_dir_all(src.join("xiris")).unwrap();
+            fs::write(src.join("d3d8.dll"), fake_pe_bytes()).unwrap();
+            fs::write(src.join("xiris/xiris-helper.exe"), fake_pe_bytes()).unwrap();
+            fs::create_dir_all(dir.join("xiris")).unwrap();
+            fs::write(dir.join(custom), b"player runtime").unwrap();
+            let verify = || {
+                assert_eq!(fs::read(dir.join(custom)).unwrap(), b"player runtime");
+                assert!(!dir.join("d3d12.dll").exists());
+                assert!(!dir.join("xiris/d3d12.dll").exists());
+            };
+            stage_xiris_files(&dir, &host, &src, &xiris_fallback_release()).unwrap();
+            verify();
+            let synced = sync_xiris_host(&dir, &host).unwrap();
+            assert_eq!(fs::read(synced).unwrap(), b"new host");
+            verify();
+            remove_xiris(&root).unwrap();
+            verify();
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn legacy_upgrade_prunes_only_unchanged_copies_and_keeps_colliding_logs() {
+        let root = TestDir::new("xiris-legacy-data");
+        let dir = xiris_dir(&root);
+        let host = root.join("pol.exe");
+        fs::write(&host, b"host").unwrap();
+        let legacy = root.join("old");
+        let fresh = root.join("fresh");
+        for src in [&legacy, &fresh] {
+            fs::create_dir_all(src).unwrap();
+            fs::write(src.join("d3d8.dll"), fake_pe_bytes()).unwrap();
+        }
+        fs::write(legacy.join("xiris-helper.exe"), fake_pe_bytes()).unwrap();
+        fs::write(legacy.join("dxil.dll"), fake_pe_bytes()).unwrap();
+        fs::create_dir(fresh.join("xiris")).unwrap();
+        fs::write(fresh.join("xiris/xiris-helper.exe"), fake_pe_bytes()).unwrap();
+        let update = |src| stage_xiris_files(&dir, &host, src, &xiris_fallback_release()).unwrap();
+        update(&legacy);
+        let helper = dir.join("linux-helper");
+        fs::create_dir_all(&helper).unwrap();
+        let exe = helper.join("xiris-helper.exe");
+        if exe.exists() {
+            let permissions = fs::metadata(&exe).unwrap().permissions();
+            let mut locked = permissions.clone();
+            locked.set_readonly(true);
+            fs::set_permissions(&exe, locked).unwrap();
+            let new_helper = fake_pe_bytes_tagged(b"next helper");
+            fs::write(legacy.join("xiris-helper.exe"), &new_helper).unwrap();
+            update(&legacy);
+            assert_eq!(fs::read(&exe).unwrap(), fake_pe_bytes());
+            assert!(fs::metadata(&exe).unwrap().permissions().readonly());
+            fs::set_permissions(&exe, permissions).unwrap();
+            update(&legacy);
+            assert_eq!(fs::read(&exe).unwrap(), new_helper);
+        }
+        if helper.join("dxil.dll").exists() {
+            fs::remove_file(helper.join("dxil.dll")).unwrap();
+        }
+        let player = [
+            ("linux-helper/dxil.dll", "edited copy"),
+            ("linux-helper/custom.dll", "manual install"),
+            ("linux-helper/MyPreset.ini", "preset"),
+            ("linux-helper/game.log", "old"),
+            ("game.log", "current"),
+        ];
+        for (rel, text) in player {
+            fs::write(dir.join(rel), text).unwrap();
+        }
+        let verify = || {
+            for (rel, text) in player {
+                assert_eq!(fs::read_to_string(dir.join(rel)).unwrap(), text);
+            }
+        };
+        update(&legacy);
+        verify();
+        update(&fresh);
+        verify();
+        assert!(!helper.join("xiris-helper.exe").exists());
+        sync_xiris_host(&dir, &host).unwrap();
+        verify();
+        remove_xiris(&root).unwrap();
+        verify();
+    }
+
     #[test]
     fn xiris_staging_updates_prunes_stale_dlls_blocks_sidecars_refreshes_addons_and_preserves_logs() {
         let root = TestDir::new("xiris");
@@ -130,8 +377,8 @@ use super::*;
         assert_eq!(
             installed,
             vec![
-                "Windower 4 (auto-loaded · //xiris)".to_string(),
-                "Ashita v4 (auto-loaded · /xiris)".to_string(),
+                "Windower 4 (//xiris)".to_string(),
+                "Ashita v4 (/xiris)".to_string(),
             ]
         );
         let status = xiris_addon_status(Some(&windower_dir), Some(&ashita_dir));
@@ -155,8 +402,9 @@ use super::*;
         rel_v2.tag = "v1.0.4".into();
         rel_v2.asset_name = "XIris-1.0.4.zip".into();
         stage_xiris_files(&dir, &host_v2, &root.join("unpacked_v2"), &rel_v2).unwrap();
-        let refreshed = refresh_existing_xiris_addons(&dir, Some(&windower_dir), Some(&ashita_dir));
+        let (refreshed, warnings) = refresh_existing_xiris_addons(&dir, Some(&windower_dir), Some(&ashita_dir));
         assert_eq!(refreshed, vec!["Windower 4", "Ashita v4"]);
+        assert!(warnings.is_empty());
 
         assert_eq!(xiris_installed_version(&data_dir).as_deref(), Some("v1.0.4"));
         assert!(
@@ -221,7 +469,7 @@ use super::*;
         let rel_v13 = xiris_fallback_release();
         stage_xiris_files(&dir, &host_v2, &unpacked_v13, &rel_v13).unwrap();
         assert!(xiris_installed(&dir));
-        assert_eq!(xiris_installed_version(&data_dir).as_deref(), Some("v1.0.14"));
+        assert_eq!(xiris_installed_version(&data_dir).as_deref(), Some(rel_v13.tag.as_str()));
         assert!(dir.join("xiris/xiris-helper.exe").is_file());
         assert!(dir.join("xiris/amd_fidelityfx_denoiser_dx12.dll").is_file());
         assert!(dir.join("xiris/nvngx_dlss.dll").is_file());
@@ -424,47 +672,158 @@ use super::*;
     }
 
     #[test]
+    fn sync_xiris_fps_limits_creates_missing_ini_and_respects_read_only_settings() {
+        let dir = TestDir::new("xiris-fps-protected");
+        let ini = dir.join("xiris.ini");
+        assert!(sync_xiris_fps_limits(&dir, Some(60)).unwrap());
+        assert!(fs::read_to_string(&ini).unwrap().contains("fps_limit = 60"));
+
+        let edited = b"[native]\r\nfps_limit = 60 ; user note\r\nfps_background = 30\r\n";
+        fs::write(&ini, edited).unwrap();
+        let writable = fs::metadata(&ini).unwrap().permissions();
+        let mut locked = writable.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&ini, locked).unwrap();
+        assert!(!sync_xiris_fps_limits(&dir, Some(60)).unwrap());
+        assert!(sync_xiris_fps_limits(&dir, Some(90)).is_err());
+        assert!(fs::metadata(&ini).unwrap().permissions().readonly());
+        assert_eq!(fs::read(&ini).unwrap(), edited);
+
+        fs::set_permissions(&ini, writable).unwrap();
+        assert!(sync_xiris_fps_limits(&dir, Some(90)).unwrap());
+        let expected = b"[native]\r\nfps_limit = 90 ; user note\r\nfps_background = 30\r\n";
+        assert_eq!(fs::read(&ini).unwrap(), expected);
+    }
+
+    #[test]
     fn sync_xiris_fps_limits_creates_updates_preserves_comments_and_never_clobbers_when_off() {
         let dir = TestDir::new("xiris-fps-ini");
         let ini = dir.join("xiris.ini");
 
-        // When both caps are None (Off / Full), never create or touch xiris.ini.
-        assert!(!sync_xiris_fps_limits(dir.path(), None, None).unwrap());
+        // When foreground cap is None (Off), never create or touch xiris.ini.
+        assert!(!sync_xiris_fps_limits(dir.path(), None).unwrap());
         assert!(!ini.exists());
 
         // Seed existing user xiris.ini with unrelated sections and comments.
         let initial = "# User XIris settings\n[rendering]\nrt_bounces = 2\n";
         fs::write(&ini, initial).unwrap();
 
-        // Still untouched when Crystal caps are None.
-        assert!(!sync_xiris_fps_limits(dir.path(), None, None).unwrap());
+        // Still untouched when Crystal cap is None.
+        assert!(!sync_xiris_fps_limits(dir.path(), None).unwrap());
         assert_eq!(fs::read_to_string(&ini).unwrap(), initial);
 
         // Setting fg_cap creates [native] section with only fps_limit.
-        assert!(sync_xiris_fps_limits(dir.path(), Some(120), None).unwrap());
+        assert!(sync_xiris_fps_limits(dir.path(), Some(120)).unwrap());
         let after_fg = fs::read_to_string(&ini).unwrap();
         assert!(after_fg.contains("# User XIris settings\n"));
         assert!(after_fg.contains("rt_bounces = 2\n"));
         assert!(after_fg.contains("[native]\nfps_limit = 120\n"));
         assert!(!after_fg.contains("fps_background"));
 
-        // Re-running with identical values is a no-op (returns Ok(false)).
-        assert!(!sync_xiris_fps_limits(dir.path(), Some(120), None).unwrap());
+        // Re-running with identical value is a no-op (returns Ok(false)).
+        assert!(!sync_xiris_fps_limits(dir.path(), Some(120)).unwrap());
 
-        // Adding bg_fps inserts fps_background under existing [native] without clobbering fps_limit.
-        assert!(sync_xiris_fps_limits(dir.path(), None, Some(15)).unwrap());
-        let after_bg = fs::read_to_string(&ini).unwrap();
-        assert!(after_bg.contains("fps_limit = 120\n"));
-        assert!(after_bg.contains("fps_background = 15\n"));
-
-        // Updating in place preserves inline comments and trailing sections.
-        let with_comments = "; Header\r\n[native]\r\n; keep comment\r\nfps_limit = 60 ; user note\r\nother_key = true\r\n\r\n[post]\r\nbloom = 1\r\n";
+        // Updating in place preserves inline comments, user fps_background, and trailing sections.
+        let with_comments = "; Header\r\n[native]\r\n; keep comment\r\nfps_limit = 60 ; user note\r\nfps_background = 30\r\nother_key = true\r\n\r\n[post]\r\nbloom = 1\r\n";
         fs::write(&ini, with_comments).unwrap();
-        assert!(sync_xiris_fps_limits(dir.path(), Some(144), Some(12)).unwrap());
+        assert!(sync_xiris_fps_limits(dir.path(), Some(144)).unwrap());
         let updated = fs::read_to_string(&ini).unwrap();
         assert!(updated.contains("; keep comment\r\n"));
         assert!(updated.contains("fps_limit = 144 ; user note\r\n"));
+        assert!(updated.contains("fps_background = 30\r\n"));
         assert!(updated.contains("other_key = true\r\n"));
-        assert!(updated.contains("fps_background = 12\r\n"));
         assert!(updated.contains("[post]\r\nbloom = 1\r\n"));
+    }
+
+    #[test]
+    fn xiris_read_only_binary_keeps_its_link_and_blocks_an_upgrade_before_writes() {
+        let root = TestDir::new("xiris-locked-binary");
+        let dir = xiris_dir(&root);
+        let source = root.join("release");
+        let host = root.join("pol.exe");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(&host, b"Crystal host").unwrap();
+        for file in ["d3d8.dll", "xiris-helper.exe", "dxil.dll"] {
+            fs::write(source.join(file), fake_pe_bytes()).unwrap();
+        }
+        let install = || stage_xiris_files(&dir, &host, &source, &xiris_fallback_release());
+        install().unwrap();
+        let dll = dir.join("dxil.dll");
+        let peer = dir.join("linux-helper/dxil.dll");
+        fs::create_dir_all(peer.parent().unwrap()).unwrap();
+        if peer.exists() {
+            fs::remove_file(&peer).unwrap();
+        }
+        fs::hard_link(&dll, &peer).unwrap();
+        let original = fs::metadata(&dll).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&peer, locked).unwrap();
+        install().unwrap();
+        let verify = || {
+            for path in [&dll, &peer] {
+                assert_eq!(fs::read(path).unwrap(), fake_pe_bytes());
+                assert!(fs::metadata(path).unwrap().permissions().readonly());
+            }
+        };
+        verify();
+        fs::write(source.join("d3d8.dll"), fake_pe_bytes_tagged(b"new renderer")).unwrap();
+        fs::write(source.join("dxil.dll"), fake_pe_bytes_tagged(b"new library")).unwrap();
+        assert!(install().is_err());
+        assert_eq!(fs::read(dir.join("d3d8.dll")).unwrap(), fake_pe_bytes());
+        verify();
+        remove_xiris(&root).unwrap();
+        verify();
+        fs::set_permissions(&dll, original).unwrap();
+        assert!(!fs::metadata(&peer).unwrap().permissions().readonly());
+        install().unwrap();
+        assert_eq!(fs::read(&dll).unwrap(), fake_pe_bytes_tagged(b"new library"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn xiris_busy_renderer_stays_intact_until_an_explicit_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let root = TestDir::new("xiris-busy");
+        let dir = xiris_dir(&root);
+        let source = root.join("release");
+        let host = root.join("pol.exe");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(&host, b"Crystal host").unwrap();
+        fs::write(source.join("xiris-helper.exe"), fake_pe_bytes()).unwrap();
+        fs::write(source.join("d3d8.dll"), fake_pe_bytes()).unwrap();
+        let install = || stage_xiris_files(&dir, &host, &source, &xiris_fallback_release());
+        install().unwrap();
+        let renderer = dir.join("d3d8.dll");
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&renderer)
+            .unwrap();
+        let next = fake_pe_bytes_tagged(b"replacement");
+        fs::write(source.join("d3d8.dll"), &next).unwrap();
+        assert!(install().is_err());
+        assert_eq!(fs::read(&renderer).unwrap(), fake_pe_bytes());
+        drop(held);
+        install().unwrap();
+        assert_eq!(fs::read(&renderer).unwrap(), next);
+    }
+
+    #[test]
+    fn xiris_read_only_binary_survives_fallback_removal_without_a_manifest() {
+        let root = TestDir::new("xiris-locked-remove");
+        let dir = xiris_dir(&root);
+        fs::create_dir_all(dir.join("xiris")).unwrap();
+        let path = dir.join("xiris/DxIl.DLL");
+        fs::write(&path, b"player library").unwrap();
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&path, locked).unwrap();
+        remove_xiris(&root).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"player library");
+        assert!(fs::metadata(&path).unwrap().permissions().readonly());
+        fs::set_permissions(path, original).unwrap();
     }

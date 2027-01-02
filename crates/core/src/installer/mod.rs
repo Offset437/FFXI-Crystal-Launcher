@@ -70,16 +70,16 @@ pub use direct_install::{repair_installation_registration, run_direct_install_cl
 #[cfg(target_os = "windows")]
 pub use direct_install::run_apply_install_reg_cli_from_file;
 pub use download::run_download_official_installer;
+pub(crate) use extract::run_setup_with_registration;
 pub use extract::{run_extract_official_installer, run_official_setup};
 pub(crate) use transport::{download_file_resumable, fetch_page_html};
 pub use wine_tools::{
     prefix_has_dotnet48, prefix_missing_windower_linux_verbs, run_install_windower_linux_deps,
     run_windower4_bootstrapper,
 };
+pub(crate) use direct_cli::default_direct_install_dirs;
 pub(crate) use tools::extract_zip_archive;
 
-/// Estimated fallback size (~7.7 GB) used only if a server omits `Content-Length`.
-pub(super) const ESTIMATED_TOTAL_BYTES: u64 = 7_700_000_000;
 /// Concurrent HTTP range streams across all parts to saturate broadband / gigabit links.
 pub(super) const MAX_PARALLEL_STREAMS: usize = 16;
 /// 16 MiB byte-range slice size: fast TCP window ramp-up, near-zero tail drag, fine resume granularity.
@@ -171,14 +171,61 @@ pub struct InstallJobProgress {
     pub parts_done: usize,
     pub parts_total: usize,
     pub bytes_done: u64,
+    /// Zero if the current operation has no reliable total in the same units as `bytes_done`.
     pub bytes_total: u64,
     pub rescan_installs: bool,
     pub part_percents: Vec<u8>,
 }
 
 impl InstallJobProgress {
+    pub fn display_bytes(&self) -> Option<String> {
+        (self.bytes_done > 0 || self.bytes_total > 0)
+            .then(|| ProgressBytes::new(self.bytes_done, self.bytes_total).to_string())
+    }
+
+    /// Setup also has milestones (registration, for example) with no byte counter.
+    pub fn display_percent(&self) -> Option<u8> {
+        if self.active && (self.bytes_total == 0 || self.bytes_done > self.bytes_total)
+            && (self.stage != InstallStage::RunningSetup || self.bytes_done > 0 || self.percent == 0)
+        {
+            return None;
+        }
+        Some(self.percent.min(if self.active { 99 } else { 100 }))
+    }
+
     fn emit(tx: &Sender<Self>, msg: Self) {
         let _ = tx.send(msg);
+    }
+}
+
+/// A byte counter for one stage. A missing or stale total must not turn an
+/// observed byte count into a false completion percentage or ETA.
+#[derive(Clone, Copy)]
+struct ProgressBytes {
+    done: u64,
+    total: u64,
+}
+
+impl ProgressBytes {
+    fn new(done: u64, total: u64) -> Self {
+        Self { done, total: if done > total { 0 } else { total } }
+    }
+
+    fn percent(self, start: u8, end: u8) -> u8 {
+        if self.total == 0 {
+            return start;
+        }
+        start + (u128::from(self.done) * u128::from(end - start) / u128::from(self.total)) as u8
+    }
+}
+
+impl std::fmt::Display for ProgressBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&format_bytes(self.done))?;
+        if self.total > 0 {
+            write!(f, " / {}", format_bytes(self.total))?;
+        }
+        Ok(())
     }
 }
 

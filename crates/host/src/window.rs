@@ -276,9 +276,6 @@ impl GfxRuntimeState {
     /// Align Win32 window visibility with `eco.should_hide_window()` via non-blocking
     /// `ShowWindowAsync` so IPC commands hide/reveal Ghost windows immediately.
     pub fn sync_window_visibility(&self) {
-        if self.is_passthrough_only() {
-            return;
-        }
         let want_hidden = self.eco.should_hide_window();
         if want_hidden == self.window_hidden.load(Ordering::Acquire) {
             return;
@@ -408,7 +405,7 @@ impl GfxRuntimeState {
 
     /// Bring the game window back to foreground (Ghost Box summon & FocusWindow).
     pub fn summon_window(&self) {
-        self.eco.arm_summon_grace(Duration::from_millis(1600));
+        self.eco.arm_summon_grace(Duration::from_millis(3000));
         self.note_wm_focus(true);
         self.clear_ghost_hidden_tracking();
         self.arm_reveal_black_clears();
@@ -479,6 +476,12 @@ impl GfxRuntimeState {
         }
     }
 
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    fn forget_destroyed_window(&self, hwnd: isize) {
+        // A replacement device can publish its window before the old window is destroyed.
+        let _ = self.game_hwnd.compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+
     /// Request graceful window close (`WM_CLOSE`) when the supervisor sends `Shutdown`.
     pub fn post_close(&self) -> bool {
         #[cfg(windows)]
@@ -505,13 +508,17 @@ pub(crate) mod x86_window {
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcA, CallWindowProcW, DefWindowProcA, DefWindowProcW, GetAncestor,
-        GetCursorPos, GetWindowLongA, GetWindowLongW, GetWindowRect, IsIconic, IsWindowUnicode,
-        IsWindowVisible, LoadIconA, SendMessageA, SetWindowLongA, SetWindowLongW, SetWindowPos,
-        WindowFromPoint, GA_ROOT, GWL_STYLE, GWL_WNDPROC, ICON_BIG, ICON_SMALL, SWP_NOACTIVATE,
-        SWP_NOSIZE, SWP_NOZORDER, WM_ACTIVATE, WM_CLOSE, WM_DEVICECHANGE, WM_GETICON,
-        WM_KILLFOCUS, WM_NCDESTROY, WM_SETFOCUS, WM_SETICON, WS_CAPTION, WS_POPUP,
+        BringWindowToTop, CallWindowProcA, CallWindowProcW, DefWindowProcA, DefWindowProcW,
+        FlashWindowEx, GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowLongA,
+        GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+        IsWindowUnicode, IsWindowVisible, LoadIconA, SendMessageA, SetForegroundWindow,
+        SetWindowLongA, SetWindowLongW, SetWindowPos, SwitchToThisWindow, WindowFromPoint,
+        FLASHWINFO, FLASHW_STOP, GA_ROOT, GWL_STYLE, GWL_WNDPROC, ICON_BIG, ICON_SMALL,
+        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
+        WM_DEVICECHANGE, WM_GETICON, WM_KILLFOCUS, WM_NCDESTROY, WM_SETFOCUS, WM_SETICON,
+        WS_CAPTION, WS_POPUP,
     };
 
     type RawWndProc = unsafe extern "system" fn(HWND, u32, usize, isize) -> isize;
@@ -573,11 +580,24 @@ pub(crate) mod x86_window {
             WM_DEVICECHANGE => {
                 crate::runtime::win32_input::notify_device_change();
             }
-            WM_CLOSE => {
+            WM_CLOSE if SUBCLASSED_HWND.load(Ordering::Acquire) == hwnd as isize => {
+                crate::crash::GAME_EXIT.close_seen.store(true, Ordering::Release);
                 crate::crash::set_shutdown_teardown(true);
                 crate::crash::arm_wm_close_fallback_watchdog();
                 if let Some(state) = crate::d3d8::gfx_state() {
                     state.eco.wake_pacer();
+                }
+            }
+            WM_DESTROY => {
+                // In-game `/shutdown` calls `DestroyWindow` directly without `WM_CLOSE`; mark
+                // shutdown teardown so Windower plugin unload races (`Config.dll`/`LuaCore.dll`)
+                // do not write false crash dumps.
+                if SUBCLASSED_HWND.load(Ordering::Acquire) == hwnd as isize {
+                    crate::crash::GAME_EXIT.destroy_seen.store(true, Ordering::Release);
+                    crate::crash::set_shutdown_teardown(true);
+                    if let Some(state) = crate::d3d8::gfx_state() {
+                        state.eco.wake_pacer();
+                    }
                 }
             }
             WM_ACTIVATE => {
@@ -607,6 +627,9 @@ pub(crate) mod x86_window {
         let orig = ORIG_WNDPROC.load(Ordering::Acquire);
         let is_unicode = SUBCLASS_IS_UNICODE.load(Ordering::Acquire);
         if msg == WM_NCDESTROY && SUBCLASSED_HWND.load(Ordering::Acquire) == hwnd as isize {
+            if let Some(state) = crate::d3d8::gfx_state() {
+                state.forget_destroyed_window(hwnd as isize);
+            }
             SUBCLASSED_HWND.store(0, Ordering::Release);
             ORIG_WNDPROC.store(0, Ordering::Release);
         }
@@ -712,6 +735,52 @@ pub(crate) mod x86_window {
         }
     }
 
+    /// Reliably activate `hwnd` on its own game UI thread after Ghost reveal or `FocusWindow`.
+    /// On native Windows, runs `AttachThreadInput` against the current non-hung foreground thread
+    /// before unattached `SetForegroundWindow` (avoiding Windows 11 taskbar flash refusals) with
+    /// `SwitchToThisWindow` fallback and `FLASHW_STOP` cleanup if activation is still blocked.
+    pub(crate) unsafe fn bring_to_foreground(hwnd: HWND) {
+        unsafe {
+            if is_running_under_wine() {
+                BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                return;
+            }
+            let fg = GetForegroundWindow();
+            if fg == hwnd {
+                return;
+            }
+            let mut tried_attached = false;
+            if !fg.is_null() && IsHungAppWindow(fg) == 0 {
+                let fg_tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());
+                let cur_tid = GetCurrentThreadId();
+                if fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0 {
+                    tried_attached = true;
+                    let _ = BringWindowToTop(hwnd);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+                }
+            }
+            if !tried_attached && GetForegroundWindow() != hwnd {
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            if GetForegroundWindow() != hwnd {
+                SwitchToThisWindow(hwnd, 1);
+            }
+            if GetForegroundWindow() != hwnd {
+                let info = FLASHWINFO {
+                    cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                    hwnd,
+                    dwFlags: FLASHW_STOP,
+                    uCount: 0,
+                    dwTimeout: 0,
+                };
+                FlashWindowEx(&info);
+            }
+        }
+    }
+
     pub(crate) unsafe fn poll_hover_to_peek(hwnd: HWND, state: &GfxRuntimeState) {
         let hovered = state.eco.hover_to_peek_enabled()
             && !state.eco.is_focused()
@@ -724,6 +793,16 @@ pub(crate) mod x86_window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retiring_a_game_window_never_clears_its_replacement() {
+        let state = GfxRuntimeState::new(std::sync::Arc::new(crate::eco::EcoController::new()));
+        state.game_hwnd.store(2, Ordering::Release);
+        state.forget_destroyed_window(1);
+        assert_eq!(state.game_hwnd.load(Ordering::Acquire), 2);
+        state.forget_destroyed_window(2);
+        assert_eq!(state.game_hwnd.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn placement_supports_size_only_swp_nomove_on_windows_x11_and_wayland() {

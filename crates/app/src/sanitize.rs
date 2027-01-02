@@ -292,6 +292,17 @@ pub(crate) fn display_profile_name(name: &str, privacy_mode: bool) -> String {
     }
 }
 
+/// The snapshot masks private filenames before they reach either view.
+pub(crate) fn display_reshade_preset(preset: &crystal_core::ReShadePreset) -> String {
+    match preset.name.as_deref() {
+        Some(name) => sanitize_ui_text(name, 255, false),
+        None if preset.files == crystal_core::ReShadeFiles::NoPreset => {
+            crystal_core::t("No preset staged").into()
+        }
+        None => crystal_core::t("Check in game").into(),
+    }
+}
+
 /// Formats an Ashita v4 boot `.ini` filename for UI display, stripping BiDi/control chars and
 /// masking custom user-named configs when `privacy_mode` is enabled while keeping stock/example names readable.
 pub(crate) fn display_ashita_ini_name(name: &str, privacy_mode: bool) -> String {
@@ -312,6 +323,21 @@ pub(crate) fn display_ashita_script_name(name: &str, privacy_mode: bool) -> Stri
     } else {
         crystal_core::phrase("Custom script (hidden)", "カスタムスクリプト (非表示)").to_string()
     }
+}
+
+/// Formats a saved Windower 4 path (`Hook.dll`, `Windower.exe`, or folder) as a clean folder
+/// path for UI display, redacting user home prefixes when `privacy_mode` is enabled.
+pub(crate) fn display_windower_dir_path(raw: &str, privacy_mode: bool) -> String {
+    let trimmed = raw.trim();
+    let dir = trimmed
+        .rsplit_once(['\\', '/'])
+        .filter(|(_, tail)| {
+            tail.eq_ignore_ascii_case("hook.dll") || tail.eq_ignore_ascii_case("windower.exe")
+        })
+        .map(|(head, _)| head)
+        .filter(|head| !head.is_empty())
+        .unwrap_or(trimmed);
+    sanitize_ui_text(&redact_user_path(dir, privacy_mode), 160, false)
 }
 
 #[cfg(test)]
@@ -384,6 +410,10 @@ mod tests {
             install_id: "retail-us".into(),
             hook: crystal_ipc::HookLayer::Windower4,
             windower_profile: None,
+            windower_path: None,
+            windower_path_index: None,
+            windower_profiles: Vec::new(),
+            windower_hook_available: true,
             ashita_ini: None,
             portrait: None,
             eco: crystal_ipc::EcoMode::Full,
@@ -410,11 +440,14 @@ mod tests {
             last_played: None,
             session_elapsed_label: None,
             session_started_clock: None,
+            credentials: Default::default(),
             has_saved_credentials: true,
             has_totp: false,
             lsb_cert_fingerprint: None,
             lamp: crystal_core::AccountLamp::Ready,
             status_text: "Ready".into(),
+            launched_with: None,
+            can_shutdown: false,
             shutting_down: false,
             pre_signing_in: false,
             needs_otp: false,
@@ -502,6 +535,19 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
+    fn preset_label_distinguishes_unreadable_from_missing_and_sanitizes_names() {
+        use crystal_core::{ReShadeFiles, ReShadePreset};
+        let mut preset = ReShadePreset::default();
+        assert_eq!(display_reshade_preset(&preset), crystal_core::t("Check in game"));
+        preset.files = ReShadeFiles::NoPreset;
+        assert_eq!(display_reshade_preset(&preset), crystal_core::t("No preset staged"));
+        preset.name = Some("First\u{202e}Preset.ini".into());
+        assert_eq!(display_reshade_preset(&preset), "FirstPreset.ini");
+        preset.name = Some("••••••".into());
+        assert_eq!(display_reshade_preset(&preset), "••••••");
+    }
+
+    #[core::prelude::v1::test]
     fn display_hook_names_preserve_stock_and_mask_custom_in_privacy_mode() {
         // Off: custom names remain visible (while still stripping BiDi controls).
         assert_eq!(display_profile_name("MainChar", false), "MainChar");
@@ -548,5 +594,29 @@ mod tests {
                 "Custom script (hidden)"
             );
         }
+    }
+
+    #[core::prelude::v1::test]
+    fn display_windower_dir_path_strips_binary_filename_and_redacts_user_home() {
+        assert_eq!(
+            display_windower_dir_path(r"C:\Games\WindowerAlt\Hook.dll", false),
+            r"C:\Games\WindowerAlt"
+        );
+        assert_eq!(
+            display_windower_dir_path(r"C:\Games\WindowerAlt\Windower.exe", false),
+            r"C:\Games\WindowerAlt"
+        );
+        assert_eq!(
+            display_windower_dir_path("/opt/windower-alt/Hook.dll", false),
+            "/opt/windower-alt"
+        );
+        assert_eq!(
+            display_windower_dir_path(r"C:\Users\Alice\WindowerAlt\Hook.dll", true),
+            r"C:\Users\<user>\WindowerAlt"
+        );
+        assert_eq!(
+            display_windower_dir_path("/home/alice/Windower\u{202E}Alt/Hook.dll", true),
+            "/home/<user>/WindowerAlt"
+        );
     }
 }

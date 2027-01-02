@@ -2,7 +2,7 @@ use super::types::{AccountLamp, CrashedAccountView};
 use super::Engine;
 use super::launch_ops::{
     auto_relaunch_block_reason, network_disconnect_backoff_secs, reason_indicates_auth_refusal,
-    reason_indicates_maintenance, reason_indicates_network_disconnect, record_account_playtime,
+    reason_indicates_maintenance, reason_indicates_network_disconnect,
 };
 use super::types::TotpClaim;
 
@@ -14,8 +14,36 @@ use crystal_ipc::{
 };
 use std::time::{Duration, Instant};
 
+impl super::LiveSession {
+    fn report_game_failure(&mut self, status: String) {
+        use crystal_ipc::GameShutdown;
+        // A cancellable logout is still live gameplay. Preserve the first explicit
+        // report even if a late frame or SigningOut changes the displayed status.
+        if self.shutdown_requested
+            && (self.is_live_game() || self.is_game_error())
+            && matches!(self.telemetry.game_shutdown, Some(GameShutdown::Requested | GameShutdown::Manual))
+        {
+            self.countdown_failure.get_or_insert_with(|| status.clone());
+        }
+        self.launch_started_at = None;
+        self.logged_d3d_milestone = false;
+        self.lamp = AccountLamp::Error;
+        self.status_text = status;
+    }
+}
 
 impl Engine {
+    fn record_account_playtime(&mut self, account_id: &str, elapsed: u64) {
+        if self.config.settings.record_playtime
+            && let Some(acc) = self.config.accounts.iter_mut().find(|a| a.id == account_id)
+        {
+            acc.playtime_secs = acc.playtime_secs.saturating_add(elapsed);
+            acc.sessions_count = acc.sessions_count.saturating_add(1);
+            acc.last_played = Some(chrono::Local::now().format("%Y-%m-%d %H:%M").to_string());
+            self.save_config();
+        }
+    }
+
     fn clear_host_totp_state(
         &mut self,
         account_id: &str,
@@ -79,7 +107,10 @@ impl Engine {
                     let reattach_token = reattach_token.take();
                     changed = true;
                     let session = self.sessions.entry(account_id.clone()).or_default();
-                    session.shutdown_requested = false;
+                    // The first IPC greeting may follow a close request queued during startup.
+                    if !session.managed_windower_game() {
+                        session.shutdown_requested = false;
+                    }
                     session.external_live = false;
                     session.supports_eco_policy = supports_eco_policy;
                     session.host_pid = pid;
@@ -208,7 +239,7 @@ impl Engine {
                                 &mut freed_prestage_buckets,
                                 &mut settled_totp_ids,
                             );
-                            let (elapsed, will_auto_start) = {
+                            let (elapsed, will_auto_start, retire_login) = {
                                 let session = self.sessions.entry(account_id.clone()).or_default();
                                 session.needs_otp = false;
                                 if let Some(t0) = session.launch_started_at.take() {
@@ -230,6 +261,7 @@ impl Engine {
                                 session.started_unix = None;
                                 session.started_clock = None;
                                 session.telemetry = Telemetry::default();
+                                session.countdown_failure = None;
                                 session.parked = false;
                                 session.signed_in = true;
                                 session.pre_signing_in = false;
@@ -243,11 +275,13 @@ impl Engine {
                                 if will_auto_start {
                                     session.pending_start_after_signin = false;
                                 }
-                                (elapsed, will_auto_start)
+                                (elapsed, will_auto_start, session.sign_out_after_game)
                             };
                             self.crashed.retain(|c| c.account_id != account_id);
 
-                            if will_auto_start {
+                            if retire_login {
+                                self.sign_out_idle_session(&account_id);
+                            } else if will_auto_start {
                                 auto_start_after_signin_ids.push(account_id.clone());
                             } else {
                                 auto_roster_ids.push(account_id.clone());
@@ -272,12 +306,7 @@ impl Engine {
                             }
 
                             if elapsed > 0 {
-                                record_account_playtime(
-                                    &mut self.config,
-                                    &self.data_dir,
-                                    &account_id,
-                                    elapsed,
-                                );
+                                self.record_account_playtime(&account_id, elapsed);
                             }
                         }
                         RuntimeStage::InGame { .. } => {
@@ -310,7 +339,9 @@ impl Engine {
                             session.last_pushed_focus = None;
                             session.consecutive_auth_failures = 0;
                             session.disconnect_backoff_streak = 0;
-                            session.status_text = stage.label();
+                            if !session.shutdown_requested {
+                                session.status_text = stage.label();
+                            }
                             session.lamp = AccountLamp::Game;
                             if session.started_at.is_none() {
                                 session.started_at = Some(Instant::now());
@@ -330,7 +361,7 @@ impl Engine {
                                 &mut freed_prestage_buckets,
                                 &mut settled_totp_ids,
                             );
-                            let (elapsed, was_presign_only, error_reason) = {
+                            let (elapsed, was_presign_only, countdown_failed, error_reason) = {
                                 let session = self.sessions.entry(account_id.clone()).or_default();
                                 let prev_lamp = session.lamp;
                                 let prev_status = session.status_text.clone();
@@ -343,23 +374,21 @@ impl Engine {
                                 let was_presign_only =
                                     session.pre_signing_in && !session.pending_start_after_signin;
                                 let was_idle_host = session.parked || session.signed_in;
+                                let failure = session.countdown_failure.take();
+                                let countdown_failed = failure.is_some();
                                 session.reset_to_ready();
                                 session.shutdown_requested = false;
-                                let error_reason = if code == 0 || was_shutdown || was_idle_host {
-                                    None
-                                } else {
-                                    let reason =
-                                        if prev_lamp == AccountLamp::Error && !prev_status.is_empty()
-                                        {
-                                            prev_status
-                                        } else {
-                                            format!("Exited ({code})")
-                                        };
-                                    session.lamp = AccountLamp::Error;
-                                    session.status_text = reason.clone();
-                                    Some(reason)
+                                let error_reason = match failure {
+                                    Some(reason) => Some(reason),
+                                    None if code == 0 || was_shutdown || was_idle_host => None,
+                                    None if prev_lamp == AccountLamp::Error && !prev_status.is_empty() => Some(prev_status),
+                                    None => Some(format!("Exited ({code})")),
                                 };
-                                (elapsed, was_presign_only, error_reason)
+                                if let Some(reason) = &error_reason {
+                                    session.lamp = AccountLamp::Error;
+                                    session.status_text.clone_from(reason);
+                                }
+                                (elapsed, was_presign_only, countdown_failed, error_reason)
                             };
 
                             // Reopen PlayOnline Friends messaging once this account's FFXI process exits.
@@ -379,12 +408,7 @@ impl Engine {
                             }
 
                             if elapsed > 0 {
-                                record_account_playtime(
-                                    &mut self.config,
-                                    &self.data_dir,
-                                    &account_id,
-                                    elapsed,
-                                );
+                                self.record_account_playtime(&account_id, elapsed);
                             }
 
                             if let Some(reason) = error_reason {
@@ -408,15 +432,20 @@ impl Engine {
                                 if reason_indicates_maintenance(&reason) {
                                     self.record_maintenance_detected(&reason);
                                 }
-                                // Never promote a background pre-sign-in failure into a full FFXI
-                                // crash auto-relaunch.
-                                if !was_presign_only {
+                                // A local startup check stopped the game. Keep the row error
+                                // without a crash notice or another sign-in.
+                                if reason.starts_with(crystal_ipc::GAME_DATA_ERROR)
+                                    || reason == crystal_ipc::WINDOWER_WINE_ERROR
+                                {
+                                    self.cancel_scheduled_relaunch(&account_id);
+                                    self.crashed.retain(|c| c.account_id != account_id);
+                                } else if !was_presign_only {
                                     let maintenance_active =
                                         self.is_maintenance_active_for_account(&account_id);
                                     let is_net_disconnect =
                                         reason_indicates_network_disconnect(&reason);
                                     let mut scheduled_delay: Option<u64> = None;
-                                    if self.config.settings.auto_relaunch_crashes {
+                                    if self.config.settings.auto_relaunch_crashes && !countdown_failed {
                                         if let Some(block_reason) =
                                             auto_relaunch_block_reason(&reason, maintenance_active)
                                         {
@@ -502,7 +531,10 @@ impl Engine {
                             session.signed_in = false;
                             session.pre_signing_in = false;
                             session.pending_start_after_signin = false;
-                            session.attached_hook = None;
+                            if was_idle_or_presign || !session.managed_windower_game() {
+                                session.attached_hook = None;
+                                session.attached_windower_path = None;
+                            }
                             if was_idle_or_presign {
                                 session.status_text = "Ready".into();
                                 session.lamp = AccountLamp::Ready;
@@ -561,15 +593,14 @@ impl Engine {
                             session.parked = false;
                             if matches!(stage, RuntimeStage::SigningOut) {
                                 live_sessions_dirty = true;
+                                session.telemetry.game_shutdown = None;
                                 session.signed_in = false;
                                 session.pre_signing_in = false;
                                 session.pending_start_after_signin = false;
                                 session.launch_started_at = None;
-                                let keep_game_lamp =
-                                    session.shutdown_requested && session.lamp == AccountLamp::Game;
-                                if keep_game_lamp {
-                                    // Keep AccountLamp::Game so the rail row keeps its Force stop button
-                                    // clickable while graceful WM_CLOSE / 3.5s watchdog completes.
+                                let closing = session.shutdown_requested;
+                                if closing && matches!(session.lamp, AccountLamp::Game | AccountLamp::Error) {
+                                    // Keep Force stop available until the host actually exits.
                                     session.status_text = "Shutting down…".into();
                                 }
                                 self.clear_host_totp_state(
@@ -578,7 +609,9 @@ impl Engine {
                                     &mut freed_prestage_buckets,
                                     &mut settled_totp_ids,
                                 );
-                                if keep_game_lamp {
+                                // A completed sign-out or force stop is already Ready. A late
+                                // SigningOut event must not promote it to a new Working game.
+                                if closing {
                                     continue;
                                 }
                                 if let Some(session) = self.sessions.get_mut(&account_id) {
@@ -587,7 +620,9 @@ impl Engine {
                                 }
                                 continue;
                             }
-                            session.status_text = stage.label();
+                            if !session.shutdown_requested {
+                                session.status_text = stage.label();
+                            }
                             session.lamp = AccountLamp::Working;
                         }
                     }
@@ -599,7 +634,7 @@ impl Engine {
                         && !self
                             .sessions
                             .get(&account_id)
-                            .is_some_and(|s| s.shutdown_requested);
+                            .is_some_and(|s| s.shutdown_requested || s.sign_out_after_game);
                     if !active_account {
                         continue;
                     }
@@ -752,9 +787,46 @@ impl Engine {
                     }
                 }
                 HostEvent::Telemetry(t) => {
+                    use crystal_ipc::GameShutdown;
                     let prev = {
                         let session = self.sessions.entry(account_id.clone()).or_default();
+                        if let Some(state) = t.game_shutdown
+                            && !session.external_live
+                            && (session.is_live_game() || session.is_game_error())
+                            && session.telemetry.game_shutdown != Some(state)
+                        {
+                            let status = match state {
+                                GameShutdown::Requested => "Waiting for FFXI to close…",
+                                GameShutdown::Manual => "Use /shutdown in FFXI or Force stop",
+                                GameShutdown::Cancelled => "Still in game · shutdown cancelled",
+                            };
+                            session.shutdown_requested = state != GameShutdown::Cancelled;
+                            if session.lamp != AccountLamp::Error {
+                                // Restore the account row beside its FPS badge. Keep the full
+                                // cancellation message in Logs, including after the next frame.
+                                session.status_text = match (state, session.lamp) {
+                                    (GameShutdown::Cancelled, AccountLamp::Game) => "In game",
+                                    (GameShutdown::Cancelled, _) => "Exit cancelled",
+                                    _ => status,
+                                }
+                                .into();
+                            }
+                            self.logs.info("shutdown", format!("'{acc_label}' {status}"));
+                            changed = true;
+                            live_sessions_dirty = true;
+                        }
                         let prev = session.telemetry.clone();
+                        // Focus, mute and eco snapshots do not sample the Windower
+                        // countdown. Only an explicit status can cancel it.
+                        if session.shutdown_requested
+                            && t.game_shutdown.is_none()
+                            && matches!(
+                                prev.game_shutdown,
+                                Some(GameShutdown::Requested | GameShutdown::Manual)
+                            )
+                        {
+                            t.game_shutdown = prev.game_shutdown;
+                        }
                         session.telemetry = t.clone();
                         prev
                     };
@@ -790,10 +862,7 @@ impl Engine {
                     let is_maint = reason_indicates_maintenance(message);
                     {
                         let session = self.sessions.entry(account_id.clone()).or_default();
-                        session.launch_started_at = None;
-                        session.logged_d3d_milestone = false;
-                        session.lamp = AccountLamp::Error;
-                        session.status_text = message.clone();
+                        session.report_game_failure(message.clone());
                     }
                     if is_maint {
                         self.record_maintenance_detected(message);
@@ -808,10 +877,7 @@ impl Engine {
                         &mut settled_totp_ids,
                     );
                     let session = self.sessions.entry(account_id.clone()).or_default();
-                    session.launch_started_at = None;
-                    session.logged_d3d_milestone = false;
-                    session.lamp = AccountLamp::Error;
-                    session.status_text = format!("Crashed: {summary}");
+                    session.report_game_failure(format!("Crashed: {summary}"));
                 }
                 HostEvent::Log {
                     target, message, ..

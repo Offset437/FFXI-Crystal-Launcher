@@ -303,6 +303,26 @@ fn ends_with_ascii_ci<T: PathUnit>(slice: &[T], suffix: &[u8]) -> bool {
         .all(|(&a, &b)| a.norm_win() == T::from_ascii(b))
 }
 
+/// Compare only the final three components of an existing CreateFile argument.
+/// A match is diagnostic only. DAT files never enter the settings guard.
+unsafe fn matches_dat0<T: PathUnit>(name: *const T) -> bool {
+    if name.is_null() || !name.is_aligned() {
+        return false;
+    }
+    // The caller supplies a NUL-terminated ANSI or UTF-16 path. Bound even a
+    // failed open and never copy, decode, normalize or retain the parent path.
+    for len in 0..32_768 {
+        if unsafe { (*name.add(len)).is_nul() } {
+            let path = unsafe { std::slice::from_raw_parts(name, len) };
+            const DAT0: &[u8] = br"rom\0\0.dat";
+            return ends_with_ascii_ci(path, DAT0)
+                && (len == DAT0.len()
+                    || path[len - DAT0.len() - 1].norm_win() == T::from_ascii(b'\\'));
+        }
+    }
+    false
+}
+
 fn has_guarded_ext<T: PathUnit>(tail: &[T], allow_lua: bool) -> bool {
     ends_with_ascii_ci(tail, b".xml")
         || ends_with_ascii_ci(tail, b".json")
@@ -485,6 +505,31 @@ pub mod win32;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dat0_requires_whole_path_components_for_ansi_and_utf16() {
+        for (path, expected) in [
+            ("ROM/0/0.DAT", true),
+            (r".\rom\0\0.dat", true),
+            (r"\\?\C:\Test\日本語\rOm/0\0.DAt", true),
+            (r"XROM\0\0.DAT", false),
+            ("ROM2/0/0.DAT", false),
+            ("ROM/10/0.DAT", false),
+            ("ROM/0/10.DAT", false),
+            ("ROM/0/0.DAT.bak", false),
+            ("ROM/0/0.DAT/", false),
+            ("ROM\0/0/0.DAT", false),
+            ("", false),
+        ] {
+            let terminated = format!("{path}\0");
+            let wide: Vec<u16> = terminated.encode_utf16().collect();
+            assert_eq!(unsafe { matches_dat0(terminated.as_ptr()) }, expected);
+            assert_eq!(unsafe { matches_dat0(wide.as_ptr()) }, expected);
+        }
+        assert!(!unsafe { matches_dat0(std::ptr::null::<u8>()) });
+        let unterminated = vec![b'a'; 32_768];
+        assert!(!unsafe { matches_dat0(unterminated.as_ptr()) });
+    }
 
     #[test]
     fn guards_windower_and_ashita_configs_blocks_dotdot_escape_and_unifies_wine_drive_aliases() {

@@ -47,6 +47,13 @@ fn release_update_check_btn_label(action_kind: u8) -> &'static str {
     }
 }
 
+fn system_prefix_action(install_id: Option<String>, path: Option<String>) -> EngineAction {
+    match install_id {
+        Some(install_id) => EngineAction::SetInstallWinePrefix { install_id, path },
+        None => EngineAction::SetInstallPrefixDir(path),
+    }
+}
+
 pub fn render_system_pane(
     snap: &AppSnapshot,
     prereq_confirm: Option<PrereqComponent>,
@@ -59,20 +66,17 @@ pub fn render_system_pane(
     let any_prereq_active = prereq_job.is_some_and(|j| j.active);
     let privacy_mode = snap.settings.privacy_mode;
     let primary_inst = snap
-        .accounts
-        .get(snap.selected_account)
-        .and_then(|a| snap.installations.iter().find(|i| i.id == a.install_id))
-        .or_else(|| snap.installations.iter().find(|i| !i.patch_locked))
-        .or_else(|| snap.installations.first());
+        .system_install_idx
+        .and_then(|idx| snap.installations.get(idx));
     let ffxi_dir_display = primary_inst
         .map(|i| redact_user_path(&i.ffxi_dir, privacy_mode))
         .filter(|s| !s.trim().is_empty());
     let action_kind = release_update_action_kind(&snap.release_update);
     let status_text = match &snap.release_update {
-        ReleaseUpdateState::Idle => fmt::sys_release_idle(env!("CARGO_PKG_VERSION")),
+        ReleaseUpdateState::Idle => fmt::sys_release_idle(&crystal_ipc::build_info::label()),
         ReleaseUpdateState::Checking => t("Checking for updates…").into(),
-        ReleaseUpdateState::Unpublished => fmt::sys_release_unpublished(env!("CARGO_PKG_VERSION")),
-        ReleaseUpdateState::UpToDate => fmt::sys_release_up_to_date(env!("CARGO_PKG_VERSION")),
+        ReleaseUpdateState::Unpublished => fmt::sys_release_unpublished(&crystal_ipc::build_info::label()),
+        ReleaseUpdateState::UpToDate => fmt::sys_release_up_to_date(&crystal_ipc::build_info::label()),
         ReleaseUpdateState::Available(rel) => {
             fmt::sys_release_ready_download(&rel.version, &rel.filename)
         }
@@ -305,12 +309,13 @@ pub fn render_system_pane(
             )
         })
         .when(cfg!(not(target_os = "windows")), |el| {
-            let prefix_raw = primary_inst
-                .and_then(|i| i.wine_prefix.as_deref())
-                .map(str::to_string)
-                .or_else(|| snap.installer_status.linux_prefix.as_ref().map(|p| p.to_string_lossy().into_owned()));
+            let prefix_raw = match primary_inst {
+                Some(inst) => Some(inst.wine_prefix.clone().unwrap_or_else(|| t("Auto").into())),
+                None => snap.installer_status.linux_prefix.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            };
             let prefix_display = prefix_raw.as_deref().map(|p| redact_user_path(p, privacy_mode));
-            let has_custom_prefix = snap.settings.install_prefix_dir.is_some();
+            let prefix_id = primary_inst.map(|i| i.id.clone());
+            let clear_prefix_id = prefix_id.clone();
             let proton_display = primary_inst
                 .and_then(|i| i.proton_path.as_deref())
                 .map(|p| redact_user_path(p, privacy_mode))
@@ -334,14 +339,15 @@ pub fn render_system_pane(
                         "sys-linux-prefix",
                         t("Wine / Proton prefix"),
                         prefix_display.as_deref(),
-                        has_custom_prefix,
+                        snap.system_prefix_custom,
                         theme,
-                        cx.listener(|_, _, _, cx| {
-                            spawn_path_picker(false, true, t("Select Wine or Proton prefix folder"), cx, |app, p, cx| {
-                                app.dispatch(EngineAction::SetInstallPrefixDir(Some(p.to_string_lossy().into_owned())), cx);
+                        cx.listener(move |_, _, _, cx| {
+                            let id = prefix_id.clone();
+                            spawn_path_picker(false, true, t("Select Wine or Proton prefix folder"), cx, move |app, p, cx| {
+                                app.dispatch(system_prefix_action(id.clone(), Some(p.to_string_lossy().into_owned())), cx);
                             });
                         }),
-                        cx.listener(|this, _, _, cx| this.dispatch(EngineAction::SetInstallPrefixDir(None), cx)),
+                        cx.listener(move |this, _, _, cx| this.dispatch(system_prefix_action(clear_prefix_id.clone(), None), cx)),
                     ))
                     .when(primary_inst.is_some(), |c| {
                         c.child(render_tool_path_row(
@@ -409,7 +415,7 @@ pub fn render_system_pane(
                         .child(
                             hstack(8.0)
                                 .when_some(snap.vault_error.as_ref(), |r, _| {
-                                    r.child(action_btn("sys-unlock-vault", t("Unlock keyring"), false, theme, cx.listener(|this, _, _, cx| {
+                                    r.child(action_btn("sys-unlock-vault", fmt::vault_retry_label(snap.has_pending_sign_ins()), false, theme, cx.listener(|this, _, _, cx| {
                                         this.dispatch(EngineAction::UnlockVault, cx);
                                     })))
                                 })
@@ -461,7 +467,7 @@ pub fn render_system_pane(
                 .pt(px(6.0))
                 .pb(px(16.0))
                 .child(bold_txt(13.5, theme.ink, "Crystal Launcher"))
-                .child(txt(12.0, theme.faint, fmt::about_version_line(env!("CARGO_PKG_VERSION"))))
+                .child(txt(12.0, theme.faint, fmt::about_version_line(&crystal_ipc::build_info::label())))
                 .child(txt(11.5, theme.faint, t("Independent launcher. Not affiliated with or endorsed by Square Enix."))),
         )
 }
@@ -469,6 +475,18 @@ pub fn render_system_pane(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[core::prelude::v1::test]
+    fn system_prefix_uses_the_install_folder_only_before_a_client_exists() {
+        assert!(matches!(
+            system_prefix_action(None, None),
+            EngineAction::SetInstallPrefixDir(None)
+        ));
+        assert!(matches!(
+            system_prefix_action(Some("eu".into()), None),
+            EngineAction::SetInstallWinePrefix { install_id, path: None } if install_id == "eu"
+        ));
+    }
 
     #[core::prelude::v1::test]
     fn companion_arg_commit_preserves_existing_args_in_privacy_mode() {

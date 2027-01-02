@@ -50,12 +50,36 @@ static PRE_DUMP_SCRUBBERS: [AtomicUsize; MAX_PRE_DUMP_SCRUBBERS] = [
 static MINIDUMPS_ENABLED: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_TEARDOWN: AtomicBool = AtomicBool::new(false);
 static KEEP_SIGNED_IN_HINT: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+#[derive(Default)]
+struct CloseTimer(AtomicUsize);
+
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+impl CloseTimer {
+    // Odd means armed. Every reset retires the ticket held by a sleeping thread,
+    // even if the player closes another game in the same host before it wakes.
+    fn arm(&self) -> Option<usize> {
+        let previous = self.0.fetch_or(1, Ordering::AcqRel);
+        (previous & 1 == 0).then_some(previous | 1)
+    }
+
+    fn reset(&self) {
+        self.0.update(Ordering::AcqRel, Ordering::Acquire, |n| (n | 1).wrapping_add(1));
+    }
+
+    fn is_current(&self, timer: usize) -> bool {
+        self.0.load(Ordering::Acquire) == timer
+    }
+}
+
 #[cfg(all(windows, target_arch = "x86"))]
-static WM_CLOSE_WATCHDOG_ARMED: AtomicBool = AtomicBool::new(false);
+static WM_CLOSE_TIMER: CloseTimer = CloseTimer(AtomicUsize::new(0));
 static CRASH_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 #[cfg(windows)]
-type CrashCallback = Box<dyn Fn(&str, Option<&str>) + Send + Sync + 'static>;
+type CrashCallback = Box<dyn Fn(&str, bool) + Send + Sync + 'static>;
+#[cfg(windows)]
+type DumpCallback = Box<dyn Fn(Result<String, &'static str>) + Send + Sync + 'static>;
 #[cfg(windows)]
 type ShutdownFaultCallback = Box<dyn Fn(&str) + Send + Sync + 'static>;
 
@@ -67,9 +91,15 @@ type FnUnhandledExceptionFilter = unsafe extern "system" fn(
 #[cfg(windows)]
 static CRASH_CALLBACK: OnceLock<CrashCallback> = OnceLock::new();
 #[cfg(windows)]
+static DUMP_CALLBACK: OnceLock<DumpCallback> = OnceLock::new();
+#[cfg(windows)]
 static SHUTDOWN_FAULT_CALLBACK: OnceLock<ShutdownFaultCallback> = OnceLock::new();
 #[cfg(windows)]
 static REPORTED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static REPORTING_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(windows)]
+static REPORT_DONE: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static CHILD_UNHANDLED_FILTER: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(windows, target_arch = "x86"))]
@@ -98,7 +128,6 @@ impl<const N: usize> StackBuf<N> {
         Self { buf: [0u8; N], len: 0 }
     }
 
-    #[cfg(any(test, windows))]
     pub fn as_str(&self) -> &str {
         std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
@@ -204,6 +233,164 @@ pub(crate) fn format_stack_fault_summary(
     }
 }
 
+/// A posted message can sit in the queue. Even the POL status query after GameStart
+/// can stall. Track those stages separately for the latest game in this host.
+#[derive(Default)]
+pub(crate) struct ShutdownProgress {
+    pub close_seen: AtomicBool,
+    pub destroy_seen: AtomicBool,
+    pub returned: AtomicBool,
+}
+
+pub(crate) static GAME_EXIT: ShutdownProgress = ShutdownProgress {
+    close_seen: AtomicBool::new(false),
+    destroy_seen: AtomicBool::new(false),
+    returned: AtomicBool::new(false),
+};
+
+impl ShutdownProgress {
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub fn reset(&self) {
+        self.close_seen.store(false, Ordering::Release);
+        self.destroy_seen.store(false, Ordering::Release);
+        self.returned.store(false, Ordering::Release);
+    }
+
+    pub fn append(&self, buf: &mut StackBuf<256>) {
+        use std::fmt::Write as _;
+        let _ = write!(
+            buf,
+            " [observed WM_CLOSE={} WM_DESTROY={} GameStart_returned={}]",
+            self.close_seen.load(Ordering::Acquire),
+            self.destroy_seen.load(Ordering::Acquire),
+            self.returned.load(Ordering::Acquire)
+        );
+    }
+}
+
+/// Historical hints only. An image may be gone or its address reused at teardown.
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+pub(crate) mod shutdown_ranges {
+    use super::StackBuf;
+    use std::fmt::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const NAMES: [&str; 6] = [
+        "FFXiMain.dll", "Hook.dll", "LuaCore.dll", "Config.dll", "ntdll.dll", "LightLuggage.dll",
+    ];
+    pub(crate) struct Ranges([AtomicU64; NAMES.len()]);
+
+    #[cfg(all(windows, target_arch = "x86"))]
+    pub(crate) static OBSERVED: Ranges = Ranges::new();
+
+    impl Ranges {
+        const fn new() -> Self {
+            Self([const { AtomicU64::new(0) }; NAMES.len()])
+        }
+
+        /// Load path only. A single atomic publishes both halves of each x86 observation.
+        pub(crate) fn note(&self, name: &str, base: usize, image_size: impl FnOnce() -> usize) {
+            let Some(slot) = NAMES.iter().position(|n| n.eq_ignore_ascii_case(name)) else {
+                return;
+            };
+            let (Ok(base), Ok(size)) = (u32::try_from(base), u32::try_from(image_size())) else {
+                return;
+            };
+            if base != 0 && size != 0 && base.checked_add(size - 1).is_some() {
+                self.0[slot].store((u64::from(base) << 32) | u64::from(size), Ordering::Relaxed);
+            }
+        }
+
+        /// Fault path. No loader queries, pointer dereferences, locks or allocations.
+        pub(super) fn append(&self, buf: &mut StackBuf<256>, addr: usize) {
+            let mut found = None;
+            for (name, slot) in NAMES.iter().zip(&self.0) {
+                let span = slot.load(Ordering::Relaxed);
+                if let Some(offset) = addr.checked_sub((span >> 32) as usize)
+                    && offset < span as u32 as usize
+                {
+                    if found.is_some() {
+                        return; // Overlapping historical images are ambiguous.
+                    }
+                    found = Some((name, offset));
+                }
+            }
+            if let Some((name, offset)) = found {
+                let _ = write!(buf, " [earlier range: {name}+0x{offset:X}]");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn hint(ranges: &Ranges, address: usize) -> StackBuf<256> {
+            let mut buf = StackBuf::new();
+            ranges.append(&mut buf, address);
+            buf
+        }
+
+        #[test]
+        fn only_allowlisted_names_and_nonempty_x86_ranges_are_reported() {
+            let ranges = Ranges::new();
+            for name in ["other.dll", "Config.dll.old", "parent/Hook.dll"] {
+                ranges.note(name, 0x1000, || panic!("unexpected metadata query"));
+            }
+            ranges.note("Config.dll", 0, || 0x2000);
+            ranges.note("Config.dll", 0x1000, || 0);
+            ranges.note("Config.dll", 0xffff_f000, || 0x1001);
+            assert_eq!(hint(&ranges, 0x1000).as_str(), "");
+            assert_eq!(hint(&ranges, 0xffff_ffff).as_str(), "");
+            ranges.note("CONFIG.DLL", 0xffff_f000, || 0x1000);
+            assert_eq!(hint(&ranges, 0xffff_ffff).as_str(), " [earlier range: Config.dll+0xFFF]");
+        }
+
+        #[test]
+        fn warning_keeps_access_details_and_matches_the_instruction_only() {
+            let ranges = Ranges::new();
+            ranges.note("FFXiMain.dll", 0x1000, || 0x2000);
+            ranges.note("ntdll.dll", 0x5000, || 0x1000);
+            let mut buf = StackBuf::new();
+            crate::crash::format_stack_fault_summary(&mut buf, 0xc000_0005, 0x1200, Some((0, 0x5123)));
+            ranges.append(&mut buf, 0x1200);
+            assert_eq!(
+                buf.as_str(),
+                "0xC0000005 at 0x00001200 (read 0x00005123) [earlier range: FFXiMain.dll+0x200]"
+            );
+            assert_eq!(hint(&ranges, 0x5123).as_str(), " [earlier range: ntdll.dll+0x123]");
+        }
+
+        #[test]
+        fn inventory_sort_hint_preserves_the_failed_read() {
+            let ranges = Ranges::new();
+            ranges.note("lightluggage.dll", 0x0fde_0000, || 0x8_5000);
+            let mut buf = StackBuf::new();
+            let ip = 0x0fe1_d680;
+            crate::crash::format_stack_fault_summary(&mut buf, 0xc000_0005, ip, Some((0, 0x0713_0020)));
+            ranges.append(&mut buf, ip);
+            assert_eq!(
+                buf.as_str(),
+                "0xC0000005 at 0x0FE1D680 (read 0x07130020) [earlier range: LightLuggage.dll+0x3D680]"
+            );
+        }
+
+        #[test]
+        fn latest_ranges_exclude_the_end_and_omit_ambiguous_reuse() {
+            let ranges = Ranges::new();
+            ranges.note("Hook.dll", 0x1000, || 0x1000);
+            ranges.note("LuaCore.dll", 0x2000, || 0x1000);
+            assert_eq!(hint(&ranges, 0x1fff).as_str(), " [earlier range: Hook.dll+0xFFF]");
+            assert_eq!(hint(&ranges, 0x2000).as_str(), " [earlier range: LuaCore.dll+0x0]");
+            ranges.note("Hook.dll", 0x2000, || 0x800);
+            assert_eq!(hint(&ranges, 0x1fff).as_str(), "");
+            assert_eq!(hint(&ranges, 0x2000).as_str(), "");
+            assert_eq!(hint(&ranges, 0x2800).as_str(), " [earlier range: LuaCore.dll+0x800]");
+            assert_eq!(hint(&ranges, 0x3000).as_str(), "");
+        }
+    }
+}
+
 /// Mark whether `pol.exe` is currently tearing down a live game session via graceful shutdown
 /// (`HostCommand::Shutdown`/`SignOut`, `WM_CLOSE`, or unreattached IPC EOF). Secondary plugin
 /// faults (e.g. Windower's `LuaCore.dll` worker thread racing `FFXiMain` heap decommit during
@@ -221,7 +408,7 @@ pub fn set_keep_signed_in_hint(enabled: bool) {
 
 #[cfg(all(windows, target_arch = "x86"))]
 pub(crate) fn reset_wm_close_watchdog() {
-    WM_CLOSE_WATCHDOG_ARMED.store(false, Ordering::Release);
+    WM_CLOSE_TIMER.reset();
 }
 
 /// Arm a bounded 6 s fallback watchdog when the user closes the FFXI window via `WM_CLOSE`
@@ -232,15 +419,16 @@ pub(crate) fn arm_wm_close_fallback_watchdog() {
     if KEEP_SIGNED_IN_HINT.load(Ordering::Acquire) {
         return;
     }
-    if WM_CLOSE_WATCHDOG_ARMED.swap(true, Ordering::AcqRel) {
+    let Some(timer) = WM_CLOSE_TIMER.arm() else {
         return;
-    }
+    };
     let _ = std::thread::Builder::new()
         .name("crystal-wmclose-watchdog".into())
-        .spawn(|| {
+        .spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(6));
             if SHUTDOWN_TEARDOWN.load(Ordering::Acquire)
                 && !KEEP_SIGNED_IN_HINT.load(Ordering::Acquire)
+                && WM_CLOSE_TIMER.is_current(timer)
             {
                 if REPORTED
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -592,23 +780,69 @@ pub fn classify_crash_blame(frames: &[StackFrameInfo]) -> CrashBlame {
     CrashBlame::SystemOrUnknown
 }
 
-/// Prune `crystal-crash-*.dmp` files in `crash_dir` so at most `max_files` newest dumps remain.
+// Read only the header and stream directory. A nonempty file can still be
+// truncated. Our two dump modes both request the fault and thread records.
 #[cfg(any(test, windows))]
-pub fn prune_old_minidumps(crash_dir: &Path, max_files: usize) {
+fn complete_dump(file: &mut (impl std::io::Read + std::io::Seek)) -> std::io::Result<bool> {
+    use std::io::SeekFrom;
+    let len = file.seek(SeekFrom::End(0))?;
+    file.rewind()?;
+    let mut header = [0; 32];
+    file.read_exact(&mut header)?;
+    let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64;
+    let count = word(&header[8..]);
+    let dir = word(&header[12..]);
+    let end = dir + count * 12;
+    if &header[..4] != b"MDMP" || word(&header[4..]) & 0xffff != 42899
+        || !(2..=256).contains(&count) || dir < 32 || end > len
+    {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(dir))?;
+    let (mut threads, mut exception) = (false, false);
+    for _ in 0..count {
+        let mut entry = [0; 12];
+        file.read_exact(&mut entry)?;
+        let size = word(&entry[4..]);
+        let start = word(&entry[8..]);
+        if size == 0 {
+            continue; // dbghelp can reserve unused directory entries.
+        }
+        if start < 32 || start + size > len || (start < end && start + size > dir) {
+            return Ok(false);
+        }
+        threads |= word(&entry) == 3 && size >= 52;
+        exception |= word(&entry) == 6 && size >= 168;
+    }
+    Ok(threads && exception)
+}
+
+/// Only roll complete, ordinary files with the exact name Crystal creates.
+#[cfg(any(test, windows))]
+fn prune_old_minidumps(crash_dir: &Path, saved: &Path) {
     let Ok(read_dir) = std::fs::read_dir(crash_dir) else {
         return;
     };
     let mut dumps: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
     for entry in read_dir.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        if path == saved || !entry.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let lower = name.to_ascii_lowercase();
-        if !lower.starts_with("crystal-crash-") || !lower.ends_with(".dmp") {
+        let Some((time, pid)) = name.strip_prefix("crystal-crash-")
+            .and_then(|s| s.strip_suffix(".dmp"))
+            .and_then(|s| s.split_once("-pid"))
+        else {
+            continue;
+        };
+        if time.len() != 11 || !time.bytes().all(|b| b.is_ascii_digit())
+            || !pid.bytes().all(|b| b.is_ascii_digit()) || pid.starts_with('0')
+            || pid.parse::<u32>().is_err()
+            || !std::fs::File::open(&path).and_then(|mut f| complete_dump(&mut f)).unwrap_or(false)
+        {
             continue;
         }
         let modified = entry
@@ -617,27 +851,27 @@ pub fn prune_old_minidumps(crash_dir: &Path, max_files: usize) {
             .unwrap_or(std::time::UNIX_EPOCH);
         dumps.push((modified, name.to_string(), path));
     }
-    if dumps.len() <= max_files {
-        return;
-    }
-    // Sort newest-first by filename (contains sortable unix timestamp) and modification time.
-    dumps.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
-    for (_, _, old_path) in dumps.into_iter().skip(max_files) {
+    // Reserve a place for the dump just published, even after a clock change.
+    dumps.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, old_path) in dumps.into_iter().skip(MAX_ROLLING_MINIDUMPS - 1) {
         let _ = std::fs::remove_file(old_path);
     }
 }
 
-/// Install the process-wide unhandled exception filter receiving `(summary, optional_minidump_path)`
-/// for live-session crashes and `summary` for suppressed shutdown-teardown faults.
-pub fn install_crash_handler_with_dump<F, G>(on_crash: F, on_shutdown_fault: G)
+/// Install the process-wide unhandled exception filter receiving `(summary, heap_unsafe)`
+/// for live-session crashes, the dump result after an attempted save, and `summary` for
+/// suppressed shutdown-teardown faults.
+pub fn install_crash_handler_with_dump<F, D, G>(on_crash: F, on_dump: D, on_shutdown_fault: G)
 where
-    F: Fn(&str, Option<&str>) + Send + Sync + 'static,
+    F: Fn(&str, bool) + Send + Sync + 'static,
+    D: Fn(Result<String, &'static str>) + Send + Sync + 'static,
     G: Fn(&str) + Send + Sync + 'static,
 {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter;
         let _ = CRASH_CALLBACK.set(Box::new(on_crash));
+        let _ = DUMP_CALLBACK.set(Box::new(on_dump));
         let _ = SHUTDOWN_FAULT_CALLBACK.set(Box::new(on_shutdown_fault));
         let prev = SetUnhandledExceptionFilter(Some(unhandled_filter));
         if let Some(prev_fn) = prev {
@@ -654,7 +888,7 @@ where
     }
     #[cfg(not(windows))]
     {
-        let _ = (on_crash, on_shutdown_fault);
+        let _ = (on_crash, on_dump, on_shutdown_fault);
     }
 }
 
@@ -956,36 +1190,90 @@ unsafe fn decode_msvc_cpp_exception(
     None
 }
 
+// If the writer faults or the host exits mid-write, closing the last handle
+// discards the incomplete file. Only a verified report gets the .dmp name.
 #[cfg(windows)]
-unsafe fn maybe_write_minidump(
-    info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
-) -> Option<String> {
-    use crate::win32_util::win::{path_to_wide_nul, resolve_system_proc, OwnerOnlySecurity};
-    use std::ffi::c_void;
-    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+fn publish_dump(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    use crate::win32_util::win::{path_to_wide_nul, OwnerOnlySecurity};
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, SetEndOfFile, SetFilePointer, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN,
-        FILE_FLAG_OPEN_REPARSE_POINT,
+        CreateFileW, FileDispositionInfo, MoveFileExW, SetFileInformationByHandle,
+        CREATE_NEW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
     };
+    let partial = path.with_extension("dmp.partial");
+    let source = path_to_wide_nul(&partial);
+    let dest = path_to_wide_nul(path);
+    let owner = unsafe { OwnerOnlySecurity::current_user() }.ok_or("private file unavailable")?;
+    let raw = unsafe {
+        CreateFileW(
+            source.as_ptr(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, owner.as_ptr(),
+            CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, std::ptr::null_mut(),
+        )
+    };
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        return Err("cannot create private file");
+    }
+    let mut file = unsafe { std::fs::File::from_raw_handle(raw) };
+    let discard = |enabled: bool| {
+        let info = FILE_DISPOSITION_INFO { DeleteFile: u8::from(enabled) };
+        unsafe {
+            SetFileInformationByHandle(
+                raw, FileDispositionInfo, std::ptr::from_ref(&info).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            ) != 0
+        }
+    };
+    if !discard(true) {
+        drop(file);
+        let _ = std::fs::remove_file(&partial);
+        return Err("cannot protect unfinished file");
+    }
+    write(&mut file)?;
+    file.sync_all().map_err(|_| "flush failed")?;
+    if !complete_dump(&mut file).unwrap_or(false) {
+        return Err("empty or incomplete dump");
+    }
+    if !discard(false) {
+        return Err("cannot retain completed dump");
+    }
+    drop(file);
+    // Same directory, no MOVEFILE_REPLACE_EXISTING, even for simultaneous clients.
+    if unsafe { MoveFileExW(source.as_ptr(), dest.as_ptr(), 0) } == 0 {
+        let _ = std::fs::remove_file(&partial);
+        return Err("cannot publish dump without replacing a file");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+unsafe fn write_minidump(
+    info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> Result<String, &'static str> {
+    use crate::win32_util::win::resolve_system_proc;
+    use std::ffi::c_void;
+    use std::io::Seek;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
     };
 
-    if !MINIDUMPS_ENABLED.load(Ordering::Acquire) {
-        return None;
-    }
     // Scrub in-process secret tokens strictly BEFORE `MiniDumpWriteDump` captures memory.
     run_pre_dump_scrubbers();
 
-    let crash_dir = CRASH_DIR.try_lock().ok()?.clone()?;
-    std::fs::create_dir_all(&crash_dir).ok()?;
+    let crash_dir = CRASH_DIR.try_lock().ok().and_then(|dir| dir.clone())
+        .ok_or("crash folder unavailable")?;
+    std::fs::create_dir_all(&crash_dir).map_err(|_| "cannot create crash folder")?;
 
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let pid = unsafe { GetCurrentProcessId() };
     let dump_path = crash_dir.join(format!("crystal-crash-{ts:011}-pid{pid}.dmp"));
-    let wide_path = path_to_wide_nul(&dump_path);
 
     #[repr(C, packed(4))]
     struct MinidumpExceptionInformation {
@@ -999,21 +1287,9 @@ unsafe fn maybe_write_minidump(
     ) -> i32;
 
     unsafe {
-        let p_write = resolve_system_proc(c"dbghelp.dll", c"MiniDumpWriteDump")?;
+        let p_write = resolve_system_proc(c"dbghelp.dll", c"MiniDumpWriteDump")
+            .ok_or("system dump writer unavailable")?;
         let write_dump: FnMiniDumpWriteDump = std::mem::transmute(p_write);
-        let owner_sec = OwnerOnlySecurity::current_user()?;
-        let file = CreateFileW(
-            wide_path.as_ptr(),
-            GENERIC_WRITE,
-            0,
-            owner_sec.as_ptr(),
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-            std::ptr::null_mut(),
-        );
-        if file.is_null() || file == INVALID_HANDLE_VALUE {
-            return None;
-        }
 
         let exc_info = MinidumpExceptionInformation {
             thread_id: GetCurrentThreadId(),
@@ -1021,28 +1297,46 @@ unsafe fn maybe_write_minidump(
             client_pointers: 0,
         };
         let proc = GetCurrentProcess();
-        let mut ok = false;
-        for (attempt, flags) in [MINIDUMP_THREAD_INFO, MINIDUMP_NORMAL].into_iter().enumerate() {
-            if attempt > 0 {
-                // Rewind and truncate before MINIDUMP_NORMAL retry.
-                let _ = SetFilePointer(file, 0, std::ptr::null_mut(), FILE_BEGIN);
-                let _ = SetEndOfFile(file);
-            }
-            if write_dump(proc, pid, file, flags, &exc_info, std::ptr::null(), std::ptr::null()) != 0
-            {
-                ok = true;
-                break;
-            }
-        }
-        CloseHandle(file);
-
-        if ok {
-            prune_old_minidumps(&crash_dir, MAX_ROLLING_MINIDUMPS);
-            Some(dump_path.to_string_lossy().into_owned())
+        let flag_attempts: &[u32] = if crate::win32_util::win::is_running_under_wine() {
+            // Wine's dbghelp.dll can fault on MiniDumpWithThreadInfo; use MiniDumpNormal.
+            &[MINIDUMP_NORMAL]
         } else {
-            let _ = std::fs::remove_file(&dump_path);
-            None
-        }
+            &[MINIDUMP_THREAD_INFO, MINIDUMP_NORMAL]
+        };
+        publish_dump(&dump_path, |file| {
+            for (attempt, &flags) in flag_attempts.iter().enumerate() {
+                if attempt > 0 {
+                    file.rewind().and_then(|_| file.set_len(0)).map_err(|_| "cannot reset dump")?;
+                }
+                if write_dump(proc, pid, file.as_raw_handle(), flags, &exc_info, std::ptr::null(), std::ptr::null()) != 0 {
+                    return Ok(());
+                }
+            }
+            Err("system dump writer failed")
+        })?;
+    }
+    prune_old_minidumps(&crash_dir, &dump_path);
+    Ok(dump_path.to_string_lossy().into_owned())
+}
+
+/// A matching open is a lead only. The existing wrappers see some tool and CRT
+/// calls, not every game file open, read or resource lookup.
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+fn dat0_open_context(
+    frame: Option<&StackFrameInfo>,
+    operation: usize,
+    target: usize,
+    error: Option<u32>,
+) -> String {
+    if operation != 0 || target != 0 || !frame.is_some_and(|frame| {
+        frame.rva == Some(0x6B41D)
+            && frame.module.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("FFXiMain.dll"))
+    }) {
+        return String::new();
+    }
+    match error {
+        Some(code) => format!(" | First observed error opening ROM/0/0.DAT for reading (Win32 {code})"),
+        None => " | Crystal could not determine whether the game opened ROM/0/0.DAT".into(),
     }
 }
 
@@ -1073,8 +1367,17 @@ unsafe fn format_exception_summary(
                 _ => "access",
             };
             let target = rec.ExceptionInformation[1];
+            #[cfg(target_arch = "x86")]
+            let dat0 = dat0_open_context(
+                frames.first(),
+                rec.ExceptionInformation[0],
+                target,
+                crate::config_guard::win32::dat0_open_error(),
+            );
+            #[cfg(not(target_arch = "x86"))]
+            let dat0 = "";
             format!(
-                "[Blame: {}] Unhandled AV 0x{code:08X} at {loc} ({op} 0x{target:08X})",
+                "[Blame: {}] Unhandled AV 0x{code:08X} at {loc} ({op} 0x{target:08X}){dat0}",
                 blame.label()
             )
         } else if let Some(cpp_detail) = decode_msvc_cpp_exception(rec) {
@@ -1089,6 +1392,14 @@ unsafe fn format_exception_summary(
             )
         };
 
+        #[cfg(target_arch = "x86")]
+        let head = {
+            let mut head = head;
+            if let Some(state) = crate::d3d8::gfx_state() {
+                state.append_crash_metrics(&mut head);
+            }
+            head
+        };
         let va_summary = format_va_space_summary(scan_va_space());
         let stack_trace: Vec<String> = frames.iter().take(8).map(StackFrameInfo::format_short).collect();
         if stack_trace.len() > 1 {
@@ -1119,16 +1430,40 @@ unsafe fn extract_exception_basics(
     }
 }
 
+// The session can return to the main thread while another thread writes
+// its crash report. Apply the same two-second limit as a second fault.
+// No sleep on ordinary failures or on the reporting thread itself.
+#[cfg(windows)]
+pub(crate) fn finish_pending_report() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, Sleep};
+
+    if !REPORTED.load(Ordering::Acquire)
+        || REPORTING_TID.load(Ordering::Acquire) == unsafe { GetCurrentThreadId() }
+    {
+        return;
+    }
+    for _ in 0..80 {
+        if REPORT_DONE.load(Ordering::Acquire) {
+            break;
+        }
+        unsafe { Sleep(25) };
+    }
+}
+
 #[cfg(windows)]
 fn emit_once(info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
     let (exc_code, exc_addr, av_info) = unsafe { extract_exception_basics(info) };
     if exc_code == 0 || !is_fatal_exception_code(exc_code) {
         return;
     }
+    let tid = unsafe { GetCurrentThreadId() };
     if REPORTED
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
     {
+        REPORTING_TID.store(tid, Ordering::Release);
         // On stack overflow (0xC00000FD) or heap corruption (0xC0000374), format strictly into a
         // fixed stack buffer without touching heap allocations, `GetModuleHandleExA`
         // (`LdrpLoaderLock`), or `dbghelp.dll` so IPC reporting cannot deadlock or double-fault.
@@ -1136,15 +1471,28 @@ fn emit_once(info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPT
             let mut stack_buf = StackBuf::<256>::new();
             format_stack_fault_summary(&mut stack_buf, exc_code, exc_addr, av_info);
             if let Some(cb) = CRASH_CALLBACK.get() {
-                cb(stack_buf.as_str(), None);
+                cb(stack_buf.as_str(), true);
             }
         } else {
-            let summary = unsafe { format_exception_summary(info) };
-            let dump_path = unsafe { maybe_write_minidump(info) };
+            // Always flush the crash blame + stack summary over IPC BEFORE invoking
+            // `dbghelp.dll!MiniDumpWriteDump` so Wine or damaged-heap minidump failures can never
+            // silence the diagnostic log entry.
+            let mut summary = unsafe { format_exception_summary(info) };
+            use std::fmt::Write as _;
+            let _ = write!(summary, " | thread {tid}");
             if let Some(cb) = CRASH_CALLBACK.get() {
-                cb(&summary, dump_path.as_deref());
+                cb(&summary, false);
+            }
+            if MINIDUMPS_ENABLED.load(Ordering::Acquire) {
+                let result = unsafe { write_minidump(info) };
+                if let Some(cb) = DUMP_CALLBACK.get() {
+                    cb(result);
+                }
             }
         }
+        REPORT_DONE.store(true, Ordering::Release);
+    } else {
+        finish_pending_report();
     }
 }
 
@@ -1162,6 +1510,11 @@ unsafe extern "system" fn unhandled_filter(
             {
                 let mut stack_buf = StackBuf::<256>::new();
                 format_stack_fault_summary(&mut stack_buf, exc_code, exc_addr, av_info);
+                #[cfg(target_arch = "x86")]
+                if !is_heap_or_stack_unsafe_exception(exc_code) {
+                    shutdown_ranges::OBSERVED.append(&mut stack_buf, exc_addr);
+                    GAME_EXIT.append(&mut stack_buf);
+                }
                 if let Some(cb) = SHUTDOWN_FAULT_CALLBACK.get() {
                     cb(stack_buf.as_str());
                 }
@@ -1197,6 +1550,50 @@ unsafe extern "system" fn unhandled_filter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_close_timer_cannot_shorten_the_next_games_timeout() {
+        let timer = CloseTimer::default();
+        let first = timer.arm().unwrap();
+        assert!(timer.is_current(first));
+        assert!(timer.arm().is_none());
+        // Keep Signed In took effect while the previous close timer was asleep.
+        timer.reset();
+        assert!(!timer.is_current(first));
+        let second = timer.arm().unwrap();
+        assert!(!timer.is_current(first));
+        assert!(timer.is_current(second));
+        timer.reset();
+        timer.reset();
+        assert!(!timer.is_current(second));
+        assert!(timer.arm().is_some());
+    }
+
+    #[test]
+    fn dat0_context_is_specific_to_the_known_null_read_and_contains_no_player_path() {
+        let mut frame = StackFrameInfo {
+            addr: 0,
+            module: Some("ffximain.DLL".into()),
+            full_path: Some(r"C:\Private\Test\ffximain.DLL".into()),
+            rva: Some(0x6B41D),
+        };
+        assert_eq!(
+            dat0_open_context(Some(&frame), 0, 0, Some(32)),
+            " | First observed error opening ROM/0/0.DAT for reading (Win32 32)"
+        );
+        assert_eq!(
+            dat0_open_context(Some(&frame), 0, 0, None),
+            " | Crystal could not determine whether the game opened ROM/0/0.DAT"
+        );
+        assert!(dat0_open_context(None, 0, 0, Some(32)).is_empty());
+        assert!(dat0_open_context(Some(&frame), 1, 0, Some(32)).is_empty());
+        assert!(dat0_open_context(Some(&frame), 0, 4, Some(32)).is_empty());
+        frame.rva = Some(0x6B41E);
+        assert!(dat0_open_context(Some(&frame), 0, 0, Some(32)).is_empty());
+        frame.rva = Some(0x6B41D);
+        frame.module = Some("Other.dll".into());
+        assert!(dat0_open_context(Some(&frame), 0, 0, Some(32)).is_empty());
+    }
 
     #[test]
     fn fatal_exception_classifier_ignores_benign_seh_and_catches_crashes() {
@@ -1335,21 +1732,100 @@ mod tests {
         assert!(frag_va.contains("LOW VA / FRAGMENTED"));
     }
 
+    fn synthetic_dump() -> Vec<u8> {
+        let mut bytes = vec![0; 276];
+        bytes[..4].copy_from_slice(b"MDMP");
+        for (offset, word) in [
+            (4, 42899u32), (8, 2), (12, 32),
+            (32, 3), (36, 52), (40, 56), // Thread list
+            (44, 6), (48, 168), (52, 108), // Exception
+            (56, 1),
+        ] {
+            bytes[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn dump_test_dir() -> PathBuf {
+        let mut nonce = [0; 8];
+        crystal_ipc::fill_os_random(&mut nonce).unwrap();
+        let path = std::env::temp_dir().join(format!("crystal-dump-{:016x}", u64::from_le_bytes(nonce)));
+        std::fs::create_dir(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn incomplete_dumps_do_not_pass_the_publish_check() {
+        let valid = |bytes: &[u8]| complete_dump(&mut std::io::Cursor::new(bytes)).unwrap_or(false);
+        let bytes = synthetic_dump();
+        assert!(valid(&bytes));
+        for n in 0..bytes.len() {
+            assert!(!valid(&bytes[..n]));
+        }
+        for (offset, word) in [(0, 0), (4, 0), (8, u32::MAX), (12, 0), (32, 0),
+            (36, 1), (40, 32), (44, 3), (48, 167), (52, u32::MAX)] {
+            let mut broken = bytes.clone();
+            broken[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+            assert!(!valid(&broken));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publication_is_exclusive_and_discards_failed_writes() {
+        use std::io::Write;
+        let dir = dump_test_dir();
+        let path = dir.join("test.dmp");
+        let pending = path.with_extension("dmp.partial");
+        let save = || publish_dump(&path, |f| {
+            f.write_all(&synthetic_dump()).unwrap();
+            Ok(())
+        });
+        std::fs::write(&pending, b"another client").unwrap();
+        assert!(save().is_err());
+        assert_eq!(std::fs::read(&pending).unwrap(), b"another client");
+        std::fs::remove_file(&pending).unwrap();
+        assert!(publish_dump(&path, |_| Ok(())).is_err());
+        assert!(!path.exists() && !pending.exists());
+        assert!(publish_dump(&path, |f| {
+            f.write_all(b"MDMP").unwrap();
+            assert!(!path.exists());
+            Err("interrupted")
+        }).is_err());
+        assert!(!path.exists() && !pending.exists());
+        std::fs::write(&path, b"existing report").unwrap();
+        assert!(save().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing report");
+        std::fs::remove_file(&path).unwrap();
+        save().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), synthetic_dump());
+        assert!(!pending.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn rolling_minidump_pruning_keeps_five_newest_dumps_and_leaves_other_files_intact() {
-        let dir = std::env::temp_dir().join(format!("crystal-crash-prune-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dump_test_dir();
 
         for i in 1..=8u64 {
             let name = format!("crystal-crash-{:011}-pid1000.dmp", 1_700_000_000 + i);
-            std::fs::write(dir.join(name), b"MDMP").unwrap();
+            std::fs::write(dir.join(name), synthetic_dump()).unwrap();
         }
-        // Unrelated file in the same folder must never be deleted.
-        let keep_note = dir.join("notes.txt");
-        std::fs::write(&keep_note, b"keep").unwrap();
-
-        prune_old_minidumps(&dir, MAX_ROLLING_MINIDUMPS);
+        let preserved = [
+            "notes.txt", "crystal-crash-personal.dmp", "crystal-crash-01700000000-pid10.dmp.partial",
+        ];
+        for name in preserved {
+            std::fs::write(dir.join(name), synthetic_dump()).unwrap();
+        }
+        let invalid = dir.join("crystal-crash-01700000009-pid10.dmp");
+        std::fs::write(&invalid, b"").unwrap();
+        prune_old_minidumps(&dir, &dir.join("crystal-crash-01700000008-pid1000.dmp"));
+        for name in preserved {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), synthetic_dump());
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        assert_eq!(std::fs::metadata(&invalid).unwrap().len(), 0);
+        std::fs::remove_file(invalid).unwrap();
 
         let mut remaining: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
@@ -1366,7 +1842,6 @@ mod tests {
                 "crystal-crash-01700000006-pid1000.dmp",
                 "crystal-crash-01700000007-pid1000.dmp",
                 "crystal-crash-01700000008-pid1000.dmp",
-                "notes.txt",
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);

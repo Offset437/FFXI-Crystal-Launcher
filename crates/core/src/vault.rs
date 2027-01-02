@@ -36,9 +36,14 @@ pub struct AccountCredentials {
     pub lsb_username: String,
     #[serde(default)]
     pub lsb_password: String,
-    /// Optional Base32 TOTP secret (RFC 6238) for automatic 6-digit OTP generation.
-    #[serde(default)]
+    /// Retail only. Never use this key to authenticate a private-server login.
+    #[serde(default, rename = "retail_totp_secret", skip_serializing_if = "Option::is_none")]
     pub totp_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsb_totp_secret: Option<String>,
+    /// An older shared key with an unknown target. Retained for migration, never used to sign in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_totp_secret: Option<String>,
 }
 
 impl std::fmt::Debug for AccountCredentials {
@@ -54,15 +59,132 @@ impl Drop for AccountCredentials {
         zeroize_string(&mut self.pol_password);
         zeroize_string(&mut self.lsb_username);
         zeroize_string(&mut self.lsb_password);
-        if let Some(ref mut secret) = self.totp_secret {
-            zeroize_string(secret);
-        }
-        self.totp_secret = None;
+        clear_key(&mut self.totp_secret);
+        clear_key(&mut self.lsb_totp_secret);
+        clear_key(&mut self.legacy_totp_secret);
     }
+}
+
+fn clear_key(key: &mut Option<String>) {
+    if let Some(mut value) = key.take() {
+        zeroize_string(&mut value);
+    }
+}
+
+/// Field presence only. A draft may be showing a different target than the saved profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CredentialStatus {
+    pub se_id: bool,
+    pub se_password: bool,
+    pub pol_password: bool,
+    pub lsb_username: bool,
+    pub lsb_password: bool,
+    pub totp: bool,
+    pub lsb_totp: bool,
+    pub legacy_totp: bool,
+    pub pending: bool,
+    /// This session has edits but no saved copy to compare them to.
+    pub discard_only: bool,
+}
+
+impl CredentialStatus {
+    pub fn has_login(self, private: bool) -> bool {
+        if private {
+            self.lsb_username && self.lsb_password
+        } else {
+            self.se_password || self.pol_password
+        }
+    }
+
+    pub fn has_totp(self, private: bool) -> bool {
+        if private { self.lsb_totp } else { self.totp }
+    }
+}
+
+impl AccountCredentials {
+    pub(crate) fn same_login(&self, other: &Self, private: bool) -> bool {
+        if private {
+            self.lsb_username == other.lsb_username
+                && self.lsb_password == other.lsb_password
+                && self.lsb_totp_secret == other.lsb_totp_secret
+        } else {
+            self.se_id == other.se_id
+                && self.se_password == other.se_password
+                && self.pol_password == other.pol_password
+                && self.totp_secret == other.totp_secret
+        }
+    }
+
+    pub(crate) fn private_otp(&self, unix_secs: u64) -> Option<String> {
+        generate_totp(self.lsb_totp_secret.as_deref()?, unix_secs)
+    }
+
+    fn status(&self) -> CredentialStatus {
+        let present = |key: &Option<String>| key.as_ref().is_some_and(|k| !k.trim().is_empty());
+        CredentialStatus {
+            se_id: !self.se_id.trim().is_empty(),
+            se_password: !self.se_password.is_empty(),
+            pol_password: !self.pol_password.is_empty(),
+            lsb_username: !self.lsb_username.trim().is_empty(),
+            lsb_password: !self.lsb_password.trim().is_empty(),
+            totp: present(&self.totp_secret),
+            lsb_totp: present(&self.lsb_totp_secret),
+            legacy_totp: present(&self.legacy_totp_secret),
+            pending: false,
+            discard_only: false,
+        }
+    }
+
+    fn clear_login(&mut self, private: bool) {
+        if private {
+            zeroize_string(&mut self.lsb_username);
+            zeroize_string(&mut self.lsb_password);
+            clear_key(&mut self.lsb_totp_secret);
+        } else {
+            zeroize_string(&mut self.se_id);
+            zeroize_string(&mut self.se_password);
+            zeroize_string(&mut self.pol_password);
+            clear_key(&mut self.totp_secret);
+        }
+    }
+}
+
+fn read_entries<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, AccountCredentials>, D::Error> {
+    // The old shared field is eligible for migration once. An unassigned key already
+    // saved by this version must stay inactive when the player changes other fields.
+    #[derive(Deserialize)]
+    struct StoredLogin {
+        #[serde(default)]
+        totp_secret: Option<String>,
+        #[serde(flatten)]
+        credentials: AccountCredentials,
+    }
+
+    let entries = BTreeMap::<String, StoredLogin>::deserialize(deserializer)?;
+    Ok(entries.into_iter().map(|(id, mut entry)| {
+        let creds = &mut entry.credentials;
+        if entry.totp_secret.is_some() && creds.legacy_totp_secret.is_none() {
+            let fields = creds.status();
+            if creds.totp_secret.is_none() && creds.lsb_totp_secret.is_none()
+                && !fields.lsb_username && !fields.lsb_password && fields.has_login(false)
+            {
+                creds.totp_secret = entry.totp_secret.take();
+            } else {
+                creds.legacy_totp_secret = entry.totp_secret.take();
+            }
+        }
+        clear_key(&mut entry.totp_secret);
+        (id, entry.credentials)
+    }).collect())
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct CredentialVault {
+    // Older launchers would silently drop the separate authenticator keys on save.
+    // They require "entries", so they must see a newer vault as unavailable.
+    #[serde(rename = "entries_v2", alias = "entries", deserialize_with = "read_entries")]
     entries: BTreeMap<String, AccountCredentials>,
     /// Ephemeral in-memory credentials used when the user chooses session-only storage or while
     /// the desktop keyring is locked (never persisted to disk).
@@ -74,6 +196,9 @@ pub struct CredentialVault {
     #[cfg(target_os = "linux")]
     #[serde(skip)]
     reference: std::cell::Cell<Option<(u128, u128)>>,
+    #[cfg(not(target_os = "linux"))]
+    #[serde(skip)]
+    revision: std::cell::Cell<crate::util::ProfileRevision>,
 }
 
 impl std::fmt::Debug for CredentialVault {
@@ -106,9 +231,19 @@ impl CredentialVault {
             return Err(VaultError::Crypto("invalid vault header".into()));
         }
         let mut plaintext = unprotect_bytes(&raw[Self::MAGIC.len()..])?;
-        let parsed = serde_json::from_slice(&plaintext);
+        let parsed = serde_json::from_slice::<Self>(&plaintext);
         zeroize_bytes(&mut plaintext);
-        Ok(parsed?)
+        let vault = parsed?;
+        vault.revision.set(crate::util::ProfileRevision::read(&raw));
+        Ok(vault)
+    }
+
+    /// The early Windows preview used a separate data directory. The copy
+    /// must start at an empty destination, leaving its source untouched.
+    #[cfg(windows)]
+    pub(crate) fn for_new_profile(self) -> Self {
+        self.revision.set(Default::default());
+        self
     }
 
     #[cfg(target_os = "linux")]
@@ -131,7 +266,9 @@ impl CredentialVault {
         let mut blob = Vec::with_capacity(Self::MAGIC.len() + sealed.len());
         blob.extend_from_slice(Self::MAGIC);
         blob.extend_from_slice(&sealed);
-        crate::util::write_private_atomic(&data_dir.join("vault.bin"), &blob)?;
+        let mut revision = self.revision.get();
+        revision.write(&data_dir.join("vault.bin"), &blob)?;
+        self.revision.set(revision);
         Ok(())
     }
 
@@ -139,6 +276,10 @@ impl CredentialVault {
         self.temporary
             .get(account_id)
             .or_else(|| self.entries.get(account_id))
+    }
+
+    pub(crate) fn has_pending_sign_ins(&self) -> bool {
+        !self.temporary.is_empty()
     }
 
     pub fn set(&mut self, account_id: impl Into<String>, mut creds: AccountCredentials) {
@@ -155,6 +296,87 @@ impl CredentialVault {
 
     pub fn take_temporary(&mut self) -> BTreeMap<String, AccountCredentials> {
         std::mem::take(&mut self.temporary)
+    }
+
+    /// Keep the last persisted version as the comparison point for a retry. The editor
+    /// has already validated explicitly edited fields; don't normalize the other login.
+    pub(crate) fn save_login(
+        &mut self, data_dir: &Path, id: &str, creds: AccountCredentials,
+    ) -> Result<(), VaultError> {
+        if let Some(err) = &self.access_error {
+            self.temporary.insert(id.to_owned(), creds);
+            return Err(VaultError::Keyring(err.clone()));
+        }
+        let previous = self.entries.insert(id.to_owned(), creds);
+        if let Err(err) = self.save(data_dir) {
+            let edited = self.entries.remove(id).expect("just inserted");
+            self.temporary.insert(id.to_owned(), edited);
+            if let Some(previous) = previous {
+                self.entries.insert(id.to_owned(), previous);
+            }
+            self.access_error = Some(format!("Failed to seal credential vault: {err}"));
+            return Err(err);
+        }
+        self.temporary.remove(id);
+        Ok(())
+    }
+
+    /// A batch import can fail after a successful unlock. Keep only the changed
+    /// logins pending and restore the persisted baseline for conflict-aware Retry.
+    pub(crate) fn save_import(&mut self, data_dir: &Path, before: Self) -> Result<(), VaultError> {
+        self.save(data_dir).inspect_err(|err| {
+            if self.access_error.is_some() {
+                return; // Already locked, so import staged temporary credentials directly.
+            }
+            for (id, edited) in std::mem::replace(&mut self.entries, before.entries) {
+                if self.entries.get(&id) != Some(&edited) {
+                    self.temporary.insert(id, edited);
+                }
+            }
+            self.access_error = Some(format!("Failed to seal credential vault: {err}"));
+        })
+    }
+
+    /// An account ID must not become available for reuse with the old login attached.
+    pub(crate) fn delete_account(&mut self, data_dir: &Path, id: &str) -> Result<(), VaultError> {
+        if let Some(err) = &self.access_error {
+            return Err(VaultError::Keyring(err.clone()));
+        }
+        if let Some(original) = self.entries.remove(id)
+            && let Err(err) = self.save(data_dir)
+        {
+            self.entries.insert(id.to_owned(), original);
+            self.access_error = Some(format!("Failed to seal credential vault: {err}"));
+            return Err(err);
+        }
+        self.temporary.remove(id);
+        Ok(())
+    }
+
+    /// Leave the session copy intact until both the read and the write have succeeded.
+    pub(crate) fn retry_save(&self, data_dir: &Path) -> Result<Self, VaultError> {
+        let mut loaded = Self::load_or_default(data_dir)?;
+        if !self.temporary.is_empty() {
+            for (id, creds) in &self.temporary {
+                if let Some(base) = self.entries.get(id) {
+                    let Some(current) = loaded.entries.get_mut(id) else {
+                        if *creds == AccountCredentials::default() {
+                            continue; // Already cleared by another session.
+                        }
+                        return Err(edit_conflict());
+                    };
+                    apply_login_edit(current, base, creds.clone())?;
+                    if *current == AccountCredentials::default() {
+                        loaded.entries.remove(id);
+                    }
+                } else if *creds != AccountCredentials::default() {
+                    // The vault was locked at startup. Only supplied fields are known.
+                    loaded.merge(id, creds.clone());
+                }
+            }
+            loaded.save(data_dir)?;
+        }
+        Ok(loaded)
     }
 
     pub fn merge(&mut self, account_id: impl Into<String>, creds: AccountCredentials) {
@@ -182,6 +404,44 @@ impl CredentialVault {
     #[cfg(test)]
     pub fn is_session_only(&self, account_id: &str) -> bool {
         self.temporary.contains_key(account_id)
+    }
+
+    pub fn status(&self, account_id: &str) -> CredentialStatus {
+        let mut status = self.get(account_id).map(AccountCredentials::status).unwrap_or_default();
+        status.pending = self.temporary.contains_key(account_id);
+        status.discard_only = status.pending && !self.entries.contains_key(account_id);
+        status
+    }
+
+    /// Never clear an unseen saved login on behalf of an offline edit.
+    pub(crate) fn discard_login_edits(&mut self, id: &str, private: bool) -> bool {
+        if self.entries.contains_key(id) {
+            return false;
+        }
+        let Some(edit) = self.temporary.get_mut(id) else {
+            return false;
+        };
+        edit.clear_login(private);
+        if *edit == AccountCredentials::default() {
+            self.temporary.remove(id);
+        }
+        true
+    }
+
+    pub(crate) fn clear_login(
+        &mut self, data_dir: &Path, id: &str, private: bool,
+    ) -> Result<(), VaultError> {
+        let Some(mut login) = self.get(id).cloned() else {
+            return Ok(());
+        };
+        login.clear_login(private);
+        if login == AccountCredentials::default() {
+            // Clearing the last login is a retryable edit. Deleting a profile is not.
+            return self.delete_account(data_dir, id).inspect_err(|_| {
+                self.temporary.insert(id.to_owned(), login);
+            });
+        }
+        self.save_login(data_dir, id, login)
     }
 
     pub fn has_credentials(&self, account_id: &str) -> bool {
@@ -214,6 +474,30 @@ pub(crate) fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, VaultError> 
     }
 }
 
+fn edit_conflict() -> VaultError {
+    VaultError::Keyring("Saved credentials changed elsewhere. Reopen Crystal before saving.".into())
+}
+
+/// Replay explicit changes, including clears, without copying stale passwords from
+/// the other login over newer values saved by a second launcher.
+fn apply_login_edit(
+    current: &mut AccountCredentials, base: &AccountCredentials, mut edited: AccountCredentials,
+) -> Result<(), VaultError> {
+    macro_rules! apply {
+        ($($field:ident),+) => {$(
+            if base.$field != edited.$field && current.$field != edited.$field {
+                if current.$field != base.$field {
+                    return Err(edit_conflict());
+                }
+                std::mem::swap(&mut current.$field, &mut edited.$field);
+            }
+        )+};
+    }
+    apply!(se_id, se_password, pol_password, lsb_username, lsb_password,
+        totp_secret, lsb_totp_secret, legacy_totp_secret);
+    Ok(())
+}
+
 fn merge_creds_into(dst: &mut AccountCredentials, mut creds: AccountCredentials) {
     if !creds.se_id.is_empty() {
         zeroize_string(&mut dst.se_id);
@@ -235,13 +519,20 @@ fn merge_creds_into(dst: &mut AccountCredentials, mut creds: AccountCredentials)
         zeroize_string(&mut dst.lsb_password);
         dst.lsb_password = std::mem::take(&mut creds.lsb_password);
     }
-    if let Some(mut secret) = creds.totp_secret.take() {
-        if let Some(ref mut old) = dst.totp_secret {
-            zeroize_string(old);
+    for (incoming, current) in [
+        (&mut creds.totp_secret, &mut dst.totp_secret),
+        (&mut creds.lsb_totp_secret, &mut dst.lsb_totp_secret),
+    ] {
+        if let Some(mut secret) = incoming.take() {
+            if let Some(key) = normalize_totp_secret(&secret) {
+                clear_key(current);
+                *current = Some(key);
+            }
+            zeroize_string(&mut secret);
         }
-        let normalized = normalize_totp_secret(&secret);
-        zeroize_string(&mut secret);
-        dst.totp_secret = normalized;
+    }
+    if dst.legacy_totp_secret.is_none() {
+        dst.legacy_totp_secret = creds.legacy_totp_secret.take();
     }
 }
 
@@ -385,8 +676,31 @@ mod linux_keyring {
     #[derive(Serialize, Deserialize)]
     struct KeyringPayload<'a> {
         revision: u128,
-        #[serde(borrow)]
+        #[serde(rename = "entries_v2", alias = "entries", deserialize_with = "read_keyring_entries")]
         entries: Cow<'a, BTreeMap<String, AccountCredentials>>,
+    }
+
+    // Keyring records wrap the same entries as the Windows and legacy file formats.
+    fn read_keyring_entries<'de, 'a, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Cow<'a, BTreeMap<String, AccountCredentials>>, D::Error> {
+        super::read_entries(deserializer).map(Cow::Owned)
+    }
+
+    #[test]
+    fn keyring_classifies_old_keys_the_same_way_as_file_storage() {
+        let raw = br#"{"revision":1,"entries":{
+            "retail":{"pol_password":"fixture","totp_secret":"JBSWY3DPEHPK3PXP"},
+            "mixed":{"pol_password":"fixture","lsb_username":"local","totp_secret":"JBSWY3DPEHPK3PXP"}
+        }}"#;
+        let payload: KeyringPayload = serde_json::from_slice(raw).unwrap();
+        let upgraded = serde_json::to_vec(&payload).unwrap();
+        assert!(serde_json::from_slice::<super::tests::Beta6Vault>(&upgraded).is_err());
+        let payload: KeyringPayload = serde_json::from_slice(&upgraded).unwrap();
+        let retail = payload.entries["retail"].status();
+        let mixed = payload.entries["mixed"].status();
+        assert!(retail.totp && !retail.legacy_totp && !retail.lsb_totp);
+        assert!(mixed.legacy_totp && !mixed.totp && !mixed.lsb_totp);
     }
 
     fn lock_dir(dir: &Path) -> Result<File, VaultError> {
@@ -550,7 +864,7 @@ mod linux_keyring {
             let mut marker = Vec::with_capacity(24);
             marker.extend_from_slice(KEY_HEADER);
             marker.extend_from_slice(&id.to_be_bytes());
-            crate::util::write_private_atomic(path, &marker)?;
+            crate::util::write_profile_atomic(path, &marker)?;
             Ok(())
         })();
         super::zeroize_bytes(&mut bytes);
@@ -566,6 +880,8 @@ mod linux_keyring {
         fs::create_dir_all(dir)?;
         let _lock = lock_dir(dir)?;
         let path = dir.join("vault.bin");
+        // An existing marker stays in place when only its keyring payload changes.
+        crate::util::check_profile_write(&path)?;
         if fs::symlink_metadata(dir.join("vault.bin.tmp")).is_ok() {
             return Err(VaultError::Keyring(
                 "vault.bin.tmp exists; move or resolve it before saving.".into(),
@@ -784,10 +1100,11 @@ mod linux_keyring {
 // RFC 6238 TOTP (SHA-1, 6 digits, 30-second step)
 
 fn normalize_creds_totp(creds: &mut AccountCredentials) {
-    if let Some(mut raw) = creds.totp_secret.take() {
-        let normalized = normalize_totp_secret(&raw);
-        zeroize_string(&mut raw);
-        creds.totp_secret = normalized;
+    for key in [&mut creds.totp_secret, &mut creds.lsb_totp_secret] {
+        if let Some(mut raw) = key.take() {
+            *key = normalize_totp_secret(&raw);
+            zeroize_string(&mut raw);
+        }
     }
 }
 
@@ -1006,6 +1323,111 @@ fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
 mod tests {
     use super::*;
 
+    // A required field in both the beta 6 vault and the keyring payload.
+    #[derive(Deserialize)]
+    pub(super) struct Beta6Vault {
+        #[serde(rename = "entries")]
+        _entries: serde::de::IgnoredAny,
+    }
+
+    #[test]
+    fn legacy_keys_are_never_migrated_to_a_private_login() {
+        let old = br#"{"entries":{
+            "retail":{"se_id":"local","se_password":"fixture","totp_secret":"JBSWY3DPEHPK3PXP"},
+            "private":{"lsb_username":"local","lsb_password":"fixture","totp_secret":"JBSWY3DPEHPK3PXP"},
+            "mixed":{"se_password":"fixture","lsb_username":"local","totp_secret":"JBSWY3DPEHPK3PXP"},
+            "empty":{"totp_secret":"JBSWY3DPEHPK3PXP"}
+        }}"#;
+        assert!(serde_json::from_slice::<Beta6Vault>(old).is_ok());
+        let vault: CredentialVault = serde_json::from_slice(old).unwrap();
+        let upgraded = serde_json::to_vec(&vault).unwrap();
+        assert!(serde_json::from_slice::<Beta6Vault>(&upgraded).is_err());
+        let reopened: CredentialVault = serde_json::from_slice(&upgraded).unwrap();
+        for store in [&vault, &reopened] {
+            assert!(store.status("retail").totp);
+            assert!(!store.status("retail").legacy_totp);
+            for id in ["private", "mixed", "empty"] {
+                assert!(store.status(id).legacy_totp);
+                assert!(!store.status(id).totp);
+            }
+            for id in ["retail", "private", "mixed", "empty"] {
+                assert!(!store.status(id).lsb_totp);
+                assert!(store.get(id).unwrap().private_otp(60).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn later_edits_do_not_reclassify_or_erase_an_unassigned_key() {
+        let old = br#"{"entries":{
+            "empty":{"totp_secret":"JBSWY3DPEHPK3PXP"},
+            "mixed":{"se_password":"fixture","lsb_username":"local","totp_secret":"JBSWY3DPEHPK3PXP"}
+        }}"#;
+        let mut vault: CredentialVault = serde_json::from_slice(old).unwrap();
+        let mut edit = AccountCredentials::default();
+        edit.se_password = "new fixture".into();
+        vault.merge("empty", edit);
+        let dir = crate::util::TestDir::new("vault-inactive");
+        vault.clear_login(dir.path(), "mixed", true).unwrap();
+        let reopened: CredentialVault = serde_json::from_slice(&serde_json::to_vec(&vault).unwrap()).unwrap();
+        for id in ["mixed", "empty"] {
+            let fields = reopened.status(id);
+            assert!(fields.has_login(false) && fields.legacy_totp);
+            assert!(!fields.totp && !fields.lsb_totp);
+            assert!(reopened.get(id).unwrap().legacy_totp_secret.as_deref() == Some("JBSWY3DPEHPK3PXP"));
+        }
+    }
+
+    #[test]
+    fn partial_imports_keep_usable_keys_and_never_activate_ambiguous_ones() {
+        let mut vault = CredentialVault::default();
+        let mut active = AccountCredentials::default();
+        active.totp_secret = Some("GEZDGNBVGY3TQOJQ".into());
+        active.lsb_totp_secret = Some("JBSWY3DPEHPK3PXP".into());
+        vault.set("test", active.clone());
+        let mut patch = AccountCredentials::default();
+        patch.totp_secret = Some("invalid!".into());
+        patch.lsb_totp_secret = Some(String::new());
+        patch.legacy_totp_secret = Some("JBSWY3DPEHPK3PXP".into());
+        vault.merge("test", patch.clone());
+        patch.legacy_totp_secret = Some("GEZDGNBVGY3TQOJQ".into());
+        vault.merge_temporary("test", patch);
+        active.legacy_totp_secret = Some("JBSWY3DPEHPK3PXP".into());
+        assert_eq!(vault.get("test"), Some(&active));
+    }
+
+    #[test]
+    fn independent_login_keys_survive_storage_and_targeted_clear() {
+        let mut vault = CredentialVault::default();
+        let mut credentials = AccountCredentials::default();
+        credentials.se_id = "official".into();
+        credentials.se_password = "official fixture".into();
+        credentials.lsb_username = "server".into();
+        credentials.lsb_password = "server fixture".into();
+        credentials.totp_secret = Some("GEZDGNBVGY3TQOJQ".into());
+        credentials.lsb_totp_secret = Some("jbsw-y3dp ehpk-3pxp".into());
+        vault.set("test", credentials);
+        let encoded = serde_json::to_vec(&vault).unwrap();
+        let mut reopened: CredentialVault = serde_json::from_slice(&encoded).unwrap();
+        let saved = reopened.get("test").unwrap();
+        assert!(saved.totp_secret.as_deref() == Some("GEZDGNBVGY3TQOJQ"));
+        assert!(saved.lsb_totp_secret.as_deref() == Some("JBSWY3DPEHPK3PXP"));
+        assert!(saved.private_otp(60) == generate_totp("JBSWY3DPEHPK3PXP", 60));
+        assert!(!format!("{saved:?}").contains("fixture"));
+        let mut patch = AccountCredentials::default();
+        patch.lsb_password = "session edit".into();
+        reopened.merge_temporary("test", patch);
+        assert!(reopened.status("test").pending);
+        let dir = crate::util::TestDir::new("vault-clear");
+        reopened.clear_login(dir.path(), "test", true).unwrap();
+        let fields = reopened.status("test");
+        assert!(fields.has_login(false) && fields.totp);
+        assert!(!fields.has_login(true) && !fields.lsb_totp);
+        assert!(reopened.get("test").unwrap().private_otp(60).is_none());
+        reopened.clear_login(dir.path(), "test", false).unwrap();
+        assert!(reopened.get("test").is_none());
+    }
+
     #[test]
     fn vault_dpapi_roundtrip_never_writes_plaintext() {
         let dir = std::env::temp_dir().join(format!("crystal-vault-test-{}", std::process::id()));
@@ -1021,6 +1443,8 @@ mod tests {
                 lsb_username: String::new(),
                 lsb_password: String::new(),
                 totp_secret: Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into()),
+                lsb_totp_secret: None,
+                legacy_totp_secret: None,
             },
         );
         vault.save(&dir).unwrap();
@@ -1173,6 +1597,8 @@ mod tests {
                 lsb_username: String::new(),
                 lsb_password: String::new(),
                 totp_secret: Some(uri.into()),
+                lsb_totp_secret: None,
+                legacy_totp_secret: None,
             },
         );
         assert_eq!(
@@ -1189,6 +1615,8 @@ mod tests {
                 lsb_username: String::new(),
                 lsb_password: String::new(),
                 totp_secret: Some("  jbsw-y3dp ehpk-3pxp ".into()),
+                lsb_totp_secret: None,
+                legacy_totp_secret: None,
             },
         );
         assert_eq!(
@@ -1205,12 +1633,178 @@ mod tests {
                 lsb_username: String::new(),
                 lsb_password: String::new(),
                 totp_secret: Some("otpauth://totp/Tmp?secret=jbswy3dpehpk3pxp".into()),
+                lsb_totp_secret: None,
+                legacy_totp_secret: None,
             },
         );
         assert_eq!(
             vault.get("acct-tmp").and_then(|c| c.totp_secret.as_deref()),
             Some("JBSWY3DPEHPK3PXP")
         );
+    }
+
+    #[test]
+    fn retry_preserves_explicit_clears_and_other_login_edits() {
+        let dir = crate::util::TestDir::new("vault-edit");
+        let mut vault = CredentialVault::default();
+        let mut both = AccountCredentials::default();
+        both.se_password = "retail".into();
+        both.totp_secret = Some("JBSWY3DPEHPK3PXP".into());
+        both.lsb_username = "player".into();
+        both.lsb_password = "private".into();
+        vault.save_login(dir.path(), "main", both.clone()).unwrap();
+
+        // Force a real write failure against a non-directory and leave the saved file intact.
+        let blocked = dir.join("blocked");
+        std::fs::write(&blocked, b"fixture").unwrap();
+        let mut edit = both.clone();
+        edit.totp_secret = None;
+        edit.se_password = "new retail".into();
+        assert!(vault.save_login(&blocked, "main", edit).is_err());
+        assert!(vault.status("main").pending && !vault.status("main").totp);
+        assert_eq!(vault.entries["main"], both);
+
+        let mut second = CredentialVault::load_or_default(dir.path()).unwrap();
+        both.lsb_password = "new private".into();
+        second.save_login(dir.path(), "main", both.clone()).unwrap();
+        let saved = vault.retry_save(dir.path()).unwrap();
+        assert!(!saved.status("main").pending);
+        let reopened = CredentialVault::load_or_default(dir.path()).unwrap();
+        both.totp_secret = None;
+        both.se_password = "new retail".into();
+        assert_eq!(reopened.get("main"), Some(&both));
+    }
+
+    #[test]
+    fn retry_applies_a_failed_clear_of_the_only_login_without_deleting_other_edits() {
+        for private in [false, true] {
+            let dir = crate::util::TestDir::new("vault-clear-retry");
+            let mut vault = CredentialVault::default();
+            let mut retail = AccountCredentials::default();
+            retail.se_password = "retail".into();
+            let mut server = AccountCredentials::default();
+            server.lsb_username = "player".into();
+            server.lsb_password = "private".into();
+            let (first, other) = if private { (server, retail) } else { (retail, server) };
+            vault.set("separate", first.clone());
+            vault.save_login(dir.path(), "only", first.clone()).unwrap();
+            let blocked = dir.join("blocked");
+            std::fs::write(&blocked, b"fixture").unwrap();
+            assert!(vault.clear_login(&blocked, "only", private).is_err());
+            assert!(vault.retry_save(&blocked).is_err());
+            assert!(vault.status("only").pending && !vault.status("only").has_login(private));
+            assert!(vault.delete_account(dir.path(), "separate").is_err());
+            let original = CredentialVault::load_or_default(dir.path()).unwrap();
+            assert_eq!(original.get("only"), Some(&first));
+            let cleared = vault.retry_save(dir.path()).unwrap();
+            assert!(cleared.get("only").is_none());
+            assert_eq!(cleared.get("separate"), Some(&first));
+            assert!(CredentialVault::load_or_default(dir.path()).unwrap().get("only").is_none());
+            let mut second = vault.retry_save(dir.path()).unwrap();
+            assert!(second.get("only").is_none());
+
+            // Another process may add the other login while a clear is pending.
+            second.save_login(dir.path(), "only", first).unwrap();
+            vault = CredentialVault::load_or_default(dir.path()).unwrap();
+            assert!(vault.clear_login(&blocked, "only", private).is_err());
+            second.merge("only", other.clone());
+            second.save(dir.path()).unwrap();
+            let saved = vault.retry_save(dir.path()).unwrap();
+            assert_eq!(saved.get("only"), Some(&other));
+            assert_eq!(CredentialVault::load_or_default(dir.path()).unwrap().get("only"), Some(&other));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preview_vault_can_be_copied_only_to_an_empty_destination() {
+        let source = crate::util::TestDir::new("preview-vault");
+        let destination = crate::util::TestDir::new("preview-copy");
+        let mut vault = CredentialVault::default();
+        let mut login = AccountCredentials::default();
+        login.se_password = "synthetic".into();
+        vault.save_login(&source, "test", login.clone()).unwrap();
+        let before = std::fs::read(source.join("vault.bin")).unwrap();
+        let original = CredentialVault::load_or_default(&source).unwrap();
+        original
+            .clone()
+            .for_new_profile()
+            .save(&destination)
+            .unwrap();
+        assert!(original.for_new_profile().save(&destination).is_err());
+        assert_eq!(
+            CredentialVault::load_or_default(&destination)
+                .unwrap()
+                .get("test"),
+            Some(&login)
+        );
+        assert!(std::fs::read(source.join("vault.bin")).unwrap() == before);
+    }
+
+    #[test]
+    fn stale_profile_keeps_newer_vault_edits_and_retries_nonconflicting_fields() {
+        let dir = crate::util::TestDir::new("vault-restored");
+        let mut first = CredentialVault::default();
+        let mut login = AccountCredentials::default();
+        login.se_password = "old".into();
+        first.save_login(&dir, "main", login.clone()).unwrap();
+        let mut second = CredentialVault::load_or_default(&dir).unwrap();
+        let mut newer = login.clone();
+        newer.lsb_password = "server".into();
+        second.save_login(&dir, "main", newer.clone()).unwrap();
+        login.se_password = "edited".into();
+        assert!(first.save_login(&dir, "main", login).is_err());
+        assert!(first.status("main").pending);
+        assert_eq!(
+            CredentialVault::load_or_default(&dir).unwrap().get("main"),
+            Some(&newer)
+        );
+        newer.se_password = "edited".into();
+        assert_eq!(first.retry_save(&dir).unwrap().get("main"), Some(&newer));
+        assert_eq!(
+            CredentialVault::load_or_default(&dir).unwrap().get("main"),
+            Some(&newer)
+        );
+    }
+
+    #[test]
+    fn retry_does_not_overwrite_a_conflicting_change_or_discard_session_edits() {
+        let dir = crate::util::TestDir::new("vault-conflict");
+        let mut vault = CredentialVault::default();
+        let mut login = AccountCredentials::default();
+        login.se_password = "original".into();
+        vault.save_login(dir.path(), "main", login.clone()).unwrap();
+        let mut second = CredentialVault::load_or_default(dir.path()).unwrap();
+        login.se_password = "newer".into();
+        second.save_login(dir.path(), "main", login).unwrap();
+        vault.access_error = Some("offline".into());
+        assert!(vault.clear_login(dir.path(), "main", false).is_err());
+        assert!(vault.retry_save(dir.path()).is_err());
+        assert!(vault.status("main").pending && !vault.status("main").has_login(false));
+        let reopened = CredentialVault::load_or_default(dir.path()).unwrap();
+        assert!(reopened.get("main").unwrap().se_password == "newer");
+    }
+
+    #[test]
+    fn retry_keeps_temporary_login_until_storage_recovers() {
+        let dir = crate::util::TestDir::new("vault-retry");
+        let path = dir.join("vault.bin");
+        std::fs::write(&path, b"unreadable fixture").unwrap();
+        let mut session = CredentialVault::default();
+        let mut login = AccountCredentials::default();
+        login.lsb_username = "test".into();
+        login.lsb_password = "fixture".into();
+        session.set_temporary("test", login);
+        assert!(session.retry_save(dir.path()).is_err());
+        assert!(session.status("test").pending && session.status("test").has_login(true));
+        assert_eq!(std::fs::read(&path).unwrap(), b"unreadable fixture");
+
+        std::fs::rename(path, dir.join("unreadable")).unwrap();
+        let saved = session.retry_save(dir.path()).unwrap();
+        assert!(!saved.status("test").pending);
+        let reopened = CredentialVault::load_or_default(dir.path()).unwrap();
+        assert!(reopened.status("test").has_login(true));
+        assert!(!reopened.status("test").has_login(false));
     }
 
     #[test]
@@ -1233,6 +1827,8 @@ mod tests {
                 lsb_username: String::new(),
                 lsb_password: String::new(),
                 totp_secret: None,
+                lsb_totp_secret: None,
+                legacy_totp_secret: None,
             },
         );
         let err = vault.save(dir.path()).expect_err("save must fail when access_error is set");
@@ -1259,6 +1855,8 @@ mod tests {
                 lsb_username: String::new(),
                 lsb_password: String::new(),
                 totp_secret: None,
+                lsb_totp_secret: None,
+                legacy_totp_secret: None,
             },
         );
         vault.merge_temporary(
@@ -1270,6 +1868,8 @@ mod tests {
                 lsb_username: String::new(),
                 lsb_password: String::new(),
                 totp_secret: None,
+                lsb_totp_secret: None,
+                legacy_totp_secret: None,
             },
         );
         let cur = vault.get("acct-1").unwrap();

@@ -339,6 +339,84 @@ use std::sync::{Arc, Mutex};
     }
 
     #[test]
+    fn installer_progress_uses_only_selected_expanded_cab_files() {
+        use super::direct_install::{plan_msi_vs_polp, CabTotals};
+        use super::msi_cfb::{MsiFileRecord, ParsedMsiPackage};
+        let tmp = TestDir::new("cab-progress");
+        let file = |name: &str, file_size| MsiFileRecord {
+            cab_key: name.into(),
+            rel_path: name.into(),
+            file_size,
+            md5: None,
+        };
+        let mut pkg = ParsedMsiPackage::default();
+        let mut totals = CabTotals::default();
+        pkg.files.push(file("viewer.dat", 1024));
+        plan_msi_vs_polp(&pkg, tmp.path(), &[], &mut totals).unwrap();
+
+        // POLP replaces one outdated base file and adds another. Neither
+        // contributes to the CAB counter. A zero-length CAB file still counts.
+        pkg.files = vec![file("old.dat", 8000), file("game.dat", 3072), file("empty.dat", 0)];
+        let patch = crate::updater::parse_full_patch_cfg(
+            "file old.dat {\n1 12 0 0 old.slc 6\n}\nfile new.dat {\n1 24 0 0 new.slc 8\n}\nend", "W2U",
+        ).unwrap();
+        let (targets, updates) = plan_msi_vs_polp(&pkg, tmp.path(), &patch, &mut totals).unwrap();
+        assert!(targets["old.dat"].skip);
+        assert_eq!(updates, [0, 1]);
+        assert_eq!((totals.bytes, totals.files), (4096, 3));
+        let half = ProgressBytes::new(2048, totals.bytes);
+        assert_eq!(half.percent(84, 92), 88);
+        assert_eq!(half.to_string(), "2 KB / 4 KB");
+    }
+
+    #[test]
+    fn installer_progress_omits_unknown_or_stale_totals_until_complete() {
+        let tmp = TestDir::new("fxpk-progress");
+        let mut tar = build_ustar_entry("sample.dat", b'0', b"sample");
+        tar.extend_from_slice(&[0; 1024]);
+        let part = build_synthetic_fxpk(&[&tar], 65536);
+        std::fs::write(tmp.join("FFXI_EU.p01"), &part).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        // This fixture has no manifest and deliberately contains no setup executable.
+        let result = run_extract_official_installer(
+            Region::Eu, tmp.path().to_str(), None, Arc::new(AtomicBool::new(false)), tx,
+        );
+        assert!(matches!(result, Err(InstallerError::Extract(_))));
+        let mut job = rx.recv().unwrap();
+        assert_eq!(job.stage, InstallStage::Extracting);
+        assert_eq!(job.bytes_total, 0);
+        assert_eq!(job.display_percent(), None);
+        let bytes = ProgressBytes::new(9 << 30, 6 << 30);
+        assert_eq!(bytes.total, 0);
+        job.bytes_done = bytes.done;
+        assert_eq!(job.display_bytes().as_deref(), Some("9.00 GB"));
+        assert_eq!(job.display_percent(), None);
+        assert_eq!(ProgressBytes::new(u64::MAX, u64::MAX).percent(0, 100), 100);
+        job.bytes_done = 2048;
+        job.bytes_total = 2048;
+        job.percent = 100;
+        assert_eq!(job.display_percent(), Some(99));
+        job.active = false;
+        job.stage = InstallStage::Completed;
+        assert_eq!(job.display_percent(), Some(100));
+    }
+
+    #[test]
+    fn installer_progress_keeps_speed_but_requires_a_real_total_for_eta() {
+        use super::download::transfer_detail;
+        use crate::locale::{status::translate_job_step, with_test_japanese};
+        let unknown = transfer_detail(ProgressBytes::new(1024, 0), 1024, 4);
+        let known = transfer_detail(ProgressBytes::new(1024, 4096), 1024, 4);
+        assert_eq!(unknown, "1 KB/s · 4 streams");
+        assert_eq!(known, "1 KB/s · ~3s left · 4 streams");
+        assert_eq!(transfer_detail(ProgressBytes::new(1024, 512), 1024, 1), "1 KB/s");
+        with_test_japanese(true, || {
+            assert_eq!(translate_job_step(&known), "1 KB/s · 残り約 3s · 4 ストリーム");
+            assert_eq!(translate_job_step("321 files installed · 2 KB/s"), "321 ファイルをインストール済み · 2 KB/s");
+        });
+    }
+
+    #[test]
     fn parses_official_fxpk_manifest_and_enforces_strict_validation() {
         let sha_a = "a".repeat(64);
         let sha_b = "b".repeat(64);

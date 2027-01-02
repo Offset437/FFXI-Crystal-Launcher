@@ -4,13 +4,13 @@ use super::cab_lzx::ExtractedFileStamp;
 use super::cab_stream::{feed_cab_file_to_pool, CabWorkerPool, StreamingCabFeeder};
 use super::direct_cli::{write_progress_step, DirectInstallSpec};
 use super::direct_install::{
-    plan_msi_vs_polp, plan_win_dirs_for_spec, precreate_confined_target_dirs, DirectExtractOutput,
+    plan_msi_vs_polp, plan_win_dirs_for_spec, precreate_confined_target_dirs, CabTotals, DirectExtractOutput,
 };
 use super::direct_reg::{build_registration_plan_from_msis, validate_registration_plan_for_apply};
 use super::msi_cfb::{MsiDatabase, ParsedMsiPackage};
-use super::InstallerError;
+use super::{InstallerError, ProgressBytes};
 use crate::updater::{run_polp_direct_work, DirectManifestSnapshot, UpdaterError};
-use crate::util::{format_bytes, reject_ancestor_symlinks};
+use crate::util::reject_ancestor_symlinks;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -145,18 +145,15 @@ where
     let ffxi_pkg = ffxi_db.parse_package()?;
     validate_extracted_msis_registration(spec, &pol_pkg, &ffxi_pkg)?;
 
-    let (pol_targets, pol_indices) = plan_msi_vs_polp(&pol_pkg, &spec.pol_dir, pol_snap)?;
-    let (ffxi_targets, ffxi_indices) = plan_msi_vs_polp(&ffxi_pkg, &spec.ffxi_dir, ffxi_snap)?;
+    let mut totals = CabTotals::default();
+    let (pol_targets, pol_indices) = plan_msi_vs_polp(
+        &pol_pkg, &spec.pol_dir, pol_snap.map_or(&[], |s| &s.manifest), &mut totals,
+    )?;
+    let (ffxi_targets, ffxi_indices) = plan_msi_vs_polp(
+        &ffxi_pkg, &spec.ffxi_dir, ffxi_snap.map_or(&[], |s| &s.manifest), &mut totals,
+    )?;
     precreate_confined_target_dirs(&spec.pol_dir, &pol_targets)?;
     precreate_confined_target_dirs(&spec.ffxi_dir, &ffxi_targets)?;
-
-    let total_cab_bytes: u64 = pol_pkg
-        .files
-        .iter()
-        .chain(ffxi_pkg.files.iter())
-        .map(|f| f.file_size)
-        .sum();
-    let total_files = pol_pkg.files.len() + ffxi_pkg.files.len();
 
     let embedded_cab = pol_pkg
         .media
@@ -202,21 +199,22 @@ where
 
     let report_cab = |b: u64, f: usize, label: &str| {
         poll_cancel(abort_ref);
-        let pct = (10 + ((b.saturating_mul(78)) / total_cab_bytes.max(1)).min(78)) as u8;
-        let detail = format!(
-            "{label} · {} / {} ({f} / {total_files} files)",
-            format_bytes(b),
-            format_bytes(total_cab_bytes)
-        );
+        let bytes = ProgressBytes::new(b, totals.bytes);
+        let pct = bytes.percent(10, 88);
+        let detail = if f <= totals.files {
+            format!("{label} · {f} / {} files installed", totals.files)
+        } else {
+            format!("{label} · {f} files installed")
+        };
         if let Ok(mut cb) = cb_lock.try_lock() {
-            (*cb)(pct, "Installing official game files…", &detail, b, total_cab_bytes);
+            (*cb)(pct, "Installing official game files…", &detail, b, bytes.total);
             write_progress_step(
                 pf_ref,
                 pct,
                 "Installing official game files…",
                 &detail,
                 b,
-                total_cab_bytes,
+                bytes.total,
             );
         }
     };

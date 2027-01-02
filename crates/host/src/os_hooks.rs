@@ -45,7 +45,6 @@ static ORIG_CO_CREATE_INSTANCE: AtomicUsize = AtomicUsize::new(0);
 
 pub static PRELOADED_FFXI_MAIN: AtomicUsize = AtomicUsize::new(0);
 pub static SESSION_POOL_TARGET: AtomicU8 = AtomicU8::new(0);
-pub static SESSION_LOW_VA_COMPAT: AtomicBool = AtomicBool::new(false);
 pub static SESSION_POOL_PREPARED: AtomicBool = AtomicBool::new(false);
 static HOOKED_MODULES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
@@ -75,7 +74,6 @@ impl Drop for SessionAssetPoolGuard {
         crate::asset_pool_split::win32::cleanup_session();
         SESSION_POOL_PREPARED.store(false, Ordering::Release);
         SESSION_POOL_TARGET.store(0, Ordering::Release);
-        SESSION_LOW_VA_COMPAT.store(false, Ordering::Release);
     }
 }
 
@@ -307,11 +305,9 @@ fn maybe_prepare_pool_on_co_create(h_main: usize) {
     if h_main == 0 || SESSION_POOL_PREPARED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let requested = decode_pool_size(SESSION_POOL_TARGET.load(Ordering::Acquire));
-    let low_va = SESSION_LOW_VA_COMPAT.load(Ordering::Acquire);
-    let (target, _) = crate::asset_pool_split::effective_pool_for_low_va_compat(requested, low_va);
+    let target = decode_pool_size(SESSION_POOL_TARGET.load(Ordering::Acquire));
     if (target.is_extended() || crate::asset_pool::win32_pool::was_module_patched(h_main))
-        && let Ok(prepared) = crate::asset_pool::win32_pool::prepare(h_main, target, low_va)
+        && let Ok(prepared) = crate::asset_pool::win32_pool::prepare(h_main, target)
         && target.is_extended()
     {
         crate::asset_pool::win32_pool::arm_probe(prepared);

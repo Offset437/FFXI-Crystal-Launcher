@@ -38,7 +38,6 @@ fn patches_real_ashita_v4_boot_ini_cleanly() {
         eco: EcoMode::Full,
         eco_policy: crystal_ipc::EcoPolicy::default(),
         asset_pool: crystal_ipc::AssetPoolSize::Stock,
-        low_va_compat: false,
         native_fps: crystal_ipc::NativeFpsMode::Off,
         anisotropic_filtering: crystal_ipc::AnisoMode::Off,
         ultrawide_aspect: false,
@@ -152,7 +151,6 @@ fn ashita_registry_syncs_0000_0028_0044_and_preserves_client_resolution_over_out
         eco: EcoMode::Full,
         eco_policy: crystal_ipc::EcoPolicy::default(),
         asset_pool: crystal_ipc::AssetPoolSize::Stock,
-        low_va_compat: false,
         native_fps: crystal_ipc::NativeFpsMode::Off,
         anisotropic_filtering: crystal_ipc::AnisoMode::Off,
         ultrawide_aspect: false,
@@ -352,9 +350,9 @@ fn detects_legacy_proton_broken_cross_process_d3d12_fences_and_sorts_versions_nu
 }
 
 #[test]
-fn umu_session_env_avoids_nsenter_sleep_and_uses_runinprefix_when_warm() {
+fn umu_session_env_avoids_nsenter_sleep_and_waits_only_for_a_cold_prefix() {
     let mut cold = Command::new("umu-run");
-    configure_umu_session_env(&mut cold, false);
+    configure_umu_session_env(&mut cold, false, GraphicsWrapper::Native);
     assert!(
         cold.get_envs()
             .any(|(k, v)| k == "UMU_CONTAINER_NSENTER" && v.is_none()),
@@ -368,7 +366,7 @@ fn umu_session_env_avoids_nsenter_sleep_and_uses_runinprefix_when_warm() {
     );
 
     let mut warm = Command::new("umu-run");
-    configure_umu_session_env(&mut warm, true);
+    configure_umu_session_env(&mut warm, true, GraphicsWrapper::Native);
     assert!(
         warm.get_envs()
             .any(|(k, v)| k == "UMU_CONTAINER_NSENTER" && v.is_none()),
@@ -378,8 +376,33 @@ fn umu_session_env_avoids_nsenter_sleep_and_uses_runinprefix_when_warm() {
         warm.get_envs().any(|(k, v)| {
             k == "PROTON_VERB" && v == Some(std::ffi::OsStr::new("runinprefix"))
         }),
-        "warm prefix start must use PROTON_VERB=runinprefix to avoid wineserver -w deadlock"
+        "native warm prefix start must retain runinprefix"
     );
+}
+
+#[test]
+fn umu_only_rebuilds_the_graphics_environment_for_warm_dgvoodoo() {
+    use GraphicsWrapper::{DgVoodoo2, DxvkD3d8, Native, XIris};
+    for wrapper in [Native, DxvkD3d8, XIris, DgVoodoo2] {
+        for active in [false, true] {
+            let mut cmd = Command::new("umu-run");
+            cmd.env("WINEDLLOVERRIDES", "local=n,b");
+            configure_umu_session_env(&mut cmd, active, wrapper);
+            let env = |key: &str| {
+                cmd.get_envs()
+                    .find(|(k, _)| *k == key)
+                    .and_then(|(_, v)| v?.to_str())
+            };
+            let expected = match (active, wrapper) {
+                (false, _) => "waitforexitandrun",
+                (true, DgVoodoo2) => "run",
+                (true, _) => "runinprefix",
+            };
+            assert_eq!(env("PROTON_VERB"), Some(expected), "{wrapper:?}, active={active}");
+            assert_eq!(env("WINEDLLOVERRIDES"), Some("local=n,b"));
+            assert!(cmd.get_envs().any(|(k, v)| k == "UMU_CONTAINER_NSENTER" && v.is_none()));
+        }
+    }
 }
 
 #[test]
@@ -474,7 +497,6 @@ fn sibling_launch_plan_handles_pol_and_linux_ashita_without_trampoline_and_trans
         eco: crystal_ipc::EcoMode::Full,
         eco_policy: crystal_ipc::EcoPolicy::default(),
         asset_pool: crystal_ipc::AssetPoolSize::Stock,
-        low_va_compat: false,
         native_fps: crystal_ipc::NativeFpsMode::Off,
         anisotropic_filtering: crystal_ipc::AnisoMode::Off,
         ultrawide_aspect: false,
@@ -611,7 +633,6 @@ fn patch_ashita_boot_ini_strips_utf8_bom_and_patches_retail_language() {
         eco: EcoMode::Full,
         eco_policy: crystal_ipc::EcoPolicy::default(),
         asset_pool: crystal_ipc::AssetPoolSize::Stock,
-        low_va_compat: false,
         native_fps: crystal_ipc::NativeFpsMode::Off,
         anisotropic_filtering: crystal_ipc::AnisoMode::Off,
         ultrawide_aspect: false,
@@ -699,7 +720,6 @@ fn wine_path_helpers_infer_prefix_when_install_wine_prefix_is_none() {
         eco: EcoMode::Full,
         eco_policy: crystal_ipc::EcoPolicy::default(),
         asset_pool: crystal_ipc::AssetPoolSize::Stock,
-        low_va_compat: false,
         native_fps: crystal_ipc::NativeFpsMode::Off,
         anisotropic_filtering: crystal_ipc::AnisoMode::Off,
         ultrawide_aspect: false,

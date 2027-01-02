@@ -8,7 +8,8 @@ use super::{
     HookManagerTool,
 };
 use crate::util::{
-    is_real_dir, is_real_file, pe32_export_names, pe32_export_names_from_file, sha256_hex,
+    is_real_dir, is_real_file, pe32_export_names, pe32_export_names_from_file, sha256_file_hex,
+    sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -498,26 +499,65 @@ pub fn scan_lua_bytes_capabilities(raw: &[u8], flags: &mut BTreeSet<CapabilityFl
     }
 }
 
+fn scannable_files(dir: &Path, skip_top_data: bool) -> Vec<(String, PathBuf)> {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    collect_scannable_files(dir, dir, skip_top_data, &mut files, 0);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+fn append_digest(manifest: &mut Vec<u8>, rel: &str, digest: &str) {
+    manifest.extend_from_slice(rel.as_bytes());
+    manifest.push(0);
+    manifest.extend_from_slice(digest.as_bytes());
+    manifest.push(b'\n');
+}
+
+fn inspection_byte_limit(is_lua: bool) -> u64 {
+    if is_lua { MAX_LUA_SCAN_FILE_BYTES + 1 } else { 1024 * 1024 }
+}
+
+/// Older installs recorded only the bounded inspection digest. Migrate a folder only when
+/// that digest covers every byte, and give the merge the verified hashes to recheck at write.
+pub(super) fn verified_legacy_files(
+    dir: &Path,
+    skip_top_data: bool,
+    expected: &str,
+) -> std::io::Result<Option<crate::util::addons::Files>> {
+    let mut manifest = Vec::new();
+    let mut hashes = BTreeMap::new();
+    let mut total = 0u64;
+    for (rel, path) in scannable_files(dir, skip_top_data) {
+        let key = rel.to_lowercase();
+        let cap = inspection_byte_limit(key.ends_with(".lua"));
+        let size = fs::symlink_metadata(&path)?.len();
+        if size >= cap || total.saturating_add(size) >= MAX_HASH_TOTAL_BYTES {
+            return Ok(None);
+        }
+        total += size;
+        let digest = sha256_file_hex(&path)?;
+        append_digest(&mut manifest, &rel, &digest);
+        hashes.insert(key, digest);
+    }
+    Ok((sha256_hex(&manifest) == expected).then_some(hashes))
+}
+
 /// Walk an addon directory (matching the installer's exact dotfile/depth/`data/` copy filter)
 /// to scan every copied file for capabilities and compute a deterministic SHA-256 content hash.
 /// If any `.lua` file exceeds scan byte caps, marks `ObfuscatedBytecode` so it is never silently clean.
 pub fn scan_dir_capabilities_and_hash(dir: &Path, skip_top_data: bool) -> (Vec<CapabilityFlag>, String) {
     let mut flags = BTreeSet::new();
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
-    collect_scannable_files(dir, dir, skip_top_data, &mut files, 0);
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-
     let mut total_lua = 0u64;
     let mut total_hash = 0u64;
     let mut manifest_buf = Vec::new();
-    for (rel, full) in &files {
+    for (rel, full) in scannable_files(dir, skip_top_data) {
         let lower = rel.to_ascii_lowercase();
         if lower.ends_with(".dll") || lower.ends_with(".exe") {
             flags.insert(CapabilityFlag::NativeDll);
         }
         let Ok(f) = File::open(full) else { continue };
         let is_lua = lower.ends_with(".lua");
-        let cap = if is_lua { MAX_LUA_SCAN_FILE_BYTES + 1 } else { 1024 * 1024 };
+        let cap = inspection_byte_limit(is_lua);
         let mut buf = Vec::new();
         if f.take(cap).read_to_end(&mut buf).is_err() { continue; }
         if is_lua {
@@ -530,10 +570,7 @@ pub fn scan_dir_capabilities_and_hash(dir: &Path, skip_top_data: bool) -> (Vec<C
         }
         if total_hash < MAX_HASH_TOTAL_BYTES {
             total_hash += buf.len() as u64;
-            manifest_buf.extend_from_slice(rel.as_bytes());
-            manifest_buf.push(0);
-            manifest_buf.extend_from_slice(sha256_hex(&buf).as_bytes());
-            manifest_buf.push(b'\n');
+            append_digest(&mut manifest_buf, &rel, &sha256_hex(&buf));
         }
     }
     (flags.into_iter().collect(), sha256_hex(&manifest_buf))

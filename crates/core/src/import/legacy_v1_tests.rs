@@ -375,7 +375,7 @@ use super::*;
                 launcher_code: 3,
                 ashita_ini: "private.ini".into(),
                 windower_profile: String::new(),
-                totp_secret: String::new(),
+                totp_secret: "JBSWY3DPEHPK3PXP".into(),
             },
         ];
 
@@ -391,6 +391,9 @@ use super::*;
         assert_eq!(bundle.accounts[0].profile.virtual_config.window_size, None);
 
         assert_eq!(bundle.accounts[1].profile.hook, HookLayer::Ashita4);
+        let login = &bundle.accounts[1].credentials;
+        assert!(login.legacy_totp_secret.as_deref() == Some("JBSWY3DPEHPK3PXP"));
+        assert!(login.totp_secret.is_none() && login.lsb_totp_secret.is_none());
         assert_eq!(bundle.accounts[1].profile.eco, EcoMode::Full);
         assert!(bundle.accounts[1].profile.block_unfocused_pad);
         assert_eq!(key_priv.len(), 40);

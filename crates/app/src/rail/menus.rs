@@ -245,10 +245,11 @@ pub(super) fn render_more_menu(
     let windower_label = if win_state.is_busy() {
         t("Windower 4 (running…)")
     } else if win_state.needs_dotnet {
-        t("Windower 4 (Needs .NET)")
+        t("Windower.exe needs .NET")
     } else {
         t("Open Windower 4")
     };
+    let stop_label = if snap.shutdown_all.all_pending { t("Force stop all") } else { t("Shut down all") };
     popover_menu("rail-more-popover", theme)
         .top(px(86.0))
         .right(px(12.0))
@@ -258,7 +259,7 @@ pub(super) fn render_more_menu(
             this.rail_menu = RailMenu::None;
             this.dispatch(EngineAction::LaunchAll, cx);
         })))
-        .when(snap.running_count > 0, |el| el.child(menu_item("more-shutdown-all", t("Shut down all"), theme, cx.listener(|this, _, _, cx| {
+        .when(snap.shutdown_all.count > 0, |el| el.child(menu_item("more-shutdown-all", stop_label, theme, cx.listener(|this, _, _, cx| {
             this.rail_menu = RailMenu::None;
             this.dispatch(EngineAction::ShutdownRunning, cx);
         }))))

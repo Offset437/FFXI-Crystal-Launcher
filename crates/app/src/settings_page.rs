@@ -11,7 +11,7 @@ use crate::system_pane::render_system_pane;
 use crate::theme::SkylineTheme;
 use crate::widgets::{
     action_btn, bold_txt, card_heading, dropdown_trigger, hbetween, hstack, inline_menu,
-    menu_check_item, popover_menu, subnav_item, toggle_switch, txt, vstack,
+    menu_check_item, popover_menu, seg_bar, seg_item, subnav_item, toggle_switch, txt, vstack,
 };
 use crate::CrystalApp;
 use crystal_core::{
@@ -21,6 +21,7 @@ use crystal_ipc::GraphicsWrapper;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use graphics::render_graphics_pane;
+pub(crate) use graphics_engine::clients_summary;
 use scope_bar::{is_dword_overridden, reg_key_tag, row_override_chip};
 use sound::render_sound_pane;
 use std::collections::BTreeMap;
@@ -105,7 +106,7 @@ pub struct SettingsUiState<'a> {
     pub window_width: f32,
 }
 
-/// Two-column Settings workspace (Graphics, Sound & interface, Controller, System).
+/// Settings uses a tab strip when a sidebar would crowd the dropdowns.
 pub fn render_settings_page(
     snap: &AppSnapshot,
     ui: SettingsUiState<'_>,
@@ -131,6 +132,27 @@ pub fn render_settings_page(
         (SettingsTab::Controller, "icons/gamepad.svg", "Controller"),
         (SettingsTab::System, "icons/chip.svg", "System"),
     ];
+    let compact = window_width < 1280.0;
+    let nav = if compact {
+        seg_bar(36.0, theme)
+    } else {
+        vstack(6.0).w(px(244.0))
+    };
+    let nav = nav
+        .flex_shrink_0()
+        .children(nav_items.into_iter().map(|(tab, icon, title)| {
+            let id = SharedString::from(format!("set-nav-{title}"));
+            let select = cx.listener(move |this, _, _, cx| {
+                this.clear_transient_inputs();
+                this.settings_tab = tab;
+                cx.notify();
+            });
+            if compact {
+                seg_item(id, t(title), active_tab == tab, theme, select)
+            } else {
+                subnav_item(id, icon, t(title), None, active_tab == tab, theme, select)
+            }
+        }));
 
     vstack(20.0)
         .id("settings-page-root")
@@ -226,30 +248,18 @@ pub fn render_settings_page(
                 .flex_1()
                 .min_h_0()
                 .flex()
-                .gap(px(28.0))
-                .child(
-                    vstack(6.0)
-                        .w(px(244.0))
-                        .flex_shrink_0()
-                        .children(nav_items.into_iter().map(|(tab, ico, title)| {
-                            subnav_item(
-                                SharedString::from(format!("set-nav-{title}")),
-                                ico,
-                                t(title),
-                                None,
-                                active_tab == tab,
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.clear_transient_inputs();
-                                    this.settings_tab = tab;
-                                    cx.notify();
-                                }),
-                            )
-                        })),
-                )
+                .gap(px(if compact { 12.0 } else { 28.0 }))
+                .when(compact, |workspace| workspace.flex_col())
+                .child(nav)
                 .child(
                     div()
                         .id("settings-content-scroll")
+                        .when(open_dropdown == Some(SettingsDropdown::WindowMode), |el| {
+                            el.on_scroll(cx.listener(|this, _, _, cx| {
+                                this.settings_dropdown = None;
+                                cx.notify();
+                            }))
+                        })
                         .flex_1()
                         .min_w_0()
                         .overflow_y_scroll()
@@ -634,8 +644,7 @@ pub(super) fn empty_account_settings_card(
                 true,
                 theme,
                 cx.listener(|this, _, _, cx| {
-                    this.dispatch(EngineAction::AddStarterRetailAccount, cx);
-                    this.open_selected_sheet(cx);
+                    this.add_and_open_account(cx);
                 }),
             )
             .flex_shrink_0()

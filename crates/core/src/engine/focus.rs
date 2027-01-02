@@ -400,12 +400,53 @@ impl Engine {
         let _ = self.supervisor.send(&acc.id, HostCommand::FocusWindow);
         #[cfg(windows)]
         {
-            if !actually_hidden {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static WIN_SUMMON_GEN: AtomicU64 = AtomicU64::new(0);
+            let summon_gen = WIN_SUMMON_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+
+            let focused_now = if !actually_hidden {
                 if host_pid != 0 {
-                    let _ = crate::hotkeys_win::focus_window_by_pid_windows(host_pid, false);
+                    crate::hotkeys_win::focus_window_by_pid_windows(host_pid, false)
                 } else if external_live {
-                    let _ = crate::hotkeys_win::focus_window_by_title_windows(&acc.name, false);
+                    crate::hotkeys_win::focus_window_by_title_windows(&acc.name, false)
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+            if !focused_now && was_hidden && host_pid != 0 {
+                // Wait for the host's non-blocking `ShowWindowAsync(SW_SHOW)` to map the Ghost
+                // window (within a bounded 1.5 s deadline, cancelled immediately on any newer
+                // focus request), then attempt foreground activation at most twice once visible.
+                let _ = std::thread::Builder::new()
+                    .name("crystal-win-summon".into())
+                    .spawn(move || {
+                        let deadline = Instant::now() + Duration::from_millis(1500);
+                        std::thread::sleep(Duration::from_millis(35));
+                        while Instant::now() < deadline
+                            && WIN_SUMMON_GEN.load(Ordering::Acquire) == summon_gen
+                        {
+                            if crate::hotkeys_win::has_visible_window_for_pid_windows(host_pid) {
+                                if WIN_SUMMON_GEN.load(Ordering::Acquire) != summon_gen {
+                                    break;
+                                }
+                                if crate::hotkeys_win::focus_window_by_pid_windows(host_pid, false) {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(120));
+                                if Instant::now() < deadline
+                                    && WIN_SUMMON_GEN.load(Ordering::Acquire) == summon_gen
+                                {
+                                    let _ = crate::hotkeys_win::focus_window_by_pid_windows(
+                                        host_pid, false,
+                                    );
+                                }
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(35));
+                        }
+                    });
             }
         }
         #[cfg(not(windows))]

@@ -2,7 +2,7 @@
 //! - Windows: native Win32 32-bit registry (`KEY_WOW64_32KEY`), `System32\icacls.exe`,
 //!   `System32\dism.exe`, and `WinVerifyTrust`-verified `DXSETUP.exe /silent`.
 //! - Linux/Wine: UTF-16LE Registry Editor v5.00 `.reg` generator (correct `Wow6432Node` routing,
-//!   `.reg` injection prevention, and `overwrite: false` preservation against `system.reg`) +
+//!   `.reg` injection prevention, and preservation of settings in `system.reg` and `user.reg`) +
 //!   `regedit.exe /s` import.
 
 #[cfg(any(test, not(target_os = "windows")))]
@@ -401,7 +401,7 @@ fn write_win32_reg_entry(
     pol_dir: &str,
     ffxi_dir: &str,
 ) -> Result<(), InstallerError> {
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE,
         KEY_WOW64_32KEY, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -471,8 +471,13 @@ fn write_win32_reg_entry(
                     &mut sz,
                 )
             };
-            if exists == ERROR_SUCCESS {
-                return Ok(());
+            match exists {
+                ERROR_SUCCESS => return Ok(()),
+                ERROR_FILE_NOT_FOUND => {}
+                code => return Err(InstallerError::Setup(format!(
+                    "RegQueryValueExW('{full_subkey}', '{}') failed (win32 error {code})",
+                    entry.name
+                ))),
             }
         }
         if entry.root == RegRoot::Hkcr32 && entry.name.is_empty() {
@@ -625,10 +630,9 @@ fn wine_section_path(e: &RegEntry, win32_arch: bool) -> String {
     }
 }
 
-/// Parse existing `(section_lower, value_name_lower)` pairs from a Wine `system.reg` file so
-/// `overwrite: false` entries are never clobbered during Linux/Wine Repair.
+/// Collect names only. The presence of a saved value matters regardless of its type or data.
 #[cfg(any(test, not(target_os = "windows")))]
-pub(crate) fn parse_existing_wine_system_reg(text: &str) -> HashSet<(String, String)> {
+pub(crate) fn parse_existing_wine_reg(text: &str, hive: &str) -> HashSet<(String, String)> {
     let mut existing = HashSet::new();
     let mut cur_section: Option<String> = None;
     for raw_line in text.lines() {
@@ -636,7 +640,7 @@ pub(crate) fn parse_existing_wine_system_reg(text: &str) -> HashSet<(String, Str
         if line.starts_with('[') {
             if let Some(end) = line.find(']') {
                 let inner = line[1..end].replace("\\\\", "\\");
-                cur_section = Some(format!("hkey_local_machine\\{}", inner.to_ascii_lowercase()));
+                cur_section = Some(format!("{hive}\\{inner}").to_ascii_lowercase());
             }
             continue;
         }
@@ -664,15 +668,15 @@ pub(crate) fn render_wine_reg_text(plan: &RegistrationPlan) -> Result<String, In
 #[cfg(test)]
 pub(crate) fn render_wine_reg_text_filtered(
     plan: &RegistrationPlan,
-    existing_hklm: Option<&HashSet<(String, String)>>,
+    existing: Option<&HashSet<(String, String)>>,
 ) -> Result<String, InstallerError> {
-    render_wine_reg_text_filtered_arch(plan, existing_hklm, false)
+    render_wine_reg_text_filtered_arch(plan, existing, false)
 }
 
 #[cfg(any(test, not(target_os = "windows")))]
 pub(crate) fn render_wine_reg_text_filtered_arch(
     plan: &RegistrationPlan,
-    existing_hklm: Option<&HashSet<(String, String)>>,
+    existing: Option<&HashSet<(String, String)>>,
     win32_arch: bool,
 ) -> Result<String, InstallerError> {
     validate_registration_plan_for_apply(plan)?;
@@ -685,8 +689,9 @@ pub(crate) fn render_wine_reg_text_filtered_arch(
     {
         let sec = wine_section_path(e, win32_arch);
         if !e.overwrite
-            && let Some(existing) = existing_hklm
-            && existing.contains(&(sec.to_ascii_lowercase(), e.name.to_ascii_lowercase()))
+            && existing.is_some_and(|values| {
+                values.contains(&(sec.to_ascii_lowercase(), e.name.to_ascii_lowercase()))
+            })
         {
             continue;
         }
@@ -793,6 +798,16 @@ fn find_matching_wineserver(proton_path: Option<&str>) -> Option<std::path::Path
     }
 }
 
+#[cfg(any(test, not(target_os = "windows")))]
+fn wine_registry_dir(prefix: &Path) -> std::path::PathBuf {
+    let nested = prefix.join("pfx");
+    if !prefix.join("drive_c").is_dir() && nested.is_dir() {
+        nested
+    } else {
+        prefix.to_path_buf()
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 fn wait_for_cold_wineserver_flush(prefix: &Path, proton_path: Option<&str>) {
     use std::process::{Command, Stdio};
@@ -804,16 +819,9 @@ fn wait_for_cold_wineserver_flush(prefix: &Path, proton_path: Option<&str>) {
     let Some(wineserver) = find_matching_wineserver(proton_path) else {
         return;
     };
-    let wine_pfx = if prefix.join("drive_c").is_dir() {
-        prefix.to_path_buf()
-    } else if prefix.join("pfx").is_dir() {
-        prefix.join("pfx")
-    } else {
-        prefix.to_path_buf()
-    };
     let Ok(mut child) = Command::new(wineserver)
         .arg("-w")
-        .env("WINEPREFIX", &wine_pfx)
+        .env("WINEPREFIX", wine_registry_dir(prefix))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -835,6 +843,46 @@ fn wait_for_cold_wineserver_flush(prefix: &Path, proton_path: Option<&str>) {
     }
 }
 
+/// Read both hives from the same Wine prefix. A new prefix has no registry
+/// files yet. An unreadable registry must never be mistaken for a fresh one.
+#[cfg(any(test, not(target_os = "windows")))]
+pub(super) fn render_wine_reg_for_prefix(
+    plan: &RegistrationPlan,
+    prefix: &Path,
+    active: bool,
+) -> Result<String, InstallerError> {
+    let dir = wine_registry_dir(prefix);
+    let read = |file: &str| {
+        let path = crate::util::join_case_insensitive(&dir, file.as_ref());
+        match std::fs::read(&path) {
+            Ok(raw) => Ok(raw),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => Ok(Vec::new()),
+            Err(e) => Err(InstallerError::Setup(format!("Cannot read {}: {e}", path.display()))),
+        }
+    };
+    let bytes = read("system.reg")?;
+    let system = String::from_utf8_lossy(&bytes);
+    let win32 = is_wine_system_reg_win32(&system);
+    let mut existing = parse_existing_wine_reg(&system, "HKEY_LOCAL_MACHINE");
+    if active {
+        // A running wineserver may have player choices that aren't on disk
+        // yet. Defer optional defaults, but still repair the patch interface.
+        let interface = format!(r"{}\Interface", plan.region.reg_root());
+        for e in &plan.reg_entries {
+            if !e.overwrite && !e.key.eq_ignore_ascii_case(&interface) {
+                existing.insert((
+                    wine_section_path(e, win32).to_ascii_lowercase(),
+                    e.name.to_ascii_lowercase(),
+                ));
+            }
+        }
+    } else if plan.reg_entries.iter().any(|e| !e.overwrite && e.root == RegRoot::Hkcu) {
+        let user = read("user.reg")?;
+        existing.extend(parse_existing_wine_reg(&String::from_utf8_lossy(&user), "HKEY_CURRENT_USER"));
+    }
+    render_wine_reg_text_filtered_arch(plan, Some(&existing), win32)
+}
+
 /// Apply `RegistrationPlan` into a Linux Wine/Proton prefix in ~1s via `regedit.exe /s`.
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn apply_registration_plan_linux(
@@ -844,24 +892,13 @@ pub(crate) fn apply_registration_plan_linux(
 ) -> Result<(), InstallerError> {
     std::fs::create_dir_all(prefix)?;
     let was_warm = crate::runner::is_linux_wineserver_running_for_prefix(Some(prefix));
-    let existing_text = crate::winreg::locate_wine_system_reg(prefix.to_str(), None)
-        .and_then(|p| std::fs::read(p).ok())
-        .map(|raw| String::from_utf8_lossy(&raw).into_owned());
-    let win32_arch = existing_text
-        .as_deref()
-        .is_some_and(is_wine_system_reg_win32);
-    let existing = existing_text
-        .as_deref()
-        .map(parse_existing_wine_system_reg);
-    let reg_text = render_wine_reg_text_filtered_arch(plan, existing.as_ref(), win32_arch)?;
+    let reg_text = render_wine_reg_for_prefix(plan, prefix, was_warm)?;
     let mut utf16 = Vec::with_capacity(2 + reg_text.len() * 2);
     utf16.extend_from_slice(&[0xFF, 0xFE]); // UTF-16LE BOM
     for unit in reg_text.encode_utf16() {
         utf16.extend_from_slice(&unit.to_le_bytes());
     }
     let reg_path = prefix.join(".crystal-install-reg.reg");
-    std::fs::write(&reg_path, &utf16)?;
-
     let wine_reg = crate::runner::linux_path_to_wine(
         &reg_path.to_string_lossy(),
         Some(&prefix.to_string_lossy()),
@@ -874,11 +911,10 @@ pub(crate) fn apply_registration_plan_linux(
         was_warm,
     )
     .map_err(|e| InstallerError::Setup(e.to_string()))?;
-    cmd.args(["/s", &wine_reg]);
-    let status = cmd
-        .status()
-        .map_err(|e| InstallerError::Setup(format!("regedit /s failed: {e}")))?;
+    std::fs::write(&reg_path, &utf16)?;
+    let result = cmd.args(["/s", &wine_reg]).status();
     let _ = std::fs::remove_file(&reg_path);
+    let status = result.map_err(|e| InstallerError::Setup(format!("regedit /s failed: {e}")))?;
     if !status.success() {
         return Err(InstallerError::Setup(format!(
             "Wine regedit /s exited with {status}"

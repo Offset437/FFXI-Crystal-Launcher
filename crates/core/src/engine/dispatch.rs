@@ -52,6 +52,9 @@ impl Engine {
                     _ => unreachable!(),
                 };
                 *flag = !*flag;
+                if matches!(action, EngineAction::ToggleAutoRelaunchCrashes) && !*flag {
+                    self.cancel_all_scheduled_relaunches();
+                }
                 self.save_config();
                 if is_privacy && self.config.settings.discord_rpc {
                     self.sync_discord_presence();
@@ -95,26 +98,23 @@ impl Engine {
             EngineAction::SetEcoPolicy(policy) => {
                 self.config.settings.eco_policy = policy;
                 self.broadcast_eco_command(|_| HostCommand::SetEcoPolicy(policy));
-                self.sync_xiris_fps_limits_if_installed(policy.foreground_fps_cap, None);
+                self.sync_xiris_fps_limits_if_installed(None, policy.foreground_fps_cap);
                 self.save_config();
             }
             EngineAction::ApplyEcoToAll(mode) => self.apply_eco_to_all(mode),
-            EngineAction::SetLowVaCompat(enabled) => {
-                if self.config.settings.low_va_compat != enabled {
-                    self.config.settings.low_va_compat = enabled;
-                    self.logs.info(
-                        "engine",
-                        format!(
-                            "Low-VA compatibility mode {} (takes effect on next launch)",
-                            if enabled { "enabled" } else { "disabled" }
-                        ),
-                    );
-                    self.save_config();
-                }
-            }
             EngineAction::SetHotkeyCaptureSuspended(suspended) => {
                 self.hotkeys.set_capture_suspended(suspended);
                 self.drain_hotkey_errors();
+            }
+            EngineAction::RemoveBeta6PoolCap => {
+                if self.config.settings.beta6_pool_cap {
+                    self.config.settings.beta6_pool_cap = false;
+                    if self.save_config() {
+                        self.logs.info("pool", "Removed the beta 6 limit. Saved pool sizes apply on next launch.");
+                    } else {
+                        self.config.settings.beta6_pool_cap = true;
+                    }
+                }
             }
             EngineAction::SetAssetPool(pool) => {
                 if self.config.settings.asset_pool != pool {
@@ -127,8 +127,9 @@ impl Engine {
                     self.logs.info(
                         "pool",
                         format!(
-                            "Default FFXI asset memory pool set to {} (takes effect on next launch)",
-                            pool.label()
+                            "Default FFXI asset memory pool set to {} (next launch uses {})",
+                            pool.label(),
+                            self.config.settings.launch_asset_pool(pool).label()
                         ),
                     );
                     self.save_config();
@@ -144,9 +145,10 @@ impl Engine {
                         self.logs.info(
                             "pool",
                             format!(
-                                "Asset memory pool for '{}' set to {} (takes effect on next launch)",
+                                "Asset memory pool for '{}' set to {} (next launch uses {})",
                                 acc_name,
-                                eff.label()
+                                eff.label(),
+                                self.config.settings.launch_asset_pool(eff).label()
                             ),
                         );
                         self.save_config();
@@ -511,10 +513,6 @@ impl Engine {
                         let _ = self
                             .supervisor
                             .send(&acc_id, HostCommand::SetEcoMode(updated));
-                        self.sync_xiris_fps_limits_if_installed(
-                            self.config.settings.eco_policy.foreground_fps_cap,
-                            updated.target_fps(),
-                        );
                         self.save_config();
                     }
                 }
@@ -531,10 +529,6 @@ impl Engine {
                     let acc_id = acc.id.clone();
                     let acc_name = acc.name.clone();
                     let _ = self.supervisor.send(&acc_id, HostCommand::SetEcoMode(mode));
-                    self.sync_xiris_fps_limits_if_installed(
-                        self.config.settings.eco_policy.foreground_fps_cap,
-                        mode.target_fps(),
-                    );
                     self.logs.info(
                         format!("eco::{acc_name}"),
                         format!("Background mode -> {}", mode.label()),

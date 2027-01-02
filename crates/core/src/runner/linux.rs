@@ -152,7 +152,7 @@ pub fn prepare_spec_for_wine_with_monitors(
     let _ = monitors;
     #[cfg(not(target_os = "windows"))]
     if is_linux_wayland_session() {
-        if let Some((w, h)) = spec.virtual_config.window_size {
+        if let Some(size) = spec.virtual_config.window_size {
             let owned;
             let mon_slice = match monitors {
                 Some(m) if !m.is_empty() => m,
@@ -161,17 +161,11 @@ pub fn prepare_spec_for_wine_with_monitors(
                     &owned
                 }
             };
-            let (ox, oy) = spec.virtual_config.window_pos.unwrap_or((0, 0));
-            let target_mon = crate::discovery::monitor_for_point(
+            spec.virtual_config.window_size = Some(crate::discovery::physical_window_size(
                 mon_slice,
-                ox.saturating_add((w as i32) / 2),
-                oy.saturating_add((h as i32) / 2),
-            );
-            if let Some(mon) = target_mon
-                && mon.scale_percent != 100
-            {
-                spec.virtual_config.window_size = Some(mon.scale_to_physical(w as i32, h as i32));
-            }
+                spec.virtual_config.window_pos,
+                size,
+            ));
         }
         spec.virtual_config.window_pos = None;
     }
@@ -406,8 +400,7 @@ pub(super) fn proc_locks_holds_write_lock(proc_locks: &str, lock_dev: u64, lock_
 
 /// Detect whether a live `wineserver` already owns `prefix` by checking Wine's
 /// `/tmp/.wine-<uid>/server-<dev>-<ino>/lock` advisory write lock in `/proc/locks`.
-/// Used on Linux so `umu-run`/`proton` selects `runinprefix` instead of blocking forever
-/// in `waitforexitandrun` (`wineserver -w`) when an external or leftover session is active.
+/// A running prefix must avoid `waitforexitandrun`, which waits for other apps to exit.
 #[cfg(target_os = "linux")]
 pub(crate) fn is_linux_wineserver_running_for_prefix(prefix: Option<&Path>) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -464,12 +457,27 @@ pub(crate) fn is_linux_wineserver_running_for_prefix(_prefix: Option<&Path>) -> 
 }
 
 #[cfg(any(not(target_os = "windows"), test))]
-pub(crate) fn configure_umu_session_env(cmd: &mut Command, existing_prefix_active: bool) {
+fn warm_proton_verb(wrapper: GraphicsWrapper) -> &'static str {
+    // dgVoodoo translates D3D8 to D3D11. With another app open, runinprefix
+    // skips Proton's DXVK setup and can mix native DXGI with Wine's D3D11.
+    // The regular run verb sets up the pair without waiting for wineserver.
+    match wrapper {
+        GraphicsWrapper::DgVoodoo2 => "run",
+        _ => "runinprefix",
+    }
+}
+
+#[cfg(any(not(target_os = "windows"), test))]
+pub(crate) fn configure_umu_session_env(
+    cmd: &mut Command,
+    existing_prefix_active: bool,
+    wrapper: GraphicsWrapper,
+) {
     cmd.env_remove("UMU_CONTAINER_NSENTER");
     cmd.env(
         "PROTON_VERB",
         if existing_prefix_active {
-            "runinprefix"
+            warm_proton_verb(wrapper)
         } else {
             "waitforexitandrun"
         },
@@ -561,7 +569,7 @@ pub fn build_linux_compat_command_with_data_dir(
                 pfx_initialized = compat_data.join("pfx").join("drive_c").is_dir();
                 c.env("WINEPREFIX", compat_data);
             }
-            configure_umu_session_env(&mut c, existing_prefix_active && pfx_initialized);
+            configure_umu_session_env(&mut c, existing_prefix_active && pfx_initialized, wrapper);
             c.arg(exe);
             c
         }
@@ -577,7 +585,7 @@ pub fn build_linux_compat_command_with_data_dir(
             c.env("STEAM_COMPAT_DATA_PATH", &compat_data);
             c.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam_root);
             c.arg(if existing_prefix_active && pfx_initialized {
-                "runinprefix"
+                warm_proton_verb(wrapper)
             } else {
                 "run"
             });

@@ -13,7 +13,7 @@ pub(crate) use super::direct_reg_apply::apply_registration_plan_linux;
 pub use super::direct_reg_apply::apply_registration_plan_windows;
 #[cfg(test)]
 pub(crate) use super::direct_reg_apply::{
-    is_wine_system_reg_win32, parse_existing_wine_system_reg, render_wine_reg_text,
+    is_wine_system_reg_win32, parse_existing_wine_reg, render_wine_reg_text,
     render_wine_reg_text_filtered, render_wine_reg_text_filtered_arch,
 };
 
@@ -42,7 +42,7 @@ pub struct RegEntry {
     pub key: String,
     pub name: String,
     pub value: RegValueKind,
-    /// If `false`, preserve existing values on disk (used for user settings during Repair).
+    /// If false, only seed a missing value during installation or repair.
     pub overwrite: bool,
 }
 
@@ -115,6 +115,13 @@ fn push_typelib_entries(
     push_hkcr_sz(out, format!("{base}\\HELPDIR"), "", help_dir);
 }
 
+fn settings_vendor(region: Region) -> &'static str {
+    match region {
+        Region::Jp => "SQUARE",
+        Region::Us | Region::Eu => "SquareEnix",
+    }
+}
+
 /// Compile a full `RegistrationPlan` directly from parsed Square Enix `PlayOnlineViewer.msi`
 /// and `FINAL_FANTASY_XI.msi` packages.
 pub(crate) fn build_registration_plan_from_msis(
@@ -130,11 +137,35 @@ pub(crate) fn build_registration_plan_from_msis(
     let mut deferred_install_folders = Vec::new();
     let mut arp_entries = Vec::new();
 
-    for (pkg, win_dir) in [(pol_pkg, pol_win_dir), (ffxi_pkg, ffxi_win_dir)] {
+    // These MSI defaults are shared across all installs of a region, even on
+    // different drives. Path, version and COM registrations must still move.
+    let vendor = settings_vendor(region);
+    let base = region.reg_root();
+    let game = format!(r"{base}\{vendor}\FinalFantasyXI");
+    let viewer = format!(r"{base}\{vendor}\PlayOnlineViewer");
+    let pol_shortcut = base.replacen("SOFTWARE\\", "SOFTWARE\\Microsoft\\", 1);
+    // The JP game MSI also uses SquareEnix for this per-user flag.
+    let game_shortcut = r"SOFTWARE\SquareEnix\FINAL FANTASY XI";
+
+    for (pkg, win_dir, is_viewer) in [
+        (pol_pkg, pol_win_dir, true),
+        (ffxi_pkg, ffxi_win_dir, false),
+    ] {
         let dir_noslash = win_dir.trim_end_matches(['\\', '/']);
         let dir_slash = format!("{dir_noslash}\\");
 
         for row in &pkg.registry {
+            // The EU viewer MSI contains an empty, machine-wide DRM key unrelated to
+            // PlayOnline. Omit only that row. Never relax the plan validator or JSON path.
+            if is_viewer
+                && region == Region::Eu
+                && row.root == 2
+                && row.key.eq_ignore_ascii_case(r"Software\Microsoft\Cryptography\DRM_RNG")
+                && row.name.is_empty()
+                && row.value.is_empty()
+            {
+                continue;
+            }
             let root = match row.root {
                 0 => RegRoot::Hkcr32,
                 1 => RegRoot::Hkcu,
@@ -148,12 +179,21 @@ pub(crate) fn build_registration_plan_from_msis(
                 let expanded_val = expand_msi_placeholders(&row.value, &dir_slash, dir_noslash);
                 (name_raw.to_string(), parse_msi_reg_value(&expanded_val))
             };
+            let preference = match root {
+                RegRoot::Hklm32 => matches_reg_prefix(&key, &game) || matches_reg_prefix(&key, &viewer),
+                RegRoot::Hkcu => {
+                    (key.eq_ignore_ascii_case(&pol_shortcut) && name.eq_ignore_ascii_case("pol_shortcut"))
+                        || (key.eq_ignore_ascii_case(game_shortcut)
+                            && name.eq_ignore_ascii_case("StartMenuShortcutsInstalled"))
+                }
+                RegRoot::Hkcr32 => false,
+            };
             let entry = RegEntry {
                 root,
                 key,
                 name,
                 value,
-                overwrite: true,
+                overwrite: !preference,
             };
             if entry
                 .key
@@ -273,9 +313,9 @@ pub fn build_repair_registration_plan(install: &Installation) -> RegistrationPla
     let pol_slash = format!("{pol_noslash}\\");
     let ffxi_slash = format!("{}\\", ffxi_win.trim_end_matches('\\'));
 
-    // Authoritative `App.PolAppCom` & `PolContents.PolContentsCom` CLSIDs verified against
-    // retail `pol.exe` VA `0x4BC918` and `PolContents.dll` RGS resources 101/102/103.
-    let (polcore_clsid, app_clsid, pol_contents_clsid, pol_contents_dll, pol_dll_suffix, ffxi_vendor) =
+    // Match the regional viewer MSI registrations. The US installer also contains
+    // the international class, but an EU repair must not replace the US class.
+    let (polcore_clsid, app_clsid, pol_contents_clsid, pol_contents_dll, pol_dll_suffix, pol_interface) =
         match install.region {
             Region::Jp => (
                 "{07974581-0DF6-4EF0-BD05-604B3ADA9BE9}",
@@ -283,29 +323,29 @@ pub fn build_repair_registration_plan(install: &Installation) -> RegistrationPla
                 "{B61D1955-FDFF-44B0-BB43-E096F752FDD6}",
                 "PolContents.dll",
                 "",
-                "SQUARE",
+                "01234567",
             ),
             Region::Us => (
                 "{3501F5DD-7894-42DF-866A-A2B6527D8049}",
                 "{40555AAE-53AD-4ABC-AE65-8441755E7D69}",
-                "{3FC1EF9A-F346-413C-BB47-ED6F9A4BD52F}",
-                "polcontentsINT.dll",
+                "{62021866-976B-49A3-A18B-7A44869008A2}",
+                "PolContents.dll",
                 "",
-                "SquareEnix",
+                "001b1394",
             ),
             Region::Eu => (
                 "{E5966FB3-C97B-42EB-84BF-37F95EE54A9F}",
                 "{2A670579-4385-4592-925B-50434026C86C}",
-                "{62021866-976B-49A3-A18B-7A44869008A2}",
-                "PolContents.dll",
+                "{3FC1EF9A-F346-413C-BB47-ED6F9A4BD52F}",
+                "polcontentsINT.dll",
                 "EU",
-                "SquareEnix",
+                "001b1394",
             ),
         };
 
-    let ffxi_cfg_key = format!("{reg_root}\\{ffxi_vendor}\\FinalFantasyXI");
+    let ffxi_cfg_key = format!(r"{reg_root}\{}\FinalFantasyXI", settings_vendor(install.region));
     let mut reg_entries: Vec<RegEntry> = [
-        (format!("{reg_root}\\Interface"), "1000", RegValueKind::Sz("001b1394".into())),
+        (format!("{reg_root}\\Interface"), "1000", RegValueKind::Sz(pol_interface.into())),
         (ffxi_cfg_key.clone(), "bFirst", RegValueKind::Binary(vec![0])),
         (ffxi_cfg_key.clone(), "0022", RegValueKind::Dword(1)),
         (ffxi_cfg_key, "0034", RegValueKind::Dword(1)),

@@ -7,7 +7,7 @@
 #[cfg(any(test, all(windows, target_arch = "x86")))]
 pub use crate::d3d8_policy::*;
 #[cfg(not(any(test, all(windows, target_arch = "x86"))))]
-use crate::d3d8_policy::encode_aniso_mode;
+use crate::d3d8_policy::{effective_skip_gpu_draw, encode_aniso_mode};
 use crate::eco::EcoController;
 #[cfg(any(test, all(windows, target_arch = "x86")))]
 use crate::eco::FrameDecision;
@@ -30,6 +30,7 @@ const ECO_STATES: [EcoRuntimeState; 10] = [
     EcoRuntimeState::Passthrough,
 ];
 
+#[cfg(all(windows, target_arch = "x86"))]
 fn encode_eco_state(s: EcoRuntimeState) -> u8 {
     ECO_STATES.iter().position(|&v| v == s).unwrap_or(0) as u8
 }
@@ -55,7 +56,7 @@ pub struct GfxRuntimeState {
     asset_pool_verified: AtomicBool,
     pending_ram_trim: AtomicBool,
     wm_focused: AtomicBool,
-    passthrough_only: AtomicBool,
+    xiris_renderer: AtomicBool,
     cleared_black_for_skip: AtomicBool,
     reveal_black_clears_left: AtomicU32,
     inner_real_hooked: AtomicBool,
@@ -78,6 +79,8 @@ pub struct GfxRuntimeState {
     device_lost_virtualized: AtomicBool,
     pending_foreground: AtomicBool,
     divisor_externally_zeroed: AtomicBool,
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    xiris_skipped_presents: AtomicU32,
 }
 
 impl GfxRuntimeState {
@@ -98,7 +101,7 @@ impl GfxRuntimeState {
             asset_pool_verified: AtomicBool::new(false),
             pending_ram_trim: AtomicBool::new(false),
             wm_focused: AtomicBool::new(true),
-            passthrough_only: AtomicBool::new(false),
+            xiris_renderer: AtomicBool::new(false),
             cleared_black_for_skip: AtomicBool::new(false),
             reveal_black_clears_left: AtomicU32::new(0),
             inner_real_hooked: AtomicBool::new(false),
@@ -121,9 +124,12 @@ impl GfxRuntimeState {
             device_lost_virtualized: AtomicBool::new(false),
             pending_foreground: AtomicBool::new(false),
             divisor_externally_zeroed: AtomicBool::new(false),
+            #[cfg(any(test, all(windows, target_arch = "x86")))]
+            xiris_skipped_presents: AtomicU32::new(0),
         }
     }
 
+    #[cfg(all(windows, target_arch = "x86"))]
     pub fn set_eco_state(&self, state: EcoRuntimeState) { self.last_eco_state.store(encode_eco_state(state), Ordering::Release); }
     pub fn set_audio_muted(&self, muted: bool) { self.audio_muted.store(muted, Ordering::Release); }
     pub fn set_asset_pool_status(&self, measured_mib: u16, verified: bool) {
@@ -156,14 +162,16 @@ impl GfxRuntimeState {
     #[cfg(all(windows, target_arch = "x86"))]
     pub(crate) fn wm_focused(&self) -> bool { self.wm_focused.load(Ordering::Acquire) }
 
-    pub fn set_passthrough_only(&self, enabled: bool) {
-        self.passthrough_only.store(enabled, Ordering::Release);
-        self.eco.set_passthrough_only(enabled);
-        if enabled {
-            self.set_eco_state(EcoRuntimeState::Passthrough);
-        }
+    /// Enable XIris D3D12 compatibility mode: skips Crystal's conflicting renderer hooks
+    /// (AF, ultrawide projection, native FPS divisor, device-lost virtualization, VRAM discard)
+    /// while keeping background power modes (`Eco`, `0-GPU`, `Ghost`) fully active.
+    pub fn set_xiris_renderer(&self, enabled: bool) {
+        self.xiris_renderer.store(enabled, Ordering::Release);
+        self.eco.set_xiris_renderer(enabled);
     }
-    pub fn is_passthrough_only(&self) -> bool { self.passthrough_only.load(Ordering::Acquire) }
+    pub fn is_xiris_renderer(&self) -> bool {
+        self.xiris_renderer.load(Ordering::Acquire)
+    }
     pub fn set_native_fps(&self, mode: NativeFpsMode) { self.eco.set_native_fps(mode); }
     #[inline]
     pub fn native_fps(&self) -> NativeFpsMode { self.eco.native_fps() }
@@ -210,10 +218,7 @@ impl GfxRuntimeState {
     #[cfg(any(test, all(windows, target_arch = "x86")))]
     #[inline]
     pub fn should_poll_game_context(&self, frames: u64) -> bool {
-        (!self.is_passthrough_only()
-            || self.native_fps().is_enabled()
-            || self.eco.should_mute_audio())
-            && (frames == 1 || frames.is_multiple_of(2))
+        frames == 1 || frames.is_multiple_of(2)
     }
 
     #[cfg(any(test, all(windows, target_arch = "x86")))]
@@ -222,8 +227,7 @@ impl GfxRuntimeState {
         now_ms: u64,
         decision: FrameDecision,
     ) -> bool {
-        if self.is_passthrough_only()
-            || !self.window_hidden.load(Ordering::Acquire)
+        if !self.window_hidden.load(Ordering::Acquire)
             || !self.eco.should_hide_window()
             || !decision.skip_gpu_draw
             || decision.state != EcoRuntimeState::Ghost
@@ -256,21 +260,20 @@ impl GfxRuntimeState {
             .map(|g| g.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "unknown".into());
-        let passthrough = self.is_passthrough_only();
+        let xiris = self.is_xiris_renderer();
         let inner_hooked = self.inner_real_hooked.load(Ordering::Acquire);
-        let mode_tag = if passthrough {
-            "passthrough/XIris"
-        } else if inner_hooked {
-            "inner_d3d8=hooked"
-        } else {
-            "direct"
+        let mode_tag = match (xiris, inner_hooked) {
+            (true, true) => "inner_d3d8=hooked, XIris",
+            (true, false) => "direct, XIris",
+            (false, true) => "inner_d3d8=hooked",
+            (false, false) => "direct",
         };
         let fg_cap = self
             .eco
             .foreground_fps_cap()
             .map_or_else(|| "none".into(), |c| c.to_string());
         format!(
-            "outer_mod={outer_mod} ({mode_tag}), inner_hooked={inner_hooked}, passthrough={passthrough}, eco={}, fg_cap={fg_cap}, native_fps={}",
+            "outer_mod={outer_mod} ({mode_tag}), inner_hooked={inner_hooked}, xiris={xiris}, eco={}, fg_cap={fg_cap}, native_fps={}",
             self.eco.mode_summary(),
             self.native_fps().short_label(),
         )
@@ -305,7 +308,7 @@ impl GfxRuntimeState {
             .then(|| (self.desired_x.load(Ordering::Relaxed), self.desired_y.load(Ordering::Relaxed)))
     }
 
-    #[cfg(all(windows, target_arch = "x86"))]
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
     pub fn desired_window_size(&self) -> Option<(u32, u32)> {
         self.has_desired_size
             .load(Ordering::Acquire)
@@ -364,6 +367,7 @@ impl GfxRuntimeState {
         self.device_lost_virtualized.store(false, Ordering::Release);
         self.pending_foreground.store(false, Ordering::Release);
         self.divisor_externally_zeroed.store(false, Ordering::Release);
+        self.xiris_skipped_presents.store(0, Ordering::Release);
         self.eco.clear_summon_grace();
         self.eco.set_focused(true);
         self.eco.set_external_focus(None);
@@ -409,10 +413,77 @@ impl GfxRuntimeState {
         !self.cleared_black_for_skip.swap(true, Ordering::AcqRel)
     }
 
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    #[inline]
+    pub(crate) fn reset_xiris_skip_flush_counter(&self) {
+        self.xiris_skipped_presents.store(0, Ordering::Relaxed);
+    }
+
+    /// Track consecutive skipped `Present` calls on XIris and recycle its 32 MiB dynamic
+    /// `D3DLOCK_DISCARD` buffer ring before it fills up:
+    /// - In `ZeroGpuBlack` or hidden `Ghost` (`allow_black || hidden`), returns `true` every 24
+    ///   skipped frames so `d3d8_present` emits a 0-draw `Clear(black) + Present` maintenance flush.
+    /// - In visible `ZeroGpuPeek` (`!allow_black && !hidden`), never emits an undefined 0-draw
+    ///   `Present`; instead forces a real Peek render frame at 30 skipped frames so the window
+    ///   never flashes black or shows stale flip-chain buffers.
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub(crate) fn record_xiris_skipped_present(&self, allow_black: bool) -> bool {
+        if !self.is_xiris_renderer() {
+            return false;
+        }
+        let hidden = self.window_hidden.load(Ordering::Acquire);
+        let can_black_flush = allow_black || hidden;
+        let threshold = if can_black_flush { 24 } else { 30 };
+        let count = self.xiris_skipped_presents.fetch_add(1, Ordering::Relaxed) + 1;
+        if count >= threshold {
+            self.xiris_skipped_presents.store(0, Ordering::Relaxed);
+            if can_black_flush {
+                true
+            } else {
+                self.eco.force_next_peek_draw();
+                false
+            }
+        } else {
+            false
+        }
+    }
+
     #[cfg(all(windows, target_arch = "x86"))]
     pub(crate) fn cache_window_title(&self, title: Option<String>) {
         if let Ok(mut g) = self.window_title.lock() {
             *g = title;
+        }
+    }
+
+    /// Last observations for ordinary crash reports only. Never query a game
+    /// pointer, window or mutex while reporting a fault.
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub(crate) fn append_crash_metrics(&self, summary: &mut String) {
+        use std::fmt::Write as _;
+
+        let frames = self.frame_count.load(Ordering::Acquire);
+        if frames == 0 {
+            return;
+        }
+        let tick = if self.is_xiris_renderer() {
+            "XIris bypass"
+        } else {
+            self.native_fps().short_label()
+        };
+        let _ = write!(
+            summary,
+            " | last observations: frames={frames}, tick={tick}, cutscene_detected={}, zone_load_detected={}",
+            self.in_cutscene(),
+            self.eco.in_zone_load(),
+        );
+        let fps = self.last_fps_x10.load(Ordering::Relaxed);
+        if fps > 0 {
+            let _ = write!(summary, ", sampled_fps={}.{}", fps / 10, fps % 10);
+        }
+        let pool = self.asset_pool_mib.load(Ordering::Acquire);
+        if pool > 0 {
+            let verified = self.asset_pool_verified.load(Ordering::Acquire);
+            let _ = write!(summary, ", pool={pool} MiB, verified={verified}");
         }
     }
 
@@ -438,16 +509,15 @@ impl GfxRuntimeState {
         #[cfg(not(windows))]
         let window_title = cached_title;
 
-        let eco_state = if self.is_passthrough_only() {
-            EcoRuntimeState::Passthrough
-        } else {
-            decode_eco_state(self.last_eco_state.load(Ordering::Acquire))
-        };
+        let eco_state = decode_eco_state(self.last_eco_state.load(Ordering::Acquire));
 
         Telemetry {
             fps: (self.last_fps_x10.load(Ordering::Relaxed) as f32) / 10.0,
-            gpu_draw_skipped: !self.is_passthrough_only()
-                && (self.is_device_lost_virtualized() || self.eco.should_skip_gpu_draw()),
+            gpu_draw_skipped: effective_skip_gpu_draw(
+                self.is_xiris_renderer(),
+                self.is_device_lost_virtualized(),
+                self.eco.should_skip_gpu_draw(),
+            ),
             window_hidden: self.window_hidden.load(Ordering::Acquire),
             focused: self.eco.is_focused(),
             frame_count: self.frame_count.load(Ordering::Relaxed),
@@ -461,6 +531,7 @@ impl GfxRuntimeState {
             audio_muted: self.audio_muted.load(Ordering::Acquire),
             asset_pool_mib: self.asset_pool_mib.load(Ordering::Acquire),
             asset_pool_verified: self.asset_pool_verified.load(Ordering::Acquire),
+            game_shutdown: None,
         }
     }
 }
@@ -484,23 +555,56 @@ mod tests {
     use crystal_ipc::EcoMode;
 
     #[test]
-    fn passthrough_mode_disables_draw_skipping_and_window_hiding() {
+    fn crash_metrics_use_only_known_observations_from_the_current_game() {
+        let state = GfxRuntimeState::new(Arc::new(EcoController::new()));
+        let mut text = String::from("failure");
+        state.append_crash_metrics(&mut text);
+        assert_eq!(text, "failure");
+
+        state.frame_count.store(570, Ordering::Release);
+        state.set_native_fps(NativeFpsMode::Off);
+        state.eco.set_game_context(true, false);
+        state.append_crash_metrics(&mut text);
+        assert!(text.contains("tick=Off, cutscene_detected=true, zone_load_detected=false"));
+        assert!(!text.contains("sampled_fps=") && !text.contains("pool="));
+
+        state.set_smoothed_fps(199.4, 28.0);
+        state.set_asset_pool_status(384, true);
+        state.set_native_fps(NativeFpsMode::Fps60SafeCutscenes);
+        state.eco.set_game_context(false, true);
+        *state.window_title.lock().unwrap() = Some("private player name".into());
+        text.clear();
+        state.append_crash_metrics(&mut text);
+        assert_eq!(
+            text,
+            " | last observations: frames=570, tick=60 Safe, cutscene_detected=false, zone_load_detected=true, sampled_fps=199.4, pool=384 MiB, verified=true"
+        );
+
+        state.set_xiris_renderer(true);
+        state.set_asset_pool_status(192, false);
+        text.clear();
+        state.append_crash_metrics(&mut text);
+        assert!(text.contains("tick=XIris bypass"));
+        assert!(text.ends_with("pool=192 MiB, verified=false"));
+        state.frame_count.store(0, Ordering::Release);
+        text.clear();
+        state.append_crash_metrics(&mut text);
+        assert!(text.is_empty());
+    }
+
+    #[test]
+    fn xiris_renderer_keeps_draw_skipping_and_ghost_window_hiding_active() {
         let eco = Arc::new(EcoController::new());
         eco.set_mode(EcoMode::default_ghost());
         eco.set_focused(false);
         let state = GfxRuntimeState::new(eco);
 
+        state.set_xiris_renderer(true);
         assert!(state.snapshot_telemetry().gpu_draw_skipped);
         state.sync_window_visibility();
         #[cfg(not(windows))]
         assert!(state.window_hidden.load(Ordering::Acquire));
-
-        state.window_hidden.store(false, Ordering::Release);
-        state.set_passthrough_only(true);
-        assert!(!state.snapshot_telemetry().gpu_draw_skipped);
-        state.sync_window_visibility();
-        assert!(!state.window_hidden.load(Ordering::Acquire));
-        assert!(state.d3d_hook_summary().contains("passthrough/XIris"));
+        assert!(state.d3d_hook_summary().contains("xiris=true"));
     }
 
     #[test]
@@ -536,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn ghost_vram_eviction_honors_grace_period_non_peek_and_non_passthrough() {
+    fn ghost_vram_eviction_honors_grace_period_and_non_peek() {
         let eco = Arc::new(EcoController::new());
         eco.set_mode(EcoMode::Ghost { target_fps: 10 });
         eco.set_focused(false);
@@ -558,10 +662,11 @@ mod tests {
         state.window_hidden.store(true, Ordering::Release);
         state.note_ghost_hidden_at(5_000);
 
-        state.set_passthrough_only(true);
-        assert!(!state.try_claim_ghost_vram_eviction_at(8_000, ghost_decision));
-        state.set_passthrough_only(false);
-        assert!(state.try_claim_ghost_vram_eviction_at(8_000, ghost_decision));
+        state.set_xiris_renderer(true);
+        assert!(
+            state.try_claim_ghost_vram_eviction_at(8_000, ghost_decision),
+            "Ghost RAM trim grace period still triggers on XIris (D3D8 VRAM discard skipped separately)"
+        );
     }
 
     #[test]
@@ -586,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn xiris_passthrough_polls_game_context_when_native_fps_or_background_mute_active() {
+    fn game_context_polls_on_every_second_frame_for_cutscene_and_zone_probes() {
         let eco = Arc::new(EcoController::new());
         let state = GfxRuntimeState::new(eco);
 
@@ -594,29 +699,17 @@ mod tests {
         assert!(state.should_poll_game_context(2));
         assert!(!state.should_poll_game_context(3));
 
-        state.set_passthrough_only(true);
-        assert!(!state.should_poll_game_context(1));
-        assert!(!state.should_poll_game_context(2));
-
-        state.eco.set_mute_in_background(true);
-        state.eco.set_focused(true);
-        assert!(!state.should_poll_game_context(2));
-        state.eco.set_focused(false);
+        state.set_xiris_renderer(true);
         assert!(state.should_poll_game_context(1));
         assert!(state.should_poll_game_context(2));
         assert!(!state.should_poll_game_context(3));
-
-        state.eco.set_focused(true);
-        assert!(!state.should_poll_game_context(2));
-        state.set_native_fps(NativeFpsMode::Fps60SafeCutscenes);
-        assert!(state.should_poll_game_context(2));
     }
 
     #[test]
-    fn passthrough_never_skips_present_even_under_device_lost_and_summon_arms_pending_foreground() {
-        assert!(!effective_skip_gpu_draw(true, true, true));
+    fn xiris_skips_device_lost_virtualization_while_honoring_eco_draw_skip_and_summon_foreground() {
         assert!(!effective_skip_gpu_draw(true, true, false));
-        assert!(!effective_skip_gpu_draw(true, false, true));
+        assert!(effective_skip_gpu_draw(true, true, true));
+        assert!(effective_skip_gpu_draw(true, false, true));
         assert!(effective_skip_gpu_draw(false, true, false));
         assert!(effective_skip_gpu_draw(false, false, true));
         assert!(!effective_skip_gpu_draw(false, false, false));
@@ -625,10 +718,10 @@ mod tests {
         let state = GfxRuntimeState::new(eco);
         state.device_lost_virtualized.store(true, Ordering::Release);
         assert!(state.snapshot_telemetry().gpu_draw_skipped);
-        state.set_passthrough_only(true);
+        state.set_xiris_renderer(true);
         assert!(
             !state.snapshot_telemetry().gpu_draw_skipped,
-            "XIris passthrough must never report or perform GPU draw skipping during device-lost"
+            "XIris must never report GPU draw skipping solely from D3D8 device-lost"
         );
 
         assert!(!state.has_pending_foreground());
@@ -646,5 +739,59 @@ mod tests {
             assert!(state.take_pending_foreground());
             assert!(!state.has_pending_foreground());
         }
+    }
+
+    #[test]
+    fn xiris_skip_flush_counter_recycles_ring_at_threshold_and_resets_on_real_present() {
+        let eco = Arc::new(EcoController::new());
+        eco.set_mode(EcoMode::ZeroGpu { target_fps: 12 });
+        eco.set_focused(false);
+        eco.set_policy(crystal_ipc::EcoPolicy {
+            zero_gpu_peek_x10: 2, // 0.2 fps (5 s interval)
+            ..crystal_ipc::EcoPolicy::default()
+        });
+        let state = GfxRuntimeState::new(eco.clone());
+
+        // Non-XIris never triggers XIris ring maintenance flushes.
+        for _ in 0..40 {
+            assert!(!state.record_xiris_skipped_present(true));
+        }
+
+        // XIris ZeroGpuBlack flushes with black clear every 24 skipped frames.
+        state.set_xiris_renderer(true);
+        for _ in 0..23 {
+            assert!(!state.record_xiris_skipped_present(true));
+        }
+        assert!(state.record_xiris_skipped_present(true));
+        // Real Present resets the counter cleanly.
+        for _ in 0..10 {
+            assert!(!state.record_xiris_skipped_present(true));
+        }
+        state.reset_xiris_skip_flush_counter();
+        for _ in 0..23 {
+            assert!(!state.record_xiris_skipped_present(true));
+        }
+        assert!(state.record_xiris_skipped_present(true));
+
+        // XIris ZeroGpuPeek (visible, !allow_black) never emits a 0-draw Present; instead it
+        // forces a real Peek render frame at 30 skipped frames.
+        let init = eco.decide_next_frame_at(1_000);
+        assert!(init.skip_gpu_draw);
+        for _ in 0..29 {
+            assert!(!state.record_xiris_skipped_present(false));
+        }
+        assert!(!state.record_xiris_skipped_present(false));
+        let forced = eco.decide_next_frame_at(1_100);
+        assert!(
+            !forced.skip_gpu_draw,
+            "30 skipped Peek frames on XIris must schedule a real Peek draw"
+        );
+
+        // XIris Ghost (hidden, !allow_black) flushes with black clear every 24 skipped frames.
+        state.window_hidden.store(true, Ordering::Release);
+        for _ in 0..23 {
+            assert!(!state.record_xiris_skipped_present(false));
+        }
+        assert!(state.record_xiris_skipped_present(false));
     }
 }

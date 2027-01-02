@@ -8,7 +8,7 @@ use super::{
     pe_has_authenticode_cert_table, resolve_installer_dir, spawn_pipe_drainer, InstallJobProgress,
     InstallStage, InstallerError,
 };
-use crate::util::{find_on_path, format_bytes, reject_if_symlink, reject_symlinks_in_tree};
+use crate::util::{find_on_path, reject_if_symlink, reject_symlinks_in_tree};
 use crystal_ipc::Region;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -90,27 +90,7 @@ pub fn run_extract_official_installer(
         ));
     }
 
-    let legacy_prefix = format!(
-        "ffxifullsetup_{}",
-        super::fxpk_tar::region_path_seg(region)
-    );
-    let archive_bytes: u64 = std::fs::read_dir(&dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-            (name.starts_with(&legacy_prefix)
-                && (name.ends_with(".exe") || name.ends_with(".rar")))
-            .then(|| e.metadata().ok().map(|m| m.len()))
-            .flatten()
-        })
-        .sum::<u64>()
-        .max(1);
-
     let mut failures: Vec<String> = Vec::new();
-    let mut tick_pct = 5u8;
 
     for candidate in candidates {
         if cancel.load(Ordering::Acquire) {
@@ -124,7 +104,7 @@ pub fn run_extract_official_installer(
                 region,
                 stage: InstallStage::Extracting,
                 active: true,
-                percent: tick_pct,
+                percent: 0,
                 step: format!(
                     "Extracting {} via {}…",
                     part1.file_name().unwrap_or_default().to_string_lossy(),
@@ -134,7 +114,7 @@ pub fn run_extract_official_installer(
                 parts_done: 0,
                 parts_total: 1,
                 bytes_done: 0,
-                bytes_total: archive_bytes,
+                bytes_total: 0,
                 rescan_installs: false,
                 part_percents: Vec::new(),
             },
@@ -144,10 +124,8 @@ pub fn run_extract_official_installer(
             candidate,
             region,
             &region_extract_dir,
-            archive_bytes,
             &cancel,
             &tx,
-            &mut tick_pct,
         ) {
             Ok(()) => {
                 if let Err(sym_err) = reject_symlinks_in_tree(&region_extract_dir) {
@@ -236,10 +214,8 @@ fn run_extractor_candidate(
     mut candidate: ExtractorCandidate,
     region: Region,
     extract_dir: &Path,
-    archive_bytes: u64,
     cancel: &AtomicBool,
     tx: &Sender<InstallJobProgress>,
-    tick_pct: &mut u8,
 ) -> Result<(), InstallerError> {
     use std::process::Stdio;
 
@@ -278,37 +254,22 @@ fn run_extractor_candidate(
         if let Some(status) = child.try_wait()? {
             break status;
         }
+        // External extractors provide no expanded total. This directory can
+        // already contain files from a prior attempt, so label its size as such.
         let unpacked = dir_size_bytes(extract_dir);
-        let pct = if unpacked > 0 {
-            ((unpacked.saturating_mul(100)) / archive_bytes).clamp(5, 98) as u8
-        } else {
-            *tick_pct = (*tick_pct + 2).min(92);
-            *tick_pct
-        };
-        *tick_pct = (*tick_pct).max(pct);
-        let detail = if unpacked > 0 {
-            format!(
-                "{} / {} unpacked to {}",
-                format_bytes(unpacked),
-                format_bytes(archive_bytes),
-                extract_dir.display()
-            )
-        } else {
-            extract_dir.display().to_string()
-        };
         InstallJobProgress::emit(
             tx,
             InstallJobProgress {
                 region,
                 stage: InstallStage::Extracting,
                 active: true,
-                percent: pct,
+                percent: 0,
                 step: format!("Unpacking archive via {}…", candidate.label),
-                detail,
+                detail: format!("Target folder: {}", extract_dir.display()),
                 parts_done: 0,
                 parts_total: 1,
                 bytes_done: unpacked,
-                bytes_total: archive_bytes,
+                bytes_total: 0,
                 rescan_installs: false,
                 part_percents: Vec::new(),
             },
@@ -346,6 +307,19 @@ pub fn run_official_setup(
     cancel: Arc<AtomicBool>,
     tx: Sender<InstallJobProgress>,
 ) -> Result<(), InstallerError> {
+    run_setup_with_registration(region, custom_installer_dir, custom_prefix_dir, cancel, tx)
+        .map(|_| ())
+}
+
+/// Only the direct installer confirms registration at the selected destination.
+/// A legacy external setup can finish without installing either product.
+pub(crate) fn run_setup_with_registration(
+    region: Region,
+    custom_installer_dir: Option<&str>,
+    custom_prefix_dir: Option<&str>,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<InstallJobProgress>,
+) -> Result<bool, InstallerError> {
     let dir = resolve_installer_dir(region, custom_installer_dir);
     let existing_setup_dir = find_setup_exe_for_region(&dir, region)
         .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -368,7 +342,7 @@ pub fn run_official_setup(
                 stage: InstallStage::Completed,
                 active: false,
                 percent: 100,
-                step: "Official setup & patch completed".into(),
+                step: "Official setup completed".into(),
                 detail: summary,
                 parts_done: 1,
                 parts_total: 1,
@@ -378,7 +352,7 @@ pub fn run_official_setup(
                 part_percents: Vec::new(),
             },
         );
-        return Ok(());
+        return Ok(true);
     }
 
     let setup_exe = if let Some(found) = find_setup_exe_for_region(&dir, region) {
@@ -499,7 +473,7 @@ pub fn run_official_setup(
         },
     );
 
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(not(target_os = "windows"))]

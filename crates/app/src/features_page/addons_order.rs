@@ -1,6 +1,7 @@
+use super::addons::addon_icon_frame;
 use crate::theme::SkylineTheme;
 use crate::widgets::{
-    action_btn, alert_banner, bold_txt, hbetween, hstack, icon_btn, mono_txt, pill_badge,
+    action_btn, alert_banner, bold_txt, hbetween, hstack, icon, mono_txt, pill_badge,
     toggle_switch, txt, vstack,
 };
 use crate::CrystalApp;
@@ -305,24 +306,11 @@ fn reorder_icon_btn(
     theme: SkylineTheme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let btn = icon_btn(
-        id,
-        icon_path,
-        (11.0, 11.0),
-        (22.0, 22.0),
-        if enabled { theme.sub } else { theme.faint },
-        theme,
-        on_click,
-    )
-    .rounded(px(5.0))
-    .border_1()
-    .border_color(theme.hairline)
-    .bg(theme.field);
-    if enabled {
-        btn.hover(move |s| s.bg(theme.fill2).border_color(theme.line))
-    } else {
-        btn.opacity(0.32).cursor_default()
-    }
+    addon_icon_frame(id, enabled, theme, on_click)
+        .w(px(22.0)).h(px(22.0))
+        .rounded(px(5.0)).border_color(theme.hairline).bg(theme.field)
+        .opacity(if enabled { 1.0 } else { 0.32 })
+        .child(icon(icon_path, 11.0, 11.0, if enabled { theme.sub } else { theme.faint }))
 }
 
 pub(super) fn render_reorder_controls(
@@ -477,18 +465,20 @@ pub(super) fn render_windower_overlap_banner(
             "addons-clean-init-dupes",
             phrase("Clean duplicates from settings.xml", "settings.xml から重複を削除"),
             false,
-            theme,
+            SkylineTheme {
+                line: theme.warn.opacity(0.65),
+                fill: theme.warn.opacity(0.16),
+                fill2: theme.warn.opacity(0.26),
+                ink: theme.warn,
+                ..theme
+            },
             cx.listener(|this, _, _, cx| {
                 this.addons_ui.dismissed_notice = None;
                 this.dispatch(EngineAction::CleanWindowerInitDuplicates, cx);
             }),
         )
         .flex_shrink_0()
-        .whitespace_nowrap()
-        .border_color(theme.warn.opacity(0.65))
-        .bg(theme.warn.opacity(0.16))
-        .text_color(theme.warn)
-        .hover(move |s| s.bg(theme.warn.opacity(0.26)).text_color(theme.warn)),
+        .whitespace_nowrap(),
     )
 }
 
@@ -514,6 +504,7 @@ mod tests {
             has_data_dir: false,
             url: None,
             github: None,
+            status: None,
         }
     }
 
@@ -539,6 +530,7 @@ mod tests {
             has_data_dir: false,
             url: None,
             github: None,
+            status: None,
         }
     }
 

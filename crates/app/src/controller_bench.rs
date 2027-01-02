@@ -90,6 +90,20 @@ pub struct ControllerPaneState<'a> {
     pub window_width: f32,
 }
 
+// XInput and evdev also set a binding bit once an analog trigger crosses
+// the button threshold. Use that bit as a level only for digital triggers.
+fn trigger_level(value: f32, pressed: bool) -> f32 {
+    if pressed && value == 0.0 { 1.0 } else { value.clamp(0.0, 1.0) }
+}
+
+#[core::prelude::v1::test]
+fn trigger_meter_keeps_partial_presses_above_the_button_threshold() {
+    assert_eq!(trigger_level(0.42, true), 0.42);
+    assert_eq!(trigger_level(0.30, false), 0.30);
+    assert_eq!(trigger_level(0.0, true), 1.0);
+    assert_eq!(trigger_level(0.0, false), 0.0);
+}
+
 pub fn render_controller_pane(
     snap: &AppSnapshot,
     state: ControllerPaneState<'_>,
@@ -122,8 +136,12 @@ pub fn render_controller_pane(
     } else {
         bench.sim_rs
     };
-    let lt_val = gp.lt.max(bench.sim_lt).max(if has(PAD_LT) { 1.0 } else { 0.0 }).clamp(0.0, 1.0);
-    let rt_val = gp.rt.max(bench.sim_rt).max(if has(PAD_RT) { 1.0 } else { 0.0 }).clamp(0.0, 1.0);
+    let trigger = |bit, physical, simulated| {
+        trigger_level(physical, gp.buttons_mask & bit != 0)
+            .max(trigger_level(simulated, bench.sim_mask & bit != 0))
+    };
+    let lt_val = trigger(PAD_LT, gp.lt, bench.sim_lt);
+    let rt_val = trigger(PAD_RT, gp.rt, bench.sim_rt);
     let ls_moved = ls_x.abs() > 0.08 || ls_y.abs() > 0.08;
     let rs_moved = rs_x.abs() > 0.08 || rs_y.abs() > 0.08;
     let dpad_lit = has(PAD_DPAD_UP | PAD_DPAD_DOWN | PAD_DPAD_LEFT | PAD_DPAD_RIGHT);

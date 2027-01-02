@@ -1,6 +1,6 @@
 use crate::widgets::sanitize_ui_text;
 use crate::CrystalApp;
-use crystal_core::{AccountCredentials, AccountView, EngineAction};
+use crystal_core::{AccountCredentials, AccountView, CredentialStatus, EngineAction};
 use crystal_ipc::{Region, ServerTarget};
 use gpui_kit::*;
 use std::fmt;
@@ -19,6 +19,7 @@ pub enum SheetField {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SheetDropdown {
+    WindowerPath,
     WindowerProfile,
     AshitaIni,
     CharSlot,
@@ -34,6 +35,16 @@ pub struct IdentityUpdate {
     pub target: ServerTarget,
 }
 
+/// Derived exclusively from the selected login. Placeholders are never input values.
+pub(super) struct LoginHints {
+    pub username: &'static str,
+    pub password: &'static str,
+    pub pol_password: &'static str,
+    pub summary: &'static str,
+    pub can_clear: bool,
+    pub saved: bool,
+}
+
 /// Ephemeral UI draft for the unified Account Settings drawer (never persisted until `Save`).
 /// Bound by immutable `account_id` so background selection changes never cross-contaminate saves,
 /// and zeroizes all secret heap buffers on close and `Drop`.
@@ -47,6 +58,7 @@ pub struct AccountSheetDraft {
     pub active_field: Option<SheetField>,
     pub open_dropdown: Option<SheetDropdown>,
     pub show_pol_id: bool,
+    pol_id_hidden: bool,
     pub show_pol_pass: bool,
     pub show_se_pass: bool,
     pub show_totp: bool,
@@ -77,6 +89,7 @@ impl Default for AccountSheetDraft {
             active_field: None,
             open_dropdown: None,
             show_pol_id: false,
+            pol_id_hidden: false,
             show_pol_pass: false,
             show_se_pass: false,
             show_totp: false,
@@ -192,7 +205,8 @@ impl AccountSheetDraft {
             opened_in_privacy: privacy_mode,
             active_field: None,
             open_dropdown: None,
-            show_pol_id: acc.pol_id.is_empty() && !privacy_mode,
+            show_pol_id: !is_private && acc.pol_id.is_empty() && !privacy_mode,
+            pol_id_hidden: privacy_mode || is_private || is_bullet_mask(acc.pol_id.trim()),
             show_pol_pass: false,
             show_se_pass: false,
             show_totp: false,
@@ -203,7 +217,7 @@ impl AccountSheetDraft {
             } else {
                 acc.raw_name.clone()
             },
-            pol_id: if privacy_mode {
+            pol_id: if privacy_mode || is_private || is_bullet_mask(acc.pol_id.trim()) {
                 String::new()
             } else {
                 acc.pol_id.clone()
@@ -220,6 +234,61 @@ impl AccountSheetDraft {
             totp_secret: String::new(),
             lsb_change_pw_open: false,
             lsb_new_password: String::new(),
+        }
+    }
+
+    pub(super) fn switch_target(&mut self, private: bool, saved_pol_id: &str) {
+        if self.is_private == private {
+            return;
+        }
+        self.zeroize_secrets();
+        self.open_dropdown = None;
+        self.is_private = private;
+        if !private && !self.opened_in_privacy && is_input(saved_pol_id) {
+            self.pol_id.push_str(saved_pol_id);
+        }
+        self.pol_id_hidden = self.pol_id.is_empty();
+    }
+
+    pub(super) fn login_hints(&self, status: CredentialStatus, unavailable: bool) -> LoginHints {
+        let private = self.is_private;
+        let (user, pass) = if private {
+            (status.lsb_username, status.lsb_password)
+        } else {
+            (status.se_id, status.se_password)
+        };
+        let pol = !private && status.pol_password;
+        let can_clear = user || pass || pol || status.has_totp(private);
+        let editing = self.has_credential_edits();
+        let saved = !editing && !status.pending && status.has_login(private);
+        let summary = if editing {
+            "Not saved yet"
+        } else if status.discard_only && !can_clear {
+            "Saved login unavailable. Retry on Home."
+        } else if status.pending {
+            // Pending applies to the whole account. Empty fields do not prove a clear was saved.
+            if can_clear { "Session only" } else { "Session only. Retry on Home to save." }
+        } else if saved {
+            if private { "Private login saved" } else { "Retail login saved" }
+        } else if can_clear {
+            "Login incomplete"
+        } else if unavailable {
+            "Saved login unavailable. Retry on Home."
+        } else if private {
+            "No saved private login"
+        } else {
+            "No saved retail login"
+        };
+        let hint = |present: bool, stored, empty| {
+            if !present { empty } else if status.pending { "Session only" } else { stored }
+        };
+        LoginHints {
+            username: hint(user, "Saved in vault", if private { "Server username" } else { "Square Enix account ID" }),
+            password: hint(pass, "••••••••••••", "Password"),
+            pol_password: hint(pol, "••••••••••••", "PlayOnline password"),
+            summary,
+            can_clear,
+            saved,
         }
     }
 
@@ -244,10 +313,10 @@ impl AccountSheetDraft {
     /// or `None` when Privacy Mode suppresses secret unmasking.
     pub fn handle_pol_pass_button(
         &mut self,
-        has_saved_credentials: bool,
+        has_pol_password: bool,
         privacy_on: bool,
     ) -> Option<bool> {
-        if self.pol_password.is_empty() && has_saved_credentials {
+        if self.pol_password.is_empty() && has_pol_password {
             Some(true)
         } else if privacy_on {
             None
@@ -287,6 +356,9 @@ impl AccountSheetDraft {
     }
 
     pub fn lsb_create_account_credentials(&self) -> (String, String) {
+        if !self.is_private || self.is_preserving_bootloader() {
+            return (String::new(), String::new());
+        }
         (
             clean_lsb_username(&self.username),
             clean_lsb_password(&self.password),
@@ -297,6 +369,9 @@ impl AccountSheetDraft {
     /// returning `None` if the new password is empty/masked, and immediately zeroizing transient
     /// password drafts so subsequent `Save` or sheet close never retains or clobbers secrets.
     pub fn take_lsb_password_change(&mut self) -> Option<(String, String, String)> {
+        if !self.is_private || !self.lsb_change_pw_open || self.is_preserving_bootloader() {
+            return None;
+        }
         let new_password = clean_lsb_password(&self.lsb_new_password);
         if new_password.is_empty() {
             return None;
@@ -309,18 +384,39 @@ impl AccountSheetDraft {
         Some((username, current_password, new_password))
     }
 
-    pub fn zeroize_secrets(&mut self) {
+    pub(super) fn confirm_clear_login(&mut self, private: bool) -> bool {
+        if !self.confirm_clear_vault || self.is_private != private {
+            return false;
+        }
+        self.discard_login_edits();
+        true
+    }
+
+    fn discard_login_edits(&mut self) {
         for secret in [
             &mut self.pol_password,
             &mut self.password,
             &mut self.lsb_new_password,
             &mut self.totp_secret,
             &mut self.username,
-            &mut self.pol_id,
         ] {
             crystal_core::util::zeroize_string(secret);
             secret.shrink_to_fit();
         }
+        self.active_field = None;
+        self.show_pol_id = false;
+        self.show_pol_pass = false;
+        self.show_se_pass = false;
+        self.show_totp = false;
+        self.clear_totp_requested = false;
+        self.confirm_clear_vault = false;
+        self.lsb_change_pw_open = false;
+    }
+
+    pub fn zeroize_secrets(&mut self) {
+        self.discard_login_edits();
+        crystal_core::util::zeroize_string(&mut self.pol_id);
+        self.pol_id.shrink_to_fit();
     }
 
     pub fn scrub(&mut self) {
@@ -331,15 +427,8 @@ impl AccountSheetDraft {
         self.install_id.clear();
         self.tls_override = None;
         self.opened_in_privacy = false;
-        self.active_field = None;
+        self.pol_id_hidden = false;
         self.open_dropdown = None;
-        self.show_pol_id = false;
-        self.show_pol_pass = false;
-        self.show_se_pass = false;
-        self.show_totp = false;
-        self.clear_totp_requested = false;
-        self.confirm_clear_vault = false;
-        self.lsb_change_pw_open = false;
     }
 
     pub fn active_buf_mut(&mut self) -> Option<&mut String> {
@@ -363,9 +452,12 @@ impl AccountSheetDraft {
                 self.clear_totp_requested = false;
                 self.confirm_clear_vault = false;
             }
+            Some(SheetField::PolId) => {
+                self.pol_id_hidden = false;
+                self.confirm_clear_vault = false;
+            }
             Some(
-                SheetField::PolId
-                | SheetField::PolPassword
+                SheetField::PolPassword
                 | SheetField::Username
                 | SheetField::Password
                 | SheetField::LsbNewPassword,
@@ -377,11 +469,71 @@ impl AccountSheetDraft {
     }
 
     pub fn has_credential_edits(&self) -> bool {
-        !self.pol_password.trim().is_empty()
-            || !self.username.trim().is_empty()
-            || !self.password.trim().is_empty()
-            || !self.totp_secret.trim().is_empty()
+        (!self.is_private && is_input(&self.pol_password))
+            || is_input(&self.username)
+            || is_input(&self.password)
+            || is_input(&self.totp_secret)
             || self.clear_totp_requested
+    }
+
+    pub(super) fn login_edit_error(&self) -> Option<(SheetField, &'static str)> {
+        if self.is_preserving_bootloader() && self.has_credential_edits() {
+            return Some((
+                SheetField::ServerHost,
+                "Enter a server host to save this login.",
+            ));
+        }
+        if !self.is_private
+            && is_input(&self.pol_password)
+            && pol_password_exceeds_limit(&self.pol_password)
+        {
+            return Some((
+                SheetField::PolPassword,
+                "PlayOnline password must be 15 bytes or less.",
+            ));
+        }
+        if is_input(&self.totp_secret) {
+            let Some(mut key) = crystal_core::normalize_totp_secret(&self.totp_secret) else {
+                return Some((
+                    SheetField::TotpSecret,
+                    "Invalid Base32 secret or otpauth:// URI",
+                ));
+            };
+            crystal_core::util::zeroize_string(&mut key);
+        }
+        None
+    }
+
+    pub(super) fn take_credential_edits(&mut self) -> Option<AccountCredentials> {
+        if !self.has_credential_edits() {
+            return None;
+        }
+        let take = |s: &mut String| {
+            if is_input(s) { std::mem::take(s) } else { String::new() }
+        };
+        let key = if is_input(&self.totp_secret) {
+            Some(std::mem::take(&mut self.totp_secret))
+        } else {
+            self.clear_totp_requested.then(String::new)
+        };
+        let mut creds = AccountCredentials::default();
+        if self.is_private {
+            creds.lsb_username = take(&mut self.username);
+            creds.lsb_password = take(&mut self.password);
+            creds.lsb_totp_secret = key;
+        } else {
+            creds.se_id = take(&mut self.username);
+            creds.se_password = take(&mut self.password);
+            creds.pol_password = take(&mut self.pol_password);
+            creds.totp_secret = key;
+        }
+        self.discard_login_edits();
+        Some(creds)
+    }
+
+    pub(super) fn keeps_saved_pol_id(&self) -> bool {
+        self.is_private || is_bullet_mask(self.pol_id.trim())
+            || (self.pol_id.trim().is_empty() && (self.pol_id_hidden || self.opened_in_privacy))
     }
 
     pub fn has_identity_edits(&self, acc: &AccountView) -> bool {
@@ -390,7 +542,9 @@ impl AccountSheetDraft {
         } else {
             self.name.trim() != acc.raw_name.trim()
         };
-        let pol_id_changed = if self.opened_in_privacy {
+        let pol_id_changed = if self.keeps_saved_pol_id() {
+            false
+        } else if self.opened_in_privacy {
             !self.pol_id.trim().is_empty()
         } else {
             !self.pol_id.trim().eq_ignore_ascii_case(acc.pol_id.trim())
@@ -471,15 +625,14 @@ impl AccountSheetDraft {
         } else {
             raw_name
         };
-        let raw_pol_id = sanitize_ui_text(&self.pol_id, 32, false);
-        let pol_id = if self.opened_in_privacy && raw_pol_id.trim().is_empty() {
-            if privacy_mode {
+        let pol_id = if self.keeps_saved_pol_id() {
+            if self.is_private || privacy_mode || !is_input(&acc.pol_id) {
                 String::new()
             } else {
                 acc.pol_id.clone()
             }
         } else {
-            raw_pol_id
+            sanitize_ui_text(&self.pol_id, 32, false)
         };
         Some(IdentityUpdate {
             name,
@@ -566,50 +719,14 @@ impl AccountSheetDraft {
 /// Resolves the live account index matching `sheet_draft.account_id` and commits any pending
 /// profile or vault edits, taking/zeroizing plaintext secret buffers instead of cloning them.
 pub fn commit_sheet_draft(this: &mut CrystalApp, cx: &mut Context<CrystalApp>) -> Option<usize> {
+    if let Some((field, message)) = this.sheet_draft.login_edit_error() {
+        this.sheet_draft.active_field = Some(field);
+        this.flash_feedback(crate::FeedbackTone::Warn, crystal_core::t(message), cx);
+        return None;
+    }
     let (idx, _) = commit_identity_if_needed(this, cx)?;
 
-    if this.sheet_draft.has_credential_edits() {
-        let is_prv = this.sheet_draft.is_private;
-        let username = std::mem::take(&mut this.sheet_draft.username);
-        let password = std::mem::take(&mut this.sheet_draft.password);
-        let pol_password = std::mem::take(&mut this.sheet_draft.pol_password);
-        let mut raw_totp = std::mem::take(&mut this.sheet_draft.totp_secret);
-        let clear_totp = this.sheet_draft.clear_totp_requested;
-        this.sheet_draft.clear_totp_requested = false;
-
-        let totp_secret = if !raw_totp.trim().is_empty() {
-            let trimmed = raw_totp.trim().to_string();
-            crystal_core::util::zeroize_string(&mut raw_totp);
-            Some(trimmed)
-        } else if clear_totp {
-            crystal_core::util::zeroize_string(&mut raw_totp);
-            Some(String::new())
-        } else {
-            crystal_core::util::zeroize_string(&mut raw_totp);
-            None
-        };
-
-        let creds = if is_prv {
-            let mut unused_pol = pol_password;
-            crystal_core::util::zeroize_string(&mut unused_pol);
-            AccountCredentials {
-                se_id: String::new(),
-                se_password: String::new(),
-                pol_password: String::new(),
-                lsb_username: username,
-                lsb_password: password,
-                totp_secret,
-            }
-        } else {
-            AccountCredentials {
-                se_id: username,
-                se_password: password,
-                pol_password,
-                lsb_username: String::new(),
-                lsb_password: String::new(),
-                totp_secret,
-            }
-        };
+    if let Some(creds) = this.sheet_draft.take_credential_edits() {
         this.dispatch(EngineAction::SaveAccountCredentials { idx, creds }, cx);
     }
 
@@ -620,6 +737,9 @@ pub(super) fn commit_lsb_identity_if_needed(
     this: &mut CrystalApp,
     cx: &mut Context<CrystalApp>,
 ) -> Option<String> {
+    if !this.sheet_draft.is_private || this.sheet_draft.is_preserving_bootloader() {
+        return None;
+    }
     commit_identity_if_needed(this, cx).map(|(_, acc_id)| acc_id)
 }
 
@@ -634,20 +754,51 @@ fn commit_identity_if_needed(
         .sheet_draft
         .build_identity_update(acc, snap.settings.privacy_mode)
     {
-        this.sheet_draft.orig_target = update.target.clone();
+        if this
+            .engine
+            .account_install_change_blocked(idx, &update.install_id)
+        {
+            this.flash_feedback(
+                crate::FeedbackTone::Warn,
+                crystal_core::t("Close the game before changing its installation or runtime."),
+                cx,
+            );
+            return None;
+        }
+        if !this.engine.update_account_identity(
+            idx,
+            update.name,
+            update.pol_id,
+            update.install_id,
+            update.target.clone(),
+        ) {
+            this.flash_feedback(
+                crate::FeedbackTone::Warn,
+                crystal_core::t("Could not save account settings. Check crystal.toml."),
+                cx,
+            );
+            return None;
+        }
+        this.sheet_draft.orig_target = update.target;
         this.sheet_draft.tls_override = None;
-        this.dispatch(
-            EngineAction::UpdateAccountIdentity {
-                idx,
-                name: update.name,
-                pol_id: update.pol_id,
-                install_id: update.install_id,
-                target: update.target,
-            },
+        this.flash_feedback(
+            crate::FeedbackTone::Saved,
+            crystal_core::t("Account saved"),
             cx,
         );
     }
+    // Only submit login data to the account and role that actually committed.
+    if acc.is_private != this.sheet_draft.is_private {
+        let live = this.engine.snapshot();
+        live.accounts.get(idx).filter(|a| {
+            a.id == acc_id && a.is_private == this.sheet_draft.is_private
+        })?;
+    }
     Some((idx, acc_id))
+}
+
+pub(super) fn is_input(raw: &str) -> bool {
+    !raw.trim().is_empty() && !is_bullet_mask(raw.trim())
 }
 
 fn is_bullet_mask(trimmed: &str) -> bool {

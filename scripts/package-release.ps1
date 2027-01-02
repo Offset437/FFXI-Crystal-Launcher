@@ -282,7 +282,7 @@ try {
         "README.md"                = "# Crystal Launcher $version`r`n`r`nFINAL FANTASY XI multibox launcher. https://github.com/Offset437/FFXI-Crystal-Launcher`r`n"
         "LICENSE"                  = "See https://github.com/Offset437/FFXI-Crystal-Launcher for license terms.`r`n"
         "THIRD_PARTY.md"           = "See THIRD_PARTY_LICENSES.txt and https://github.com/Offset437/FFXI-Crystal-Launcher.`r`n"
-        "THIRD_PARTY_LICENSES.txt" = "Third-party Rust crate licenses are listed in Cargo.lock / source repository.`r`n"
+        "THIRD_PARTY_LICENSES.txt" = "The dependency notice file is missing from this build. See the upstream projects for their terms.`r`n"
     }
     foreach ($name in @("README.md", "LICENSE", "THIRD_PARTY.md", "THIRD_PARTY_LICENSES.txt")) {
         $src = Join-Path $root $name
@@ -292,6 +292,12 @@ try {
         } else {
             $noticeDefaults[$name] | Set-Content -Encoding UTF8 -Path $dst
         }
+    }
+
+    $lockHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $root "Cargo.lock")).Hash.ToLowerInvariant()
+    $notice = Join-Path $stagePath "THIRD_PARTY_LICENSES.txt"
+    if (-not (Select-String -LiteralPath $notice -SimpleMatch "Cargo.lock SHA-256 $lockHash" -Quiet)) {
+        Write-Warning "Refresh the Windows dependency notices against Cargo.lock before distribution."
     }
 
     Write-Host "[4/4] Archiving portable ZIP and SHA-256 manifest..." -ForegroundColor Cyan

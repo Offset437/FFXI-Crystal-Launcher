@@ -7,6 +7,7 @@ use crate::config::{
     normalize_ffxi_dword, stock_managed_ffxi_dword, AccountProfile, GRAPHICS_FFXI_DWORD_KEYS,
     SOUND_FFXI_DWORD_KEYS,
 };
+use crate::discovery::{physical_window_size, WindowControlMode};
 use crate::graphics;
 use crate::hook_manager::{self, WindowerProfileDisplay};
 use crate::util::is_real_dir;
@@ -280,10 +281,6 @@ impl Engine {
         for acc_id in &ids {
             let _ = self.supervisor.send(acc_id, HostCommand::SetEcoMode(mode));
         }
-        self.sync_xiris_fps_limits_if_installed(
-            self.config.settings.eco_policy.foreground_fps_cap,
-            mode.target_fps(),
-        );
         self.logs.info(
             "eco",
             format!(
@@ -300,7 +297,7 @@ impl Engine {
         let Some(acc) = self.config.accounts.get(account_idx).cloned() else {
             return;
         };
-        let Some(wdir) = self.resolved_windower_update_dir().filter(|d| is_real_dir(d)) else {
+        let Some(wdir) = self.effective_windower_dir_for(&acc).filter(|d| is_real_dir(d)) else {
             self.logs.warn(
                 "hooks",
                 "Cannot sync display to Windower profile: Windower 4 folder was not found.",
@@ -347,32 +344,69 @@ impl Engine {
         }
     }
 
-    /// Sync Crystal's explicit foreground/background FPS limits into managed `xiris/xiris.ini`
-    /// when XIris is installed. Never clobbers user-configured values when Crystal caps are off.
+    /// Sync Crystal's explicit foreground FPS limit (`[native] fps_limit`) into managed
+    /// `xiris/xiris.ini` only when XIris is installed AND used by the target installation (or any
+    /// configured installation when `install_id` is `None`). Per-box background Eco / 0-GPU /
+    /// Ghost modes are enforced independently per host process and never clobber shared
+    /// `fps_background` in `xiris.ini`.
     pub(super) fn sync_xiris_fps_limits_if_installed(
         &self,
+        install_id: Option<&str>,
         fg_cap: Option<u16>,
-        bg_fps: Option<u8>,
     ) {
         if !self.cached_xiris_installed {
+            return;
+        }
+        let uses_xiris = match install_id {
+            Some(id) => self
+                .config
+                .installations
+                .iter()
+                .any(|i| i.id == id && i.wrapper == GraphicsWrapper::XIris),
+            None => self
+                .config
+                .installations
+                .iter()
+                .any(|i| i.wrapper == GraphicsWrapper::XIris),
+        };
+        if !uses_xiris {
             return;
         }
         let xiris_dir = graphics::xiris_dir(&self.data_dir);
         if !graphics::xiris_installed(&xiris_dir) {
             return;
         }
-        match graphics::sync_xiris_fps_limits(&xiris_dir, fg_cap, bg_fps) {
+        match graphics::sync_xiris_fps_limits(&xiris_dir, fg_cap) {
             Ok(true) => self.logs.info(
                 "graphics",
-                format!(
-                    "Synced XIris native FPS limits (fg={fg_cap:?}, bg={bg_fps:?}) into xiris.ini"
-                ),
+                format!("Synced XIris native foreground FPS limit (fg={fg_cap:?}) into xiris.ini"),
             ),
             Ok(false) => {}
             Err(err) => self
                 .logs
                 .warn("graphics", format!("Could not sync xiris.ini FPS limits: {err}")),
         }
+    }
+
+    /// Mirror the host's render size, including the saved-size conversion done by the Wine runner.
+    fn windower_render_size(
+        &self,
+        acc: &AccountProfile,
+        prof: &WindowerProfileDisplay,
+        fallback: (u32, u32),
+    ) -> (u32, u32) {
+        let cfg = &acc.virtual_config;
+        let mut saved = cfg.window_size.filter(|_| self.config.settings.restore_window_size);
+        if let (Some(size), Some(comp)) = (saved, self.linux_compositor) {
+            match comp.window_control_mode() {
+                WindowControlMode::CompositorIpc(_) => saved = None,
+                WindowControlMode::WaylandSizeOnly => {
+                    saved = Some(physical_window_size(&self.monitors, cfg.window_pos, size));
+                }
+                WindowControlMode::DirectWin32 => {}
+            }
+        }
+        cfg.windower_window_size((prof.width, prof.height), saved, fallback)
     }
 
     pub(super) fn compute_account_override_diagnostics(
@@ -390,10 +424,25 @@ impl Engine {
         };
 
         let mut diag = AccountOverrideDiagnostics::default();
+        let mut saved = acc.virtual_config.window_size.filter(|_| self.config.settings.restore_window_size);
+        if acc.hook == HookLayer::Windower4 {
+            diag.windower_profile_size = acc.virtual_config.windower_profile_size;
+            diag.windower_match_menu_aspect = acc.virtual_config.windower_match_menu_aspect;
+        }
 
         if acc.hook == HookLayer::Windower4
-            && let Some(prof) = self.find_cached_windower_display(acc.windower_profile.as_deref())
+            && let Some(prof) = self.find_cached_windower_display_for(acc)
         {
+            let window = self.windower_render_size(acc, prof, (eff_w, eff_h));
+            diag.windower_window_size = Some(window);
+            if diag.windower_profile_size && prof.width.zip(prof.height) == Some(window) {
+                saved = None;
+            }
+            if let Some(fixed) = prof.ui_width.zip(prof.ui_height) {
+                diag.windower_fixed_menu = Some(acc.virtual_config.windower_menu_size(
+                    window, Some(fixed), prof.ui_scale,
+                ));
+            }
             let prof_label = if prof.name.is_empty() {
                 "Default".to_string()
             } else {
@@ -401,6 +450,7 @@ impl Engine {
             };
             if let (Some(pw), Some(ph)) = (prof.width, prof.height)
                 && (pw, ph) != (eff_w, eff_h)
+                && (!diag.windower_profile_size || (pw, ph) == window)
             {
                 diag.windower_overrides_res = Some((pw, ph, prof_label.clone()));
             }
@@ -427,13 +477,12 @@ impl Engine {
             .find(|i| i.id == acc.install_id)
             .map(|i| i.wrapper);
         if inst_wrapper == Some(GraphicsWrapper::DgVoodoo2) {
-            diag.dgvoodoo_forced_resolution = self.cached_dgvoodoo_forced_resolution.clone();
+            diag.dgvoodoo_forced_resolution = self.cached_dg_config.forced_resolution.clone();
         }
         diag.xiris_bypasses_crystal_gfx = inst_wrapper == Some(GraphicsWrapper::XIris);
 
-        if self.config.settings.restore_window_size
-            && let Some((sw, sh)) = acc.virtual_config.window_size
-            && (sw, sh) != (eff_w, eff_h)
+        if let Some((sw, sh)) = saved
+            && ((sw, sh) != (eff_w, eff_h) || diag.windower_overrides_res.is_some())
         {
             diag.saved_window_size_override = Some((sw, sh));
         }
@@ -464,24 +513,31 @@ impl Engine {
         diag
     }
 
-    fn find_cached_windower_display(
+    pub(super) fn find_cached_windower_display_for(
         &self,
-        profile_name: Option<&str>,
+        acc: &AccountProfile,
     ) -> Option<&WindowerProfileDisplay> {
-        let target = profile_name.map(str::trim).unwrap_or("");
-        if target.is_empty() || target.eq_ignore_ascii_case("default") {
-            self.cached_windower_profile_displays
+        let displays: &[WindowerProfileDisplay] = if let Some(raw) = acc
+            .windower_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.cached_extra_windower_displays
                 .iter()
-                .find(|p| p.name.is_empty())
+                .find(|(k, _)| super::hook_updates::windower_path_eq(k, raw))
+                .map(|(_, list)| list.as_slice())?
         } else {
-            self.cached_windower_profile_displays
+            self.cached_windower_profile_displays.as_slice()
+        };
+        let target = acc.windower_profile.as_deref().map(str::trim).unwrap_or("");
+        if target.is_empty() || target.eq_ignore_ascii_case("default") {
+            displays.iter().find(|p| p.name.is_empty())
+        } else {
+            displays
                 .iter()
                 .find(|p| p.name.eq_ignore_ascii_case(target))
-                .or_else(|| {
-                    self.cached_windower_profile_displays
-                        .iter()
-                        .find(|p| p.name.is_empty())
-                })
+                .or_else(|| displays.iter().find(|p| p.name.is_empty()))
         }
     }
 }

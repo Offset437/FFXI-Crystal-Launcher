@@ -24,7 +24,6 @@ fn global_ffxi_dwords_apply_to_all_copy_from_and_clear_overrides() {
         key: "0007".into(),
         value: 0,
     });
-    engine.dispatch(EngineAction::SetLowVaCompat(true));
 
     // Seed starter accounts have explicit 0001/0002 in virtual_config; clear overrides on account 0.
     engine.dispatch(EngineAction::ClearAccountDwordOverride {
@@ -32,7 +31,6 @@ fn global_ffxi_dwords_apply_to_all_copy_from_and_clear_overrides() {
         keys: vec!["0001".into(), "0002".into(), "0003".into(), "0007".into()],
     });
     let snap = engine.snapshot();
-    assert!(snap.low_va_compat);
     assert_eq!(snap.default_ffxi_dwords.get("0001"), Some(&2560));
     assert_eq!(snap.default_ffxi_dwords.get("0004"), Some(&4096));
     assert_eq!(snap.accounts[0].resolution, (2560, 1440));
@@ -95,6 +93,82 @@ fn global_ffxi_dwords_apply_to_all_copy_from_and_clear_overrides() {
     engine.dispatch(EngineAction::ApplyEcoToAll(eco));
     let after_eco = engine.snapshot();
     assert!(after_eco.accounts.iter().all(|a| a.eco == eco));
+}
+
+#[test]
+fn windower_display_choices_are_local_reversible_and_keep_the_saved_layout() {
+    use crate::discovery::LinuxCompositor;
+    use crate::engine::layout::remember_window_rect_in_memory;
+
+    let dir = TestDir::new("windower-display");
+    let root = dir.join("External");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("Hook.dll"), b"MZ").unwrap();
+    let path = root.join("settings.xml");
+    let xml = r#"<settings>
+        <profile name=""><width>1920</width><height>1080</height><uiwidth>1920</uiwidth><uiheight>1080</uiheight></profile>
+        <profile name="wide"><width>3440</width><height>1440</height><uiwidth>1920</uiwidth><uiheight>1080</uiheight></profile>
+        <profile name="auto"><uiwidth>0</uiwidth><uiheight>0</uiheight></profile>
+    </settings>"#;
+    std::fs::write(&path, xml).unwrap();
+    let original = std::fs::metadata(&path).unwrap().permissions();
+    let mut read_only = original.clone();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&path, read_only).unwrap();
+    let mut engine = new_seeded_for_test(&dir);
+    engine.linux_compositor = Some(LinuxCompositor::X11Other);
+    engine.config.settings.restore_window_size = true;
+    engine.config.settings.restore_windows_on_launch = true;
+    engine.config.settings.windower_path = Some(root.to_string_lossy().into_owned());
+    for acc in &mut engine.config.accounts[..2] {
+        acc.windower_profile = Some("wide".into());
+        acc.virtual_config.window_pos = Some((-1600, 90));
+        acc.virtual_config.window_size = Some((1532, 854));
+    }
+    engine.refresh_windower_profile_displays();
+    let auto = &engine.cached_windower_profile_displays[2];
+    assert_eq!((auto.ui_width, auto.ui_height), (None, None));
+    let initial = engine.snapshot().accounts[0].overrides.clone();
+    assert_eq!(initial.saved_window_size_override, Some((1532, 854)));
+    assert_eq!(initial.windower_window_size, Some((1532, 854)));
+    assert_eq!(initial.windower_fixed_menu, Some((1920, 1080)));
+    engine.config.accounts[0].virtual_config.window_size = Some((1920, 1080));
+    assert_eq!(engine.snapshot().accounts[0].overrides.saved_window_size_override, Some((1920, 1080)));
+    engine.config.accounts[0].virtual_config.window_size = Some((1532, 854));
+    engine.dispatch(EngineAction::ToggleWindowerProfileSize(0));
+    engine.dispatch(EngineAction::ToggleWindowerMenuAspect(0));
+    drop(engine);
+
+    let mut engine = Engine::new(dir.path().to_path_buf(), dir.join("missing-pol.exe"));
+    engine.linux_compositor = Some(LinuxCompositor::X11Other);
+    let snap = engine.snapshot();
+    let wide = &snap.accounts[0].overrides;
+    assert_eq!(wide.saved_window_size_override, None);
+    assert_eq!(wide.windower_window_size, Some((3440, 1440)));
+    assert_eq!(wide.windower_fixed_menu, Some((2580, 1080)));
+    assert_eq!(snap.accounts[1].overrides.windower_window_size, Some((1532, 854)));
+    assert_eq!(snap.accounts[1].overrides.windower_fixed_menu, Some((1920, 1080)));
+    engine.linux_compositor = Some(LinuxCompositor::Niri);
+    assert_eq!(engine.snapshot().accounts[0].overrides.windower_window_size, Some((3440, 1440)));
+    engine.linux_compositor = Some(LinuxCompositor::X11Other);
+    let (_, _, spec) = engine.build_launch_spec(0, true, true).unwrap();
+    assert!(spec.virtual_config.windower_profile_size && spec.virtual_config.windower_match_menu_aspect);
+    assert_eq!(spec.virtual_config.window_pos, Some((-1600, 90)));
+    assert!(remember_window_rect_in_memory(&mut engine.config, 0, 20, 30, 3440, 1440));
+    assert!(!remember_window_rect_in_memory(&mut engine.config, 0, 20, 30, 3440, 1440));
+    engine.dispatch(EngineAction::ToggleWindowerProfileSize(0));
+    engine.dispatch(EngineAction::ToggleWindowerMenuAspect(0));
+    drop(engine);
+
+    let mut engine = Engine::new(dir.path().to_path_buf(), dir.join("missing-pol.exe"));
+    engine.linux_compositor = Some(LinuxCompositor::X11Other);
+    let (_, _, restored) = engine.build_launch_spec(0, true, true).unwrap();
+    assert_eq!(restored.virtual_config.window_pos, Some((20, 30)));
+    assert_eq!(restored.virtual_config.window_size, Some((1532, 854)));
+    assert_eq!(engine.snapshot().accounts[0].overrides, initial);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), xml);
+    assert!(std::fs::metadata(&path).unwrap().permissions().readonly());
+    std::fs::set_permissions(path, original).unwrap();
 }
 
 #[test]
@@ -370,6 +444,17 @@ fn windower_hook_manager_actions_and_xiris_fps_sync_work_cleanly() {
     engine.dispatch(EngineAction::SetWindowerPreferInitTxt(true));
     assert!(engine.snapshot().windower_prefer_init_txt);
 
+    // Switch account 0's installation to XIris so XIris native FPS sync is active for this account.
+    let acc0_inst_id = engine.config.accounts[0].install_id.clone();
+    if let Some(inst) = engine
+        .config
+        .installations
+        .iter_mut()
+        .find(|i| i.id == acc0_inst_id)
+    {
+        inst.wrapper = GraphicsWrapper::XIris;
+    }
+
     // SetEcoPolicy with None leaves existing xiris.ini fps_limit = 90 untouched.
     engine.dispatch(EngineAction::SetEcoPolicy(EcoPolicy {
         foreground_fps_cap: None,
@@ -377,7 +462,8 @@ fn windower_hook_manager_actions_and_xiris_fps_sync_work_cleanly() {
     }));
     assert!(std::fs::read_to_string(xdir.join("xiris.ini")).unwrap().contains("fps_limit = 90"));
 
-    // Explicit foreground cap + eco mode sync into xiris.ini.
+    // Explicit foreground cap syncs fps_limit into xiris.ini, while per-account Eco mode runs
+    // natively per box without writing shared fps_background into xiris.ini.
     engine.dispatch(EngineAction::SetEcoPolicy(EcoPolicy {
         foreground_fps_cap: Some(120),
         ..EcoPolicy::default()
@@ -388,7 +474,7 @@ fn windower_hook_manager_actions_and_xiris_fps_sync_work_cleanly() {
     });
     let xini = std::fs::read_to_string(xdir.join("xiris.ini")).unwrap();
     assert!(xini.contains("fps_limit = 120"));
-    assert!(xini.contains("fps_background = 15"));
+    assert!(!xini.contains("fps_background = 15"));
 }
 
 #[test]
@@ -514,4 +600,74 @@ fn graphics_scope_apply_to_all_and_copy_from_sync_asset_pool() {
     assert_eq!(after_copy_clear.settings.asset_pool, AssetPoolSize::Gb1);
     assert_eq!(after_copy_clear.accounts[1].asset_pool, None);
     assert_eq!(after_copy_clear.accounts[1].effective_asset_pool, AssetPoolSize::Gb1);
+}
+
+#[test]
+fn tiling_wayland_profile_size_keeps_saved_monitor_and_scale() {
+    use crate::discovery::{LinuxCompositor, MonitorInfo, monitor_for_point};
+
+    let dir = TestDir::new("wayland-profile-placement");
+    let root = dir.join("Windower");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("Hook.dll"), b"inert").unwrap();
+    std::fs::write(
+        root.join("settings.xml"),
+        r#"<settings><profile name="wide"><width>1920</width><height>1080</height></profile></settings>"#,
+    ).unwrap();
+    let mut engine = new_seeded_for_test(&dir);
+    engine.linux_compositor = Some(LinuxCompositor::Niri);
+    engine.config.settings.restore_window_size = true;
+    engine.config.settings.restore_windows_on_launch = true;
+    engine.config.settings.windower_path = Some(root.to_string_lossy().into_owned());
+    let acc = &mut engine.config.accounts[0];
+    acc.hook = HookLayer::Windower4;
+    acc.windower_profile = Some("wide".into());
+    acc.virtual_config.windower_profile_size = true;
+    acc.virtual_config.window_pos = Some((-800, 20));
+    acc.virtual_config.window_size = Some((640, 480));
+    engine.refresh_windower_profile_displays();
+
+    let left = MonitorInfo {
+        index: 0,
+        output_name: Some("Left".into()),
+        label: "Left".into(),
+        x: -1920,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        scale_percent: 100,
+        primary: false,
+    };
+    engine.monitors = vec![
+        left.clone(),
+        MonitorInfo {
+            x: 0,
+            index: 1,
+            label: "Right".into(),
+            output_name: Some("Right".into()),
+            scale_percent: 150,
+            primary: true,
+            ..left
+        },
+    ];
+
+    let r = engine.saved_or_preset_rect_request(0, true, false).unwrap();
+    let out = monitor_for_point(
+        &engine.monitors,
+        r.x + r.width as i32 / 2,
+        r.y + r.height as i32 / 2,
+    )
+    .unwrap();
+    let physical = out.scale_to_physical(r.width as i32, r.height as i32);
+    assert_eq!((out.index, physical), (0, (1920, 1080)));
+
+    // Manual restore still uses the unmodified saved rectangle.
+    let r = engine.saved_or_preset_rect_request(0, false, true).unwrap();
+    assert_eq!((r.x, r.y, r.width, r.height), (-800, 20, 640, 480));
+    engine.config.accounts[0].virtual_config.window_pos = Some((-1200, 40));
+    let r = engine.saved_or_preset_rect_request(0, true, false).unwrap();
+    assert_eq!((r.x, r.y, r.width, r.height), (-1200, 40, 1920, 1080));
+    engine.config.accounts[0].virtual_config.window_pos = Some((120, 40));
+    let r = engine.saved_or_preset_rect_request(0, true, false).unwrap();
+    assert_eq!((r.x, r.y, r.width, r.height), (120, 40, 1280, 720));
 }

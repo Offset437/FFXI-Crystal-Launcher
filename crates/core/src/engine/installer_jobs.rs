@@ -1,21 +1,95 @@
-use super::types::{AccountLamp, ToolJobSpec};
-use super::Engine;
+use super::types::ToolJobSpec;
+use super::{Engine, RetailStatusReply};
+use crate::config::Installation;
 use crate::installer::{
     probe_local_installer, resolve_ashita_install_dir, resolve_windower_install_dir,
     run_download_official_installer, run_download_windower4, run_extract_official_installer,
-    run_install_ashita_v4, run_install_windower_linux_deps, run_official_setup,
+    run_install_ashita_v4, run_install_windower_linux_deps, run_setup_with_registration,
     run_windower4_bootstrapper, InstallJobProgress, InstallStage, InstallerError,
     ToolInstallProgress,
 };
-use crystal_ipc::{HookLayer, HostCommand};
+use crystal_ipc::{HookLayer, Region};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use std::time::Duration;
 
 
 use super::updates_tools::tool_progress;
+
+/// A setup or repair can change the regional registration even if the new
+/// files are in another directory. A normal update and Verify touch files only.
+pub(super) struct InstallTarget {
+    roots: [PathBuf; 2],
+    registration: Option<(Region, Option<PathBuf>)>,
+}
+
+fn product_root(path: PathBuf) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        return path;
+    }
+    // A partial installation may only have the prefix or a symlink to it.
+    let canonical = crate::util::canonicalize_with_tail(&path);
+    #[cfg(windows)]
+    let canonical = PathBuf::from(canonical.to_string_lossy().to_ascii_lowercase());
+    canonical
+}
+
+fn wine_drive(root: PathBuf) -> PathBuf {
+    #[cfg(not(windows))]
+    let root = product_root(
+        crate::winreg::prefix_drive_c(&root).unwrap_or_else(|| root.join("drive_c")),
+    );
+    root
+}
+
+impl InstallTarget {
+    fn registration(region: Region, prefix: Option<PathBuf>) -> (Region, Option<PathBuf>) {
+        (region, prefix.map(wine_drive))
+    }
+
+    // Winetricks needs the whole prefix to itself, regardless of FFXI region.
+    pub(super) fn uses_drive(&self, drive: Option<&std::path::Path>) -> bool {
+        drive.is_some() && self.registration.as_ref().and_then(|(_, root)| root.as_deref()) == drive
+    }
+
+    fn setup(region: Region, prefix: Option<&str>) -> Option<Self> {
+        let (viewer, game, prefix) =
+            crate::installer::default_direct_install_dirs(region, prefix).ok()?;
+        Some(Self {
+            roots: [product_root(viewer), product_root(game)],
+            registration: Some(Self::registration(region, prefix)),
+        })
+    }
+
+    pub(super) fn client(inst: &Installation, register: bool) -> Self {
+        let roots =
+            [inst.pol_dir.as_str(), inst.ffxi_dir.as_str()].map(|path| product_root(path.into()));
+        let registration =
+            (register && roots.iter().any(|p| !p.as_os_str().is_empty())).then(|| {
+                #[cfg(not(windows))]
+                let prefix = crate::runner::resolve_install_wine_prefix(inst);
+                #[cfg(windows)]
+                let prefix = None;
+                Self::registration(inst.region, prefix)
+            });
+        Self {
+            roots,
+            registration,
+        }
+    }
+
+    fn shares_files(&self, other: &Self) -> bool {
+        self.roots
+            .iter()
+            .any(|p| !p.as_os_str().is_empty() && other.roots.contains(p))
+    }
+
+    pub(super) fn overlaps(&self, other: &Self) -> bool {
+        self.shares_files(other)
+            || (self.registration.is_some() && self.registration == other.registration)
+    }
+}
 
 struct InstallerJobSpec {
     thread_name: &'static str,
@@ -28,12 +102,142 @@ struct InstallerJobSpec {
 }
 
 impl Engine {
+    pub(super) fn clear_install_result(&mut self, id: &str) {
+        self.install_update_status.remove(id);
+        if self.update_job.as_ref().is_some_and(|j| j.failed && j.install_id == id) {
+            self.update_job = None;
+            self.last_update_result = None;
+        }
+    }
+
+    pub(super) fn clear_repaired_install(&mut self, region: crystal_ipc::Region, prefix: Option<&str>) {
+        let Ok((_, dir, _)) = crate::installer::default_direct_install_dirs(region, prefix) else {
+            return;
+        };
+        let ids: Vec<_> = self.config.installations.iter()
+            .filter(|inst| inst.region == region
+                && super::import_merge::same_install_dir(&inst.ffxi_dir, &dir.to_string_lossy()))
+            .map(|inst| inst.id.clone())
+            .collect();
+        for id in ids {
+            self.clear_install_result(&id);
+        }
+    }
+
     pub(super) fn refresh_installer_status(&mut self) {
         self.installer_status = probe_local_installer(
             self.installer_region,
             self.config.settings.installer_dir.as_deref(),
             self.config.settings.install_prefix_dir.as_deref(),
         );
+    }
+
+    pub(super) fn active_setup(&self) -> Option<InstallTarget> {
+        let job = self.install_job.as_ref()?;
+        if !job.active || job.stage != InstallStage::RunningSetup {
+            return None;
+        }
+        InstallTarget::setup(
+            job.region,
+            self.config.settings.install_prefix_dir.as_deref(),
+        )
+    }
+
+    pub(super) fn setup_writing_to(&self, inst: &Installation) -> bool {
+        self.active_setup()
+            .is_some_and(|setup| setup.shares_files(&InstallTarget::client(inst, false)))
+    }
+
+    pub(super) fn game_files_busy(&self, id: &str) -> bool {
+        let update = self
+            .update_job
+            .as_ref()
+            .filter(|j| j.active && !j.is_verify);
+        if update.is_some_and(|j| j.install_id == id) {
+            return true;
+        }
+        let update = update.and(self.update_target.as_ref());
+        let setup = self.active_setup();
+        if update.is_none() && setup.is_none() && self.windower_deps_drive.is_none() {
+            return false;
+        }
+        self.config
+            .installations
+            .iter()
+            .find(|i| i.id == id)
+            .is_some_and(|inst| {
+                let client = InstallTarget::client(inst, true);
+                client.uses_drive(self.windower_deps_drive.as_deref())
+                    || setup.is_some_and(|s| s.overlaps(&client))
+                    || update.is_some_and(|u| u.overlaps(&client))
+            })
+    }
+
+    pub(super) fn protected_files(&self, target: &InstallTarget) -> bool {
+        self.config.installations.iter().any(|inst| {
+            inst.patch_locked && target.shares_files(&InstallTarget::client(inst, false))
+        })
+    }
+
+    pub(super) fn account_using_install(&self, account_id: &str) -> bool {
+        self.sessions.get(account_id).is_some_and(|s| {
+            s.is_live_game()
+                || s.pending_start_after_signin
+                || s.external_live
+                || (s.is_game_error() && self.supervisor.has_host(account_id))
+        })
+    }
+
+    /// Check all affected clients before releasing any standby host.
+    pub(super) fn release_install_clients(&mut self, target: &InstallTarget) -> bool {
+        let mut affected = Vec::new();
+        for inst in &self.config.installations {
+            if !target.overlaps(&InstallTarget::client(inst, true)) {
+                continue;
+            }
+            if self
+                .config
+                .accounts
+                .iter()
+                .any(|a| a.install_id == inst.id && self.account_using_install(&a.id))
+            {
+                return false;
+            }
+            affected.push(inst.id.clone());
+        }
+        // All affected accounts share one shutdown deadline.
+        self.stop_and_wait_idle_hosts_for_installs(&affected)
+    }
+
+    fn setup_conflict(&mut self) -> Option<&'static str> {
+        let target = InstallTarget::setup(
+            self.installer_region,
+            self.config.settings.install_prefix_dir.as_deref(),
+        )?;
+        if target.uses_drive(self.windower_deps_drive.as_deref()) {
+            return Some("Wait for the Windower dependency installer to finish.");
+        }
+        if self.protected_files(&target) {
+            return Some("Setup cannot modify files in a patch-locked installation.");
+        }
+        if let Some(job) = self.update_job.as_ref().filter(|j| j.active) {
+            let overlaps = self.update_target.as_ref().map_or_else(
+                || {
+                    self.config.installations.iter().any(|inst| {
+                        inst.id == job.install_id
+                            && target.shares_files(&InstallTarget::client(inst, false))
+                    })
+                },
+                |active| target.overlaps(active),
+            );
+            if overlaps {
+                return Some("Wait for the game update or file check to finish before installing.");
+            }
+        }
+        if !self.release_install_clients(&target) {
+            return Some("Close the game using this folder before installing.");
+        }
+        None
     }
 
     fn spawn_installer_job<T, F>(&mut self, spec: InstallerJobSpec, job: F)
@@ -49,7 +253,7 @@ impl Engine {
         }
         let region = self.installer_region;
         self.install_cancel.store(false, Ordering::Release);
-        self.install_job = Some(InstallJobProgress {
+        let mut progress = InstallJobProgress {
             region,
             stage: spec.initial_stage,
             active: true,
@@ -62,7 +266,19 @@ impl Engine {
             bytes_total: 0,
             part_percents: Vec::new(),
             rescan_installs: false,
-        });
+        };
+        if spec.initial_stage == InstallStage::RunningSetup
+            && let Some(reason) = self.setup_conflict()
+        {
+            self.logs.warn("installer", reason);
+            progress.active = false;
+            progress.stage = InstallStage::Error;
+            progress.step = spec.err_step.into();
+            progress.detail = reason.into();
+            self.install_job = Some(progress);
+            return;
+        }
+        self.install_job = Some(progress);
         let cancel = Arc::clone(&self.install_cancel);
         let tx = self.install_tx.clone();
         self.logs.info("installer", spec.log_msg);
@@ -128,7 +344,7 @@ impl Engine {
         let tool_name = spec.tool_name;
         let cancelled_step = spec.cancelled_step;
         let err_step = spec.err_step;
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name(spec.thread_name.into())
             .spawn(move || {
                 if let Err(err) = job(cancel, tx.clone()) {
@@ -145,7 +361,13 @@ impl Engine {
                     ));
                 }
             })
-            .ok();
+        {
+            self.windower_deps_drive = None;
+            self.tool_install_job = Some(tool_progress(
+                tool_name, false, 0, err_step, err.to_string(),
+            ));
+            self.logs.error("tools", format!("Failed to spawn tool thread: {err}"));
+        }
     }
 
     pub(super) fn start_download_official_installer(&mut self) {
@@ -197,6 +419,7 @@ impl Engine {
         let region = self.installer_region;
         let custom_dir = self.config.settings.installer_dir.clone();
         let custom_prefix = self.config.settings.install_prefix_dir.clone();
+        let status_tx = self.update_status_tx.clone();
         self.spawn_installer_job(
             InstallerJobSpec {
                 thread_name: "crystal-installer-setup",
@@ -208,13 +431,16 @@ impl Engine {
                 err_step: "Install failed",
             },
             move |cancel, tx| {
-                run_official_setup(
+                if run_setup_with_registration(
                     region,
                     custom_dir.as_deref(),
                     custom_prefix.as_deref(),
                     cancel,
                     tx,
-                )
+                )? {
+                    let _ = status_tx.send(RetailStatusReply::Reinstalled(region, custom_prefix));
+                }
+                Ok(())
             },
         );
     }
@@ -248,6 +474,9 @@ impl Engine {
     }
 
     pub(super) fn install_windower_linux_deps(&mut self) {
+        if cfg!(windows) {
+            return;
+        }
         if self.tool_install_job.as_ref().is_some_and(|j| j.active)
             || self.is_hook_updating(HookLayer::Windower4)
         {
@@ -256,7 +485,7 @@ impl Engine {
             return;
         }
         let (wine_prefix, proton_path) = self.primary_wine_prefix_and_proton();
-        let Some(prefix_str) = wine_prefix else {
+        let Some(prefix_str) = wine_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
             self.logs.warn(
                 "tools",
                 "No Linux Wine/Proton prefix found — install or detect FFXI first",
@@ -271,54 +500,35 @@ impl Engine {
             return;
         };
 
-        // Never interrupt an active in-game FFXI session; stop idle pre-sign-in
-        // hosts first so `winetricks dotnet48` does not collide with an active wineserver.
-        let any_in_game = self.sessions.values().any(|s| {
-            matches!(s.lamp, AccountLamp::Game | AccountLamp::Working | AccountLamp::Code)
-        });
-        if any_in_game {
-            self.logs.warn(
-                "tools",
-                "Close active FFXI sessions before installing .NET 4.8 into the Wine prefix",
-            );
+        let prefix_path = PathBuf::from(prefix_str);
+        let drive = wine_drive(prefix_path.clone());
+        if self
+            .active_setup()
+            .iter()
+            .chain(self.update_target.iter())
+            .any(|target| target.uses_drive(Some(&drive)))
+        {
+            let detail = "Wait for setup or repair to finish before installing .NET 4.8.";
+            self.logs.warn("tools", detail);
+            self.tool_install_job = Some(tool_progress(
+                "Windower 4", false, 0, "Setup or repair in progress", detail,
+            ));
+            return;
+        }
+        if !self.release_windower_deps_hosts() {
+            self.logs.warn("tools", "Wait for FFXI and PlayOnline to close before installing .NET 4.8");
             self.tool_install_job = Some(tool_progress(
                 "Windower 4",
                 false,
                 0,
                 "Close running FFXI sessions first",
-                "Installing .NET 4.8 updates the Wine prefix registry and requires FFXI to be closed.",
+                "Wait for FFXI and PlayOnline to close, then retry installing Linux dependencies.",
             ));
             return;
         }
 
-        let mut stopped_idle_hosts = false;
-        if self.supervisor.active_count() > 0 {
-            let idle_ids: Vec<String> = self
-                .config
-                .accounts
-                .iter()
-                .filter(|a| self.supervisor.has_host(&a.id))
-                .map(|a| a.id.clone())
-                .collect();
-            for id in idle_ids {
-                let _ = self.supervisor.send(&id, HostCommand::Shutdown);
-                if let Some(sess) = self.sessions.get_mut(&id) {
-                    sess.shutdown_requested = true;
-                    sess.parked = false;
-                    sess.signed_in = false;
-                }
-                stopped_idle_hosts = true;
-            }
-            if stopped_idle_hosts {
-                self.logs.info(
-                    "tools",
-                    "Stopping idle pre-sign-in host so winetricks can install .NET 4.8 cleanly",
-                );
-            }
-        }
-
         let logs = self.logs.clone();
-        let prefix_path = PathBuf::from(&prefix_str);
+        self.windower_deps_drive = Some(drive);
         let detail = format!("Prefix: {}", prefix_path.display());
         let log_msg = format!(
             "Installing Linux Windower 4 deps (dotnet48, gdiplus, corefonts) in {}",
@@ -336,9 +546,6 @@ impl Engine {
                 err_step: "Linux deps install failed",
             },
             move |cancel, tx| {
-                if stopped_idle_hosts {
-                    std::thread::sleep(Duration::from_millis(1500));
-                }
                 run_install_windower_linux_deps(
                     &prefix_path,
                     proton_path.as_deref(),

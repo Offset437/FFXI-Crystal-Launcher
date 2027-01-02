@@ -55,14 +55,10 @@ pub(crate) fn format_pool_verification_log(pool_res: &asset_pool::PoolVerificati
         } else {
             "WARNING: >= 0x80000000!"
         };
-        let mode_tag = if pool_res.split_active {
-            if pool_res.low_va_fallback {
-                "split-fallback"
-            } else {
-                "split-pool"
-            }
+        let mode_tag = if pool_res.low_va_fallback {
+            "split-fallback"
         } else {
-            "low-va"
+            "split-pool"
         };
         format!(
             " [{mode_tag}: Class0=0x{:08X}..0x{:08X}, Classes1/4/5/6=0x{:08X}..0x{:08X}, Class4/new=0x{:08X}..0x{:08X} ({obj_tag})]",
@@ -128,6 +124,7 @@ pub fn spawn_telemetry_thread(
             let mut last_fps_sample_at = std::time::Instant::now();
             let mut last_emit_at = std::time::Instant::now();
             let mut last_flags = default_telem_flags();
+            let mut last_shutdown = None;
             let mut last_title: Option<String> = None;
             let mut reported_in_game = false;
             let mut logged_d3d = false;
@@ -172,13 +169,13 @@ pub fn spawn_telemetry_thread(
                         LogLevel::Warn,
                         "d3d8",
                         format!(
-                            "FFXiMain FrameRateDivisor was externally overwritten back to 0 (uncapped) while NativeFpsMode={} is active — a Windower/Ashita FPS addon (e.g. Config / fps) may be fighting Crystal; disable that addon or set Native FPS to Off",
+                            "FFXiMain FrameRateDivisor was externally overwritten back to 0 (uncapped) while NativeFpsMode={} is active — check for another FPS controller such as FastCS with Config. Choose one controller in Settings > Graphics > FFXI game tick or your addons.",
                             telem_gfx.native_fps().short_label(),
                         ),
                     );
                 }
 
-                if let Some(pool_res) = asset_pool::poll_live_verification(active) {
+                if let Some(pool_res) = asset_pool::poll_live_verification() {
                     telem_gfx.set_asset_pool_status(pool_res.measured_mib, pool_res.verified);
                     let (level, message) = format_pool_verification_log(&pool_res);
                     send_log(&telem_writer, level, "pool", message);
@@ -241,6 +238,19 @@ pub fn spawn_telemetry_thread(
                 }
 
                 let snap = telem_gfx.snapshot_telemetry();
+                #[cfg(all(windows, target_arch = "x86"))]
+                let snap = {
+                    let (game_shutdown, posted) = crate::windower_exit::native::poll(&telem_gfx);
+                    if posted {
+                        send_log(
+                            &telem_writer,
+                            LogLevel::Info,
+                            "shutdown",
+                            "Windower confirmed logout and idle lobby frames. Requested game window close.".into(),
+                        );
+                    }
+                    crystal_ipc::Telemetry { game_shutdown, ..snap }
+                };
                 if !logged_d3d
                     && let Some((bb_w, bb_h, windowed)) = present_info
                 {
@@ -283,10 +293,12 @@ pub fn spawn_telemetry_thread(
                 let emit_periodic =
                     active && now.saturating_duration_since(last_emit_at) >= Duration::from_secs(1);
                 if emit_periodic
+                    || snap.game_shutdown != last_shutdown
                     || (logged_d3d && (cur_flags != last_flags || title_changed))
                     || (snap.asset_pool_mib != last_flags.5)
                 {
                     last_emit_at = now;
+                    last_shutdown = snap.game_shutdown;
                     last_flags = cur_flags;
                     last_title = snap.window_title.clone();
                     send_event(&telem_writer, &HostEvent::Telemetry(snap));
@@ -338,7 +350,6 @@ mod tests {
             class4_start_va: 0x7EA0_1000,
             class4_end_va: 0x7FA0_1000,
             class6_end_va: 0x7FA0_2000,
-            split_active: true,
             low_va_fallback: false,
         };
         let (lvl, msg) = format_pool_verification_log(&ok);

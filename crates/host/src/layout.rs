@@ -518,6 +518,77 @@ mod tests {
         assert_eq!(ambiguous.runtime_probes.frame_rate_divisor_va, 0);
     }
 
+    // Use the original file length. Padding to SizeOfImage cannot supply missing code.
+    fn disk_image_info(bytes: &[u8]) -> Option<(usize, usize, &'static str)> {
+        if bytes.get(..2)? != b"MZ" {
+            return None;
+        }
+        let offset = read_u32_le(bytes, 0x3c)?;
+        let pe = bytes.get(offset..)?;
+        if offset < 0x40 || pe.get(..6)? != b"PE\0\0\x4c\x01" {
+            return None;
+        }
+        let count = u16::from_le_bytes(pe.get(6..8)?.try_into().ok()?) as usize;
+        let size = u16::from_le_bytes(pe.get(20..22)?.try_into().ok()?) as usize;
+        let opt = pe.get(24..24 + size)?;
+        if size < 96 || opt.get(..2)? != b"\x0b\x01" {
+            return None;
+        }
+        let base = read_u32_le(opt, 28)?;
+        let image_size = read_u32_le(opt, 56)?;
+        let headers = pe.get(24 + size..24 + size + 40 * count)?;
+        let headers_end = offset + 24 + size + headers.len();
+        if image_size < headers_end || base.checked_add(image_size)? > u32::MAX as usize {
+            return None;
+        }
+        let (sections, _) = headers.as_chunks::<40>();
+        let failure = match sections.iter().find(|h| &h[..8] == b".text\0\0\0") {
+            None => "No .text section in the file. Offline FPS verification is inconclusive.",
+            Some(text) => {
+                let raw = read_u32_le(text, 16)?;
+                let start = read_u32_le(text, 20)?;
+                if raw == 0 {
+                    ".text has zero bytes on disk. The FPS probe cannot be verified offline."
+                } else if start < headers_end
+                    || start.checked_add(raw).is_none_or(|end| end > bytes.len())
+                {
+                    "The .text file range is invalid or truncated. Check the input file."
+                } else if raw < read_u32_le(text, 8)? {
+                    "The file holds only part of .text. Offline FPS verification is inconclusive."
+                } else {
+                    ".text has file data, but the FPS probe found no unique validated match in this image."
+                }
+            }
+        };
+        Some((base, image_size, failure))
+    }
+
+    #[test]
+    fn offline_fps_diagnostic_distinguishes_absent_bytes_from_unmatched_file_data() {
+        let mut bytes = vec![0u8; 0x400];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c] = 0x40;
+        bytes[0x40..0x48].copy_from_slice(b"PE\0\0\x4c\x01\x01\0");
+        bytes[0x54] = 0xe0;
+        bytes[0x58..0x5a].copy_from_slice(b"\x0b\x01");
+        bytes[0x74..0x78].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+        bytes[0x90..0x94].copy_from_slice(&0x5000u32.to_le_bytes());
+        let message = |data: &[u8]| disk_image_info(data).unwrap().2;
+        assert!(message(&bytes).contains("No .text"));
+        bytes[0x138..0x13d].copy_from_slice(b".text");
+        bytes[0x140..0x144].copy_from_slice(&0x200u32.to_le_bytes());
+        assert!(message(&bytes).contains("zero bytes on disk"));
+        bytes[0x148..0x14c].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[0x14c..0x150].copy_from_slice(&0x200u32.to_le_bytes());
+        assert!(message(&bytes[..0x3ff]).contains("truncated"));
+        assert!(message(&bytes).contains("no unique validated match"));
+        bytes[0x140] = 1;
+        assert!(message(&bytes).contains("only part"));
+        assert!(disk_image_info(&bytes[..0x15f]).is_none());
+        bytes[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(disk_image_info(&bytes).is_none());
+    }
+
     /// Offline signature verifier against a real on-disk `FFXiMain.dll`.
     /// Run with: `FFXI_MAIN_PATH="C:\...\FFXiMain.dll" cargo test -p crystal-host -- --ignored`
     #[test]
@@ -529,9 +600,8 @@ mod tests {
         let bytes = std::fs::read(&path).expect("failed to read FFXiMain.dll");
         // On-disk PE file is slightly smaller than live SizeOfImage (~0xC17000); pass a padded slice
         // matching the PE header's SizeOfImage so in-image VA validation matches runtime memory.
-        let pe_off = u32::from_le_bytes(bytes[0x3C..0x40].try_into().unwrap()) as usize;
-        let img_base = u32::from_le_bytes(bytes[pe_off + 24 + 28..pe_off + 24 + 32].try_into().unwrap()) as usize;
-        let img_size = u32::from_le_bytes(bytes[pe_off + 24 + 56..pe_off + 24 + 60].try_into().unwrap()) as usize;
+        let (img_base, img_size, fps_failure) = disk_image_info(&bytes)
+            .expect("FFXiMain.dll has invalid or truncated x86 PE32 headers");
         let mut padded = bytes;
         if padded.len() < img_size {
             padded.resize(img_size, 0);
@@ -543,6 +613,9 @@ mod tests {
         assert!(layout.device_lost_str.is_some());
         assert!(layout.menu_ptrs.is_ready());
         assert_eq!(layout.menu_ptrs.resolved_count(), 7);
+        if !layout.runtime_probes.has_frame_rate_probe() {
+            eprintln!("Offline FPS assertion failed. {fps_failure}");
+        }
         assert!(layout.runtime_probes.has_frame_rate_probe());
     }
 }

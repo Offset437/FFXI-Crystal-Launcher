@@ -46,6 +46,187 @@ fn draft_debug_redacts_secrets_and_scrub_clears_all_fields() {
 }
 
 #[core::prelude::v1::test]
+fn changing_login_discards_unsaved_inputs_and_clear_requests_in_both_directions() {
+    let mut draft = empty_draft();
+    draft.name = "Test account".into();
+    draft.install_id = "test-client".into();
+    for private in [true, false] {
+        draft.username = "test-user".into();
+        draft.password = "dummy password".into();
+        draft.pol_id = "TEST0001".into();
+        draft.pol_password = "dummy POL".into();
+        draft.lsb_new_password = "dummy replacement".into();
+        draft.totp_secret = "dummy key".into();
+        draft.active_field = Some(SheetField::Password);
+        draft.lsb_change_pw_open = true;
+        draft.show_pol_id = true;
+        draft.show_pol_pass = true;
+        draft.show_se_pass = true;
+        draft.show_totp = true;
+        draft.confirm_clear_vault = true;
+        draft.clear_totp_requested = true;
+        draft.switch_target(!private, "");
+        assert!(draft.has_credential_edits());
+        draft.switch_target(private, "••••••••");
+        for field in [
+            &draft.username, &draft.password, &draft.pol_id, &draft.pol_password,
+            &draft.lsb_new_password, &draft.totp_secret,
+        ] {
+            assert!(field.is_empty() && field.capacity() == 0);
+        }
+        assert!(!draft.show_pol_id && !draft.show_pol_pass && !draft.show_se_pass && !draft.show_totp);
+        assert!(!draft.lsb_change_pw_open && draft.active_field.is_none());
+        assert!(!draft.clear_totp_requested && !draft.confirm_clear_vault);
+        assert!(!draft.confirm_clear_login(!private));
+        assert!(draft.take_credential_edits().is_none());
+        draft.confirm_clear_vault = true;
+        assert!(!draft.confirm_clear_login(!private));
+        assert!(draft.confirm_clear_login(private));
+        assert!(!draft.confirm_clear_login(private));
+        assert_eq!(draft.name, "Test account");
+        assert_eq!(draft.install_id, "test-client");
+    }
+}
+
+#[core::prelude::v1::test]
+fn edited_fields_and_key_removal_belong_only_to_the_selected_login() {
+    let mut draft = empty_draft();
+    draft.password = "••••••••".into();
+    draft.username = "  ".into();
+    draft.totp_secret = "••••••".into();
+    assert!(draft.take_credential_edits().is_none());
+    draft.clear_totp_requested = true;
+    let retail = draft.take_credential_edits().unwrap();
+    assert_eq!(retail.totp_secret.as_deref(), Some(""));
+    assert!(retail.se_id.is_empty() && retail.se_password.is_empty());
+    assert!(retail.lsb_totp_secret.is_none() && retail.legacy_totp_secret.is_none());
+    draft.switch_target(true, "");
+    draft.username = "dummy-private".into();
+    draft.password = " test ".into();
+    draft.pol_password = "ignored".into();
+    draft.totp_secret = "dummy key".into();
+    let private = draft.take_credential_edits().unwrap();
+    assert!(private.se_id.is_empty() && private.se_password.is_empty() && private.pol_password.is_empty());
+    assert_eq!(private.lsb_username, "dummy-private");
+    assert_eq!(private.lsb_password, " test ");
+    assert_eq!(private.lsb_totp_secret.as_deref(), Some("dummy key"));
+    assert!(private.totp_secret.is_none() && private.legacy_totp_secret.is_none());
+    draft.clear_totp_requested = true;
+    let clear = draft.take_credential_edits().unwrap();
+    assert_eq!(clear.lsb_totp_secret.as_deref(), Some(""));
+    assert!(clear.totp_secret.is_none());
+}
+
+#[core::prelude::v1::test]
+fn pending_empty_login_does_not_claim_the_saved_copy_is_gone() {
+    let mut draft = empty_draft();
+    for private in [false, true] {
+        draft.switch_target(private, "");
+        let pending = draft.login_hints(crystal_core::CredentialStatus {
+            pending: true,
+            ..Default::default()
+        }, true);
+        assert!(!pending.saved && !pending.can_clear);
+        assert_eq!(pending.summary, "Session only. Retry on Home to save.");
+        assert_eq!(
+            draft.login_hints(Default::default(), false).summary,
+            if private { "No saved private login" } else { "No saved retail login" }
+        );
+    }
+}
+
+#[core::prelude::v1::test]
+fn unavailable_storage_never_claims_a_missing_login() {
+    let mut draft = empty_draft();
+    for private in [false, true] {
+        draft.switch_target(private, "");
+        let hints = draft.login_hints(Default::default(), true);
+        assert_eq!(hints.summary, "Saved login unavailable. Retry on Home.");
+        assert!(!hints.can_clear && !hints.saved);
+        let pending_other = draft.login_hints(
+            crystal_core::CredentialStatus {
+                pending: true,
+                discard_only: true,
+                se_id: private,
+                lsb_username: !private,
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(!pending_other.can_clear && !pending_other.saved);
+        assert_eq!(pending_other.summary, hints.summary);
+    }
+}
+
+#[core::prelude::v1::test]
+fn invalid_login_keeps_the_draft_for_correction_before_save_or_play() {
+    let mut draft = empty_draft();
+    draft.pol_password = "1234567890123456".into();
+    draft.username = "fixture".into();
+    assert_eq!(draft.login_edit_error().unwrap().0, SheetField::PolPassword);
+    assert_eq!(draft.pol_password.len(), 16);
+    assert_eq!(draft.username, "fixture");
+    draft.pol_password.pop();
+    assert!(draft.login_edit_error().is_none());
+    for private in [false, true] {
+        draft.switch_target(private, "");
+        draft.totp_secret = "!".into();
+        assert_eq!(draft.login_edit_error().unwrap().0, SheetField::TotpSecret);
+        assert!(!draft.totp_secret.is_empty());
+        draft.totp_secret.clear();
+        draft.clear_totp_requested = true;
+        assert!(draft.login_edit_error().is_none());
+    }
+    draft.clear_totp_requested = false;
+    draft.orig_target = ServerTarget::ExternalBootloader {
+        name: "Legacy".into(),
+        exe_path: "dummy".into(),
+        args: Vec::new(),
+    };
+    assert!(draft.login_edit_error().is_none());
+    draft.username = "fixture".into();
+    assert_eq!(draft.login_edit_error().unwrap().0, SheetField::ServerHost);
+    draft.server_host = "test.invalid".into();
+    assert!(draft.login_edit_error().is_none());
+}
+
+#[core::prelude::v1::test]
+fn login_hints_follow_the_draft_before_the_target_is_saved() {
+    let mut acc = sample_account("Test", "TEST0001", ServerTarget::Retail { region: Region::Us });
+    acc.credentials = crystal_core::CredentialStatus {
+        se_id: true, pol_password: true, totp: true, lsb_password: true, ..Default::default()
+    };
+    let mut draft = AccountSheetDraft::from_account(&acc, false);
+    let hints = draft.login_hints(acc.credentials, false);
+    assert_eq!(hints.username, "Saved in vault");
+    assert_eq!(hints.password, "Password");
+    assert_eq!(hints.pol_password, "••••••••••••");
+    draft.pol_id = "TEST9999".into();
+    draft.switch_target(true, "");
+    assert!(draft.build_identity_update(&acc, false).unwrap().pol_id.is_empty());
+    let private = draft.login_hints(acc.credentials, false);
+    assert!(private.can_clear && !private.saved);
+    assert_eq!(private.username, "Server username");
+    assert_eq!(private.password, "••••••••••••");
+    assert_eq!(private.summary, "Login incomplete");
+    acc.credentials.lsb_password = false;
+    assert!(!draft.login_hints(acc.credentials, false).can_clear);
+    draft.switch_target(false, &acc.pol_id);
+    assert_eq!(draft.pol_id, "TEST0001");
+    assert!(!draft.has_identity_edits(&acc));
+    acc.credentials.pending = true;
+    let pending = draft.login_hints(acc.credentials, false);
+    assert_eq!(pending.username, "Session only");
+    assert_eq!(pending.summary, "Session only");
+    assert!(!pending.saved);
+    draft.password = "dummy".into();
+    assert_eq!(
+        draft.login_hints(acc.credentials, false).summary,
+        "Not saved yet"
+    );
+}
+
+#[core::prelude::v1::test]
 fn build_target_preserves_external_bootloader_and_custom_lsb_fields() {
     let bootloader = ServerTarget::ExternalBootloader {
         name: "CustomServer".into(),
@@ -138,6 +319,10 @@ fn sample_account(raw_name: &str, pol_id: &str, target: ServerTarget) -> Account
         install_id: "retail-us".into(),
         hook: HookLayer::Windower4,
         windower_profile: None,
+        windower_path: None,
+        windower_path_index: None,
+        windower_profiles: Vec::new(),
+        windower_hook_available: true,
         ashita_ini: None,
         portrait: None,
         eco: EcoMode::Full,
@@ -164,11 +349,14 @@ fn sample_account(raw_name: &str, pol_id: &str, target: ServerTarget) -> Account
         last_played: None,
         session_elapsed_label: None,
         session_started_clock: None,
+        credentials: Default::default(),
         has_saved_credentials: true,
         has_totp: true,
         lsb_cert_fingerprint: None,
         lamp: AccountLamp::Ready,
         status_text: "Ready".into(),
+        launched_with: None,
+        can_shutdown: false,
         shutting_down: false,
         pre_signing_in: false,
         needs_otp: false,
@@ -330,9 +518,25 @@ fn tofu_fingerprint_truncation_and_op_status_account_matching() {
         ok: true,
         message: "Created account".into(),
     };
-    assert_eq!(resolve_lsb_op_for_account(Some(&st), "acc-1"), Some(&st));
-    assert!(resolve_lsb_op_for_account(Some(&st), "acc-2").is_none());
-    assert!(resolve_lsb_op_for_account(Some(&st), "").is_none());
+    assert_eq!(
+        resolve_lsb_op_for_account(Some(&st), "acc-1"),
+        (Some(&st), false)
+    );
+    assert_eq!(
+        resolve_lsb_op_for_account(Some(&st), "acc-2"),
+        (None, false)
+    );
+    assert_eq!(resolve_lsb_op_for_account(Some(&st), ""), (None, false));
+    let busy = LsbOpStatus { busy: true, ..st };
+    assert_eq!(
+        resolve_lsb_op_for_account(Some(&busy), "acc-1"),
+        (Some(&busy), true)
+    );
+    assert_eq!(
+        resolve_lsb_op_for_account(Some(&busy), "acc-2"),
+        (None, true)
+    );
+    assert_eq!(resolve_lsb_op_for_account(None, "acc-2"), (None, false));
 }
 
 #[core::prelude::v1::test]

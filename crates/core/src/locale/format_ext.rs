@@ -95,32 +95,6 @@ pub fn last_backup(timestamp: &str) -> String {
     if is_japanese() { format!("最終 {timestamp}") } else { format!("Last {timestamp}") }
 }
 
-pub fn clients_eco_summary(eco_count: usize, fg_cap: Option<u16>, peek_label: &str) -> String {
-    if is_japanese() {
-        if eco_count > 0 {
-            match fg_cap {
-                Some(fg) => format!("{eco_count}枠が省電力/0-GPU · 上限 {fg} fps"),
-                None => format!("{eco_count}枠が省電力/0-GPU · {}", t(peek_label)),
-            }
-        } else {
-            match fg_cap {
-                Some(fg) => format!("上限 {fg} fps"),
-                None => "通常稼働".into(),
-            }
-        }
-    } else if eco_count > 0 {
-        match fg_cap {
-            Some(fg) => format!("{eco_count} in Eco / 0-GPU · {fg} fps cap"),
-            None => format!("{eco_count} in Eco / 0-GPU · {peek_label}"),
-        }
-    } else {
-        match fg_cap {
-            Some(fg) => format!("{fg} fps cap"),
-            None => "Full power".into(),
-        }
-    }
-}
-
 pub fn activity_nav_summary(playtime_on: bool, discord_on: bool) -> String {
     if is_japanese() {
         format!(
@@ -311,8 +285,28 @@ pub fn graphics_wrapper_for(install_name: &str) -> String {
     if is_japanese() { format!("グラフィックラッパー ({install_name})") } else { format!("Graphics wrapper ({install_name})") }
 }
 
+pub fn shared_installation(name: &str, count: usize) -> String {
+    if is_japanese() {
+        format!("インストール先で共有 · {name}（{count}アカウント）")
+    } else {
+        let unit = if count == 1 { "account" } else { "accounts" };
+        format!("Shared by installation · {name} ({count} {unit})")
+    }
+}
+
+pub fn asset_pool_on_launch(size: &str, inherited: bool) -> String {
+    if is_japanese() {
+        let source = if inherited { "共通設定" } else { "個別設定" };
+        format!("次回起動時は{source}の {size} を使用します。")
+    } else if inherited {
+        format!("Next launch uses the global default of {size}.")
+    } else {
+        format!("This account will use {size} on next launch.")
+    }
+}
+
 pub fn preset_label(name: &str) -> String {
-    if is_japanese() { format!("プリセット: {}", t(name)) } else { format!("Preset: {name}") }
+    if is_japanese() { format!("プリセット: {name}") } else { format!("Preset: {name}") }
 }
 
 pub fn update_to_tag(tag: &str) -> String {
@@ -347,11 +341,11 @@ pub fn xiris_status_checking(installed_ver: &str) -> String {
     }
 }
 
-pub fn xiris_status_failed(installed_ver: &str, err: &str) -> String {
+pub fn xiris_status_failed(installed_ver: &str) -> String {
     if is_japanese() {
-        format!("導入済み ({installed_ver}) · 更新確認失敗: {err}")
+        format!("導入済み ({installed_ver}) · 更新を確認できません。ログを確認し、後で再試行してください。")
     } else {
-        format!("Installed {installed_ver} · Update check failed: {err}")
+        format!("Installed {installed_ver} · Update check failed. See Logs or try again later.")
     }
 }
 
@@ -373,9 +367,9 @@ pub fn xiris_status_manual_detected(path: &str) -> String {
 
 pub fn xiris_addons_joined(parts_joined: &str) -> String {
     if is_japanese() {
-        format!("{parts_joined} · XIris と連動して自動更新")
+        format!("{parts_joined} · 編集済みのアドオンは更新しません")
     } else {
-        format!("{parts_joined} · auto-updates with XIris")
+        format!("{parts_joined} · Updates skip edited addons")
     }
 }
 

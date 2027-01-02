@@ -79,6 +79,11 @@ pub fn focus_window_by_title_windows(_account_name: &str, _is_own_hotkey: bool) 
     false
 }
 
+#[cfg(not(windows))]
+pub fn has_visible_window_for_pid_windows(_target_pid: u32) -> bool {
+    false
+}
+
 #[cfg(windows)]
 mod win_focus {
     use super::{activation_attempts, FocusMethod, ForegroundOwner};
@@ -91,8 +96,8 @@ mod win_focus {
         BringWindowToTop, EnumWindows, FlashWindowEx, GetClassNameW, GetForegroundWindow,
         GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
         GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
-        SetForegroundWindow, ShowWindow, SwitchToThisWindow, FLASHWINFO, FLASHW_STOP, GWL_EXSTYLE,
-        GW_OWNER, SW_RESTORE, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+        PeekMessageW, SetForegroundWindow, ShowWindow, SwitchToThisWindow, FLASHWINFO, FLASHW_STOP,
+        GWL_EXSTYLE, GW_OWNER, MSG, PM_NOREMOVE, SW_RESTORE, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
     };
 
     const ACTIVATION_SETTLE: Duration = Duration::from_millis(180);
@@ -296,6 +301,12 @@ mod win_focus {
                         stop_flash(target);
                     }
                     FocusMethod::Attached => {
+                        // Ensure this thread has a Win32 message queue so `AttachThreadInput`
+                        // works even from background summon threads or non-GUI callers. Attach
+                        // only `(cur_tid, fg_tid)` so we never synchronously couple to a sleeping
+                        // or mid-frame target thread.
+                        let mut msg: MSG = std::mem::zeroed();
+                        let _ = PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
                         let cur_tid = GetCurrentThreadId();
                         let fg_hwnd = GetForegroundWindow();
                         let Some((_, fg_tid)) = window_process(fg_hwnd).filter(|(_, t)| *t != cur_tid)
@@ -334,6 +345,10 @@ mod win_focus {
         }
     }
 
+    pub fn has_visible_window_for_pid(target_pid: u32) -> bool {
+        find_window_by_pid(target_pid).is_some()
+    }
+
     pub fn focus_window_by_pid(target_pid: u32, is_own_hotkey: bool) -> bool {
         let Some(hwnd) = find_window_by_pid(target_pid) else {
             return false;
@@ -362,6 +377,11 @@ pub fn focus_window_by_pid_windows(target_pid: u32, is_own_hotkey: bool) -> bool
 #[cfg(windows)]
 pub fn focus_window_by_title_windows(account_name: &str, is_own_hotkey: bool) -> bool {
     win_focus::focus_window_by_title(account_name, is_own_hotkey)
+}
+
+#[cfg(windows)]
+pub fn has_visible_window_for_pid_windows(target_pid: u32) -> bool {
+    win_focus::has_visible_window_for_pid(target_pid)
 }
 
 #[cfg(test)]

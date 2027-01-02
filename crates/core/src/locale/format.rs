@@ -120,6 +120,10 @@ pub fn shut_down_count(count: usize) -> String {
     if is_japanese() { format!("終了 ({count})") } else { format!("Shut down {count}") }
 }
 
+pub fn force_stop_count(count: usize) -> String {
+    if is_japanese() { format!("強制終了 ({count})") } else { format!("Force stop {count}") }
+}
+
 pub fn picked_of_total(picked: usize, total: usize) -> String {
     if is_japanese() { format!("{picked} / {total} 選択中") } else { format!("{picked} of {total} picked") }
 }
@@ -229,8 +233,23 @@ pub fn showing_top_matches(count: usize) -> String {
     if is_japanese() { format!("上位 {count}件を表示しています。") } else { format!("Showing top {count} matches.") }
 }
 
-pub fn keyring_locked(err: &str) -> String {
-    if is_japanese() { format!("キーリングがロックされています: {err}") } else { format!("Keyring locked: {err}") }
+pub fn vault_warning(err: &str, pending: bool) -> String {
+    let status = if pending {
+        t("Unsaved sign-in changes will be lost on quit.")
+    } else {
+        t("Saved sign-ins unavailable.")
+    };
+    // The save path prefixes the same provider message that loading returns directly.
+    let cause = err.strip_prefix("Failed to seal credential vault: ").unwrap_or(err);
+    let detail = t(cause);
+    if is_japanese() && detail == cause {
+        return format!("{status} 詳細はログをご確認ください。");
+    }
+    format!("{status} {detail}")
+}
+
+pub fn vault_retry_label(pending: bool) -> &'static str {
+    if pending { t("Retry and save") } else { t("Retry") }
 }
 
 pub fn release_available(version: &str) -> String {
@@ -300,11 +319,11 @@ pub fn installs_and_accounts(installs: usize, accounts: usize) -> String {
 pub fn close_running_and_bg(running: usize) -> String {
     if is_japanese() {
         format!(
-            "{running}枠の FFXI が起動中で、バックグラウンドのダウンロードまたはセットアップも進行中です。ゲームを終了するか、ランチャーを開いたままにするか選択してください。"
+            "バックグラウンドの処理が進行中です。Crystal から終了を要求できる FFXI は {running} 件です。"
         )
     } else {
         format!(
-            "{running} FFXI session(s) are running and a background download or setup task is still in progress. Choose whether to close games or keep the launcher open."
+            "A background task is still in progress. Crystal can ask {running} FFXI session(s) to close."
         )
     }
 }
@@ -312,11 +331,11 @@ pub fn close_running_and_bg(running: usize) -> String {
 pub fn close_running_only(running: usize) -> String {
     if is_japanese() {
         format!(
-            "{running}枠の FFXI が現在起動中です。このまま閉じるとゲームは起動したまま残ります。先にすべてのゲームを安全に終了することもできます。"
+            "Crystal から終了を要求できる FFXI は {running} 件です。「今すぐ閉じる」を選ぶとゲームは起動したままになります。"
         )
     } else {
         format!(
-            "{running} FFXI session(s) are currently running. Closing now leaves games unmanaged, or you can shut them down cleanly first."
+            "Crystal can ask {running} FFXI session(s) to close. “Close now” leaves games running."
         )
     }
 }

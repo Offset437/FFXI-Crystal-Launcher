@@ -1,4 +1,5 @@
 use crate::hotkeys::HotkeyBindings;
+use crate::util::ProfileRevision;
 use crystal_ipc::{
     AnisoMode, AssetPoolSize, EcoMode, EcoPolicy, GraphicsWrapper, HookLayer, LaunchSpec,
     NativeFpsMode, Region, RetailAuthSpec, ServerTarget, VirtualGameConfig,
@@ -71,6 +72,8 @@ pub struct AccountProfile {
     pub virtual_config: VirtualGameConfig,
     #[serde(default)]
     pub windower_profile: Option<String>,
+    #[serde(default)]
+    pub windower_path: Option<String>,
     #[serde(default)]
     pub ashita_ini: Option<String>,
     #[serde(default)]
@@ -312,8 +315,7 @@ impl AccountProfile {
             wrapper: install.wrapper,
             eco: self.eco,
             eco_policy: settings.eco_policy,
-            asset_pool: self.effective_asset_pool(settings.asset_pool),
-            low_va_compat: settings.low_va_compat,
+            asset_pool: settings.launch_asset_pool(self.effective_asset_pool(settings.asset_pool)),
             native_fps: settings.native_fps,
             anisotropic_filtering: settings.anisotropic_filtering,
             ultrawide_aspect: settings.ultrawide_aspect,
@@ -398,10 +400,13 @@ pub struct AppSettings {
     /// Default FFXI internal Class-0 asset memory pool (`Stock` = 192 MiB, `Mb384`, `Mb512`, `Gb1`).
     #[serde(default)]
     pub asset_pool: AssetPoolSize,
-    /// Reserve virtual address space `>= 0x7FFF_0000` (zero RAM cost) for signed-32-bit tools
-    /// (LesserEvil, Alexandria, etc.) that fail on pointers with bit 31 set.
-    #[serde(default)]
-    pub low_va_compat: bool,
+    /// Preserve only the beta 6 pool limit. The old process-wide address guard stays retired.
+    #[serde(
+        default,
+        rename = "low_va_compat",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub beta6_pool_cap: bool,
     /// Global default FFXI virtual registry DWORDs layered between stock defaults and per-account overrides.
     #[serde(default)]
     pub default_ffxi_dwords: BTreeMap<String, u32>,
@@ -443,6 +448,8 @@ pub struct AppSettings {
     pub default_windower_profile: Option<String>,
     #[serde(default)]
     pub default_ashita_ini: Option<String>,
+    #[serde(default)]
+    pub windower_paths: Vec<String>,
     pub windower_path: Option<String>,
     pub ashita_path: Option<String>,
     #[serde(default)]
@@ -470,6 +477,9 @@ pub struct AppSettings {
     /// Display filename of the last staged ReShade `.ini` preset.
     #[serde(default)]
     pub reshade_preset_name: Option<String>,
+    /// Exact DLL installed for XIris by the player. Its filename controls whether it loads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xiris_reshade_sha256: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -495,7 +505,7 @@ impl Default for AppSettings {
             mute_bg_boxes: false,
             eco_policy: EcoPolicy::default(),
             asset_pool: AssetPoolSize::Stock,
-            low_va_compat: false,
+            beta6_pool_cap: false,
             default_ffxi_dwords: BTreeMap::new(),
             native_fps: NativeFpsMode::Off,
             anisotropic_filtering: AnisoMode::Off,
@@ -514,6 +524,7 @@ impl Default for AppSettings {
             ah_server: "Asura".into(),
             default_windower_profile: None,
             default_ashita_ini: None,
+            windower_paths: Vec::new(),
             windower_path: None,
             ashita_path: None,
             installer_dir: None,
@@ -525,11 +536,20 @@ impl Default for AppSettings {
             windower_prefer_init_txt: false,
             reshade_enabled: false,
             reshade_preset_name: None,
+            xiris_reshade_sha256: None,
         }
     }
 }
 
 impl AppSettings {
+    pub fn launch_asset_pool(&self, requested: AssetPoolSize) -> AssetPoolSize {
+        if self.beta6_pool_cap && requested.target_mib() > 384 {
+            AssetPoolSize::Mb384
+        } else {
+            requested
+        }
+    }
+
     /// Complete effective global FFXI DWORD defaults (`MANAGED_FFXI_DWORD_DEFAULTS` layered with
     /// `self.default_ffxi_dwords`, pairing `"0004"` with `"0003"` and normalizing gamma `"0028"`).
     pub fn effective_global_dwords(&self) -> BTreeMap<String, u32> {
@@ -561,18 +581,36 @@ pub struct LauncherConfig {
 
 impl LauncherConfig {
     pub fn load_or_default(data_dir: &Path) -> Result<Self, ConfigError> {
+        Self::load_tracked(data_dir).map(|(config, _)| config)
+    }
+
+    pub(crate) fn load_tracked(data_dir: &Path) -> Result<(Self, ProfileRevision), ConfigError> {
         let path = data_dir.join("crystal.toml");
-        if !path.exists() {
-            return Ok(Self::default());
+        if fs::symlink_metadata(&path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok((Self::default(), ProfileRevision::default()));
         }
         let text = fs::read_to_string(path)?;
-        Ok(toml::from_str(&text)?)
+        Ok((
+            toml::from_str(&text)?,
+            ProfileRevision::read(text.as_bytes()),
+        ))
+    }
+
+    pub(crate) fn save_tracked(
+        &self,
+        data_dir: &Path,
+        revision: &mut ProfileRevision,
+    ) -> Result<(), ConfigError> {
+        let text = toml::to_string_pretty(self)?;
+        revision.write(&data_dir.join("crystal.toml"), text.as_bytes())?;
+        Ok(())
     }
 
     pub fn save(&self, data_dir: &Path) -> Result<(), ConfigError> {
         let path = data_dir.join("crystal.toml");
         let text = toml::to_string_pretty(self)?;
-        crate::util::write_private_atomic(&path, text.as_bytes())?;
+        crate::util::write_profile_atomic(&path, text.as_bytes())?;
         Ok(())
     }
 
@@ -639,6 +677,7 @@ mod tests {
             mute_in_background: true,
             virtual_config: VirtualGameConfig::default(),
             windower_profile: None,
+            windower_path: None,
             ashita_ini: None,
             portrait: None,
             asset_pool: None,
@@ -751,6 +790,7 @@ ah_server = "Asura"
                 ..Default::default()
             },
             windower_profile: None,
+            windower_path: None,
             ashita_ini: None,
             portrait: None,
             asset_pool: None,
@@ -856,7 +896,7 @@ ah_server = "Asura"
     }
 
     #[test]
-    fn global_ffxi_dwords_layer_under_account_overrides_and_wire_low_va_compat() {
+    fn global_ffxi_dwords_layer_under_account_overrides() {
         let inst = Installation {
             id: "retail-us".into(),
             name: "Retail US".into(),
@@ -869,7 +909,6 @@ ah_server = "Asura"
             proton_path: None,
         };
         let mut settings = AppSettings {
-            low_va_compat: true,
             windower_prefer_init_txt: true,
             ..AppSettings::default()
         };
@@ -897,6 +936,7 @@ ah_server = "Asura"
             mute_in_background: false,
             virtual_config: VirtualGameConfig::default(),
             windower_profile: None,
+            windower_path: None,
             ashita_ini: None,
             portrait: None,
             asset_pool: None,
@@ -915,19 +955,30 @@ ah_server = "Asura"
         assert_eq!(acc.overridden_dword_keys(&settings), vec!["0001".to_string()]);
 
         let spec = acc.to_launch_spec(&inst, None, None, &settings, None);
-        assert!(spec.low_va_compat);
         assert_eq!(spec.virtual_config.dwords.get("0001"), Some(&3440));
         assert_eq!(spec.virtual_config.dwords.get("0002"), Some(&1440));
         assert_eq!(spec.virtual_config.dwords.get("0003"), Some(&4096));
         assert_eq!(spec.virtual_config.dwords.get("0004"), Some(&4096));
         assert_eq!(spec.virtual_config.dwords.get("0029"), Some(&16));
         assert_eq!(spec.virtual_config.dwords.get("0000"), Some(&6));
+    }
 
-        // Backward compatibility: missing new keys in legacy TOML deserialize to clean defaults.
-        let minimal = "light_theme = false\nprivacy_mode = false\ndiscord_rpc = false\nah_server = \"Asura\"\n";
-        let legacy: AppSettings = toml::from_str(minimal).unwrap();
-        assert!(!legacy.low_va_compat);
+    #[test]
+    fn beta6_pool_limit_only_applies_to_legacy_opt_ins() {
+        let legacy_toml = "light_theme = false\nprivacy_mode = false\ndiscord_rpc = false\nah_server = \"Asura\"\nlow_va_compat = true\n";
+        let legacy: AppSettings = toml::from_str(legacy_toml).unwrap();
         assert!(legacy.default_ffxi_dwords.is_empty());
         assert!(!legacy.windower_prefer_init_txt);
+        assert!(legacy.beta6_pool_cap);
+        let off: AppSettings = toml::from_str(&legacy_toml.replace("true", "false")).unwrap();
+        assert!(!off.beta6_pool_cap);
+        for requested in AssetPoolSize::ALL {
+            assert_eq!(off.launch_asset_pool(requested), requested);
+            assert_eq!(AppSettings::default().launch_asset_pool(requested), requested);
+            assert_eq!(
+                legacy.launch_asset_pool(requested).target_mib(),
+                requested.target_mib().min(384)
+            );
+        }
     }
 }

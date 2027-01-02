@@ -56,10 +56,11 @@ fn make_hook_item(kind: HookItemKind, name: &str) -> HookManagedItem {
         has_data_dir: false,
         url: None,
         github: None,
+        status: None,
     }
 }
 
-fn attach_mock_host(
+pub(super) fn attach_mock_host(
     engine: &Engine,
     acc_id: &str,
     token_byte: u8,
@@ -216,7 +217,7 @@ fn beta4_wrapper_startup_race_gates_auto_presign_clears_errors_and_resumes_on_re
                 percent: 100,
                 error: None,
             },
-            Some("v1.0.17".into()),
+            Some(crate::engine::XIrisJobResult::Release("v1.0.17".into())),
         ))
         .unwrap();
     engine.poll_events();
@@ -245,6 +246,7 @@ fn beta4_install_xiris_addons_enables_autoload_and_defers_missing_luacore_off_ui
     std::fs::write(xi_dir.join("xiris-helper.exe"), b"MZ-HELPER").unwrap();
     std::fs::write(xi_dir.join("windower/xiris/xiris.lua"), b"-- windower xiris\n").unwrap();
     std::fs::write(xi_dir.join("addons/xiris/xiris.lua"), b"-- ashita xiris\n").unwrap();
+    crate::graphics::xiris_tests::record_stock_templates(&xi_dir);
 
     let wdir = dir.join("Windower4");
     std::fs::create_dir_all(wdir.join("plugins")).unwrap();
@@ -266,6 +268,40 @@ fn beta4_install_xiris_addons_enables_autoload_and_defers_missing_luacore_off_ui
     engine.config.settings.ashita_path =
         Some(adir.join("Ashita.dll").to_string_lossy().into_owned());
 
+    // A second click during an install or import must not copy a partially staged addon.
+    engine.xiris_job = Some(DgVoodooProgress {
+        active: true,
+        step: "Staging XIris runtime…".into(),
+        percent: 96,
+        error: None,
+    });
+    engine.dispatch(EngineAction::InstallXIrisAddons);
+    assert!(!wdir.join("addons").exists() && !adir.join("addons").exists());
+    assert!(!wdir.join("settings.xml").exists());
+    assert_eq!(
+        std::fs::read_to_string(adir.join("scripts/default.txt")).unwrap(),
+        "/wait 3\n/exec init.txt\n",
+    );
+    engine.xiris_job = None;
+
+    // A local addon with the same name must not be replaced or enabled. The other tool
+    // should still get the official version and autoload configuration.
+    let custom = wdir.join("addons/xiris/xiris.lua");
+    std::fs::create_dir_all(custom.parent().unwrap()).unwrap();
+    std::fs::write(&custom, b"custom xiris").unwrap();
+    engine.install_xiris_addons_action();
+    assert_eq!(std::fs::read(&custom).unwrap(), b"custom xiris");
+    assert!(!std::fs::read_to_string(wdir.join("settings.xml")).unwrap_or_default().contains("<addon>xiris</addon>"));
+    assert!(std::fs::read_to_string(adir.join("scripts/default.txt")).unwrap().contains("/addon load xiris"));
+    assert!(engine.logs.snapshot().iter().any(|e| e.message.contains("Kept local XIris addon")));
+
+    std::fs::remove_file(&custom).unwrap();
+    engine.config.settings.windower_prefer_init_txt = true;
+    engine.install_xiris_addons_action();
+    assert!(custom.is_file());
+    assert!(!wdir.join("settings.xml").exists());
+    assert!(engine.logs.snapshot().iter().any(|e| e.message.contains("Prefer init.txt is on")));
+    engine.config.settings.windower_prefer_init_txt = false;
     engine.install_xiris_addons_action();
 
     assert!(wdir.join("addons/xiris/xiris.lua").is_file());
@@ -428,11 +464,13 @@ fn p1_9_hook_manager_done_resets_updating_status_and_drains_queued_launch() {
         .send(super::hook_manager_ops::HookManagerWorkerMsg::WindowerInstallDone {
             kind: HookItemKind::Addon,
             name: "test".into(),
-            result: Ok(()),
+            result: Ok(Some("Kept local files in addons/libs/packets.lua.".into())),
         })
         .unwrap();
     engine.poll_events();
 
+    assert!(engine.logs.snapshot().iter().any(|e| e.message.contains("Kept local files in addons/libs/packets.lua.")));
+    assert!(engine.hook_mgr.status_notice.as_ref().is_some_and(|(ok, msg)| *ok && msg.contains("addons/libs")));
     assert!(engine.pending_hook_update_launches.is_empty());
     assert_eq!(
         engine
@@ -751,4 +789,528 @@ fn p2_ah_clear_github_batch_policy_eco_cycle_and_windower_profile_rename() {
         .cached_windower_profile_displays
         .iter()
         .any(|d| d.name == "RenamedProfile"));
+}
+
+#[test]
+fn xiris_fps_sync_skips_non_xiris_installations() {
+    let dir = TestDir::new("e2e-xiris-sync-guard");
+    let mut engine = new_seeded_for_test(&dir);
+
+    let xi_dir = crate::graphics::xiris_dir(&dir);
+    std::fs::create_dir_all(&xi_dir).unwrap();
+    std::fs::write(xi_dir.join("d3d8.dll"), b"MZ-XIRIS").unwrap();
+    std::fs::write(xi_dir.join("xiris-helper.exe"), b"MZ-HELPER").unwrap();
+    let ini_path = xi_dir.join("xiris.ini");
+    std::fs::write(&ini_path, "[native]\nfps_limit = 60\nfps_background = 30\n").unwrap();
+    engine.refresh_fs_probe_cache();
+
+    // All seeded installs use DxvkD3d8: Eco / EcoPolicy changes must NOT touch xiris.ini or log.
+    for inst in &mut engine.config.installations {
+        inst.wrapper = GraphicsWrapper::DxvkD3d8;
+    }
+    engine.dispatch(EngineAction::SetAccountEco {
+        idx: 0,
+        mode: EcoMode::EcoFps { target_fps: 15 },
+    });
+    engine.dispatch(EngineAction::SetEcoPolicy(crystal_ipc::EcoPolicy {
+        foreground_fps_cap: Some(72),
+        ..Default::default()
+    }));
+    engine.dispatch(EngineAction::ApplyEcoToAll(EcoMode::ZeroGpu {
+        target_fps: 12,
+    }));
+    let ini_untouched = std::fs::read_to_string(&ini_path).unwrap();
+    assert!(ini_untouched.contains("fps_limit = 60"));
+    assert!(ini_untouched.contains("fps_background = 30"));
+    assert!(
+        !engine
+            .logs
+            .snapshot()
+            .iter()
+            .any(|e| e.message.contains("Synced XIris native")),
+        "non-XIris Eco actions must not touch xiris.ini or spam XIris sync logs"
+    );
+
+    // Switch ONLY installation 1 (`lsb-private`) to XIris: per-box Eco mode must NEVER clobber
+    // shared `fps_background` in `xiris.ini` (Eco / 0-GPU / Ghost run independently per box),
+    // while explicit global `foreground_fps_cap` syncs `fps_limit` into `xiris.ini`.
+    engine.config.installations[1].wrapper = GraphicsWrapper::XIris;
+    engine.dispatch(EngineAction::SetAccountEco {
+        idx: 2,
+        mode: EcoMode::EcoFps { target_fps: 20 },
+    });
+    let after_eco = std::fs::read_to_string(&ini_path).unwrap();
+    assert!(
+        after_eco.contains("fps_limit = 60") && after_eco.contains("fps_background = 30"),
+        "per-box Eco mode must not clobber shared xiris.ini, got:\n{after_eco}"
+    );
+
+    engine.dispatch(EngineAction::SetEcoPolicy(crystal_ipc::EcoPolicy {
+        foreground_fps_cap: Some(72),
+        ..Default::default()
+    }));
+    let ini_synced = std::fs::read_to_string(&ini_path).unwrap();
+    assert!(
+        ini_synced.contains("fps_limit = 72") && ini_synced.contains("fps_background = 30"),
+        "expected XIris foreground FPS cap to sync fps_limit without clobbering fps_background, got:\n{ini_synced}"
+    );
+}
+
+#[test]
+fn cold_prefix_defers_sibling_launch_until_anchor_connects_or_cancels() {
+    let dir = TestDir::new("e2e-cold-prefix-anchor");
+    let mut engine = new_seeded_for_test(&dir);
+    let prefix_dir = dir.join("wine-prefix");
+    std::fs::create_dir_all(&prefix_dir).unwrap();
+    let inst_id = engine.config.installations[0].id.clone();
+    engine.config.installations[0].wine_prefix = Some(prefix_dir.to_string_lossy().into_owned());
+    engine.config.installations[0].wrapper = GraphicsWrapper::DxvkD3d8;
+    engine.config.accounts[0].install_id = inst_id.clone();
+    engine.config.accounts[1].install_id = inst_id.clone();
+    let inst = engine.config.installations[0].clone();
+
+    // Hold a live connecting anchor for account 0 (handshake completed, `HostEvent::Hello` not
+    // sent yet, so `connected == false` inside `supervisor.hosts`).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = [0x42u8; 32];
+    let token_hex = crystal_ipc::encode_token_hex(&token);
+    let (send_hello_tx, send_hello_rx) = mpsc::channel::<bool>();
+    let srv = thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        crystal_ipc::accept_server_handshake(&mut stream, &token).unwrap();
+        if send_hello_rx.recv().unwrap_or(false) {
+            let _ = crystal_ipc::write_frame(
+                &mut stream,
+                &crystal_ipc::HostEvent::Hello {
+                    supports_friend_roster: true,
+                    supports_eco_policy: true,
+                    pid: 4242,
+                    wine_version: Some("10.0".into()),
+                    reattach_port: None,
+                    reattach_token: None,
+                    start_time: 1,
+                },
+            );
+            let _ = send_hello_rx.recv();
+        }
+    });
+
+    engine
+        .supervisor
+        .reattach(ReattachTarget {
+            account_id: engine.config.accounts[0].id.clone(),
+            display_name: "Main",
+            reattach_port: port,
+            token_hex: &token_hex,
+            expected_pid: 0,
+            expected_start_time: 0,
+            install: Some(&inst),
+            bootstrapped_with_ashita: false,
+            host_wrapper: inst.wrapper,
+        })
+        .unwrap();
+
+    let now = Instant::now();
+    #[cfg(target_os = "windows")]
+    {
+        assert!(!engine.should_wait_for_cold_prefix_anchor(
+            &engine.config.accounts[1].id,
+            &inst,
+            None,
+            now
+        ));
+        let _ = send_hello_tx.send(false);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        assert!(engine.supervisor.has_connecting_host_in_prefix(&inst));
+        assert!(engine.should_wait_for_cold_prefix_anchor(
+            &engine.config.accounts[1].id,
+            &inst,
+            None,
+            now
+        ));
+        assert!(!engine.should_wait_for_cold_prefix_anchor(
+            &engine.config.accounts[1].id,
+            &inst,
+            Some(now - Engine::COLD_PREFIX_ANCHOR_WAIT_CAP),
+            now
+        ));
+
+        // Launching sibling account 1 while account 0 is still booting defers cleanly without error.
+        engine.launch_index(1);
+        let acc1_id = engine.config.accounts[1].id.clone();
+        assert_eq!(engine.pending_cold_launches.len(), 1);
+        assert_eq!(engine.pending_cold_launches[0].account_id, acc1_id);
+        assert_eq!(engine.sessions[&acc1_id].lamp, AccountLamp::Working);
+        assert_eq!(engine.sessions[&acc1_id].status_text, "Starting");
+
+        // ShutdownOne cancels the deferred cold launch cleanly back to Ready.
+        engine.dispatch(EngineAction::ShutdownOne(1));
+        assert!(engine.pending_cold_launches.is_empty());
+        assert_eq!(engine.sessions[&acc1_id].lamp, AccountLamp::Ready);
+
+        // If the anchor wait cap expires while the anchor is STILL connecting, `poll_events`
+        // must launch without re-deferring or stranding `acc1` in `Working`.
+        engine.launch_index(1);
+        assert_eq!(engine.pending_cold_launches.len(), 1);
+        engine.pending_cold_launches[0].waiting_since =
+            Instant::now() - Engine::COLD_PREFIX_ANCHOR_WAIT_CAP - Duration::from_secs(1);
+        let _ = engine.poll_events();
+        assert!(engine.pending_cold_launches.is_empty());
+        assert_ne!(
+            engine.sessions[&acc1_id].lamp,
+            AccountLamp::Working,
+            "timed-out deferred launch must never strand in Working without a queue entry"
+        );
+        engine.sessions.get_mut(&acc1_id).unwrap().reset_to_ready();
+
+        // Re-defer, then deliver `Hello` from the anchor: waiting ends immediately on poll.
+        engine.launch_index(1);
+        assert_eq!(engine.pending_cold_launches.len(), 1);
+        let _ = send_hello_tx.send(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !engine.supervisor.has_connected_anchor_in_prefix(&inst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(engine.supervisor.has_connected_anchor_in_prefix(&inst));
+        assert!(!engine.should_wait_for_cold_prefix_anchor(&acc1_id, &inst, None, Instant::now()));
+        let _ = engine.poll_events();
+        assert!(engine.pending_cold_launches.is_empty());
+        let _ = send_hello_tx.send(false);
+    }
+
+    let _ = engine.supervisor.detach_and_sign_out(&engine.config.accounts[0].id);
+    let _ = srv.join();
+}
+
+#[test]
+fn multiple_windower_folders_route_hooks_profiles_diagnostics_sync_and_removal() {
+    let dir = TestDir::new("multi-windower-folders");
+    let mut engine = new_seeded_for_test(&dir);
+
+    let dir_4k = dir.join("Windower-4K");
+    let dir_1080 = dir.join("Windower-1080p");
+    std::fs::create_dir_all(&dir_4k).unwrap();
+    std::fs::create_dir_all(&dir_1080).unwrap();
+    let hook_4k = dir_4k.join("Hook.dll");
+    let hook_1080 = dir_1080.join("Hook.dll");
+    std::fs::write(&hook_4k, b"MZ-4K").unwrap();
+    std::fs::write(&hook_1080, b"MZ-1080").unwrap();
+    std::fs::write(
+        dir_4k.join("settings.xml"),
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<settings>
+  <profile name="">
+    <width>3840</width>
+    <height>2160</height>
+    <windowmode>Borderless</windowmode>
+  </profile>
+  <profile name="Main4K">
+    <width>3840</width>
+    <height>2160</height>
+    <windowmode>Borderless</windowmode>
+  </profile>
+</settings>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir_1080.join("settings.xml"),
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<settings>
+  <profile name="">
+    <width>1920</width>
+    <height>1080</height>
+    <windowmode>Windowed</windowmode>
+  </profile>
+  <profile name="Alt1080p">
+    <width>1920</width>
+    <height>1080</height>
+    <windowmode>Windowed</windowmode>
+  </profile>
+</settings>"#,
+    )
+    .unwrap();
+
+    // Global default Windower is the 4K folder; add & assign 1080p folder to account 1.
+    engine.dispatch(EngineAction::SetWindowerPath(Some(
+        dir_4k.to_string_lossy().into_owned(),
+    )));
+    engine.dispatch(EngineAction::AddWindowerPath {
+        path: dir_1080.to_string_lossy().into_owned(),
+        assign_to_account: Some(1),
+    });
+    assert_eq!(
+        engine.config.settings.windower_paths,
+        vec![hook_1080.to_string_lossy().into_owned()]
+    );
+    // Duplicate add does not duplicate the saved list.
+    engine.dispatch(EngineAction::AddWindowerPath {
+        path: dir_1080.to_string_lossy().into_owned(),
+        assign_to_account: None,
+    });
+    assert_eq!(engine.config.settings.windower_paths.len(), 1);
+
+    // 1. Launch specs route each account to its own Windower Hook.dll.
+    let (_, _, spec0) = engine.build_launch_spec(0, true, true).unwrap();
+    let (_, _, spec1) = engine.build_launch_spec(1, true, true).unwrap();
+    assert_eq!(
+        spec0.hook_dll_path.as_deref(),
+        Some(hook_4k.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        spec1.hook_dll_path.as_deref(),
+        Some(hook_1080.to_string_lossy().as_ref())
+    );
+
+    // 2. Per-account profile lists & override diagnostics reflect each account's own folder.
+    engine.dispatch(EngineAction::SetAccountResolution {
+        idx: 0,
+        width: 1280,
+        height: 720,
+    });
+    engine.dispatch(EngineAction::SetAccountResolution {
+        idx: 1,
+        width: 1280,
+        height: 720,
+    });
+    let snap = engine.snapshot();
+    assert_eq!(snap.accounts[0].windower_profiles, vec!["Main4K".to_string()]);
+    assert_eq!(snap.accounts[1].windower_profiles, vec!["Alt1080p".to_string()]);
+    assert_eq!(
+        snap.accounts[0].overrides.windower_overrides_res,
+        Some((3840, 2160, "Default".into()))
+    );
+    assert_eq!(
+        snap.accounts[1].overrides.windower_overrides_res,
+        Some((1920, 1080, "Default".into()))
+    );
+
+    // 3. SyncCrystalDisplayToWindowerProfile writes ONLY into account 1's 1080p folder, not 4K.
+    engine.dispatch(EngineAction::SyncCrystalDisplayToWindowerProfile { account_idx: 1 });
+    let xml_4k = std::fs::read_to_string(dir_4k.join("settings.xml")).unwrap();
+    let xml_1080 = std::fs::read_to_string(dir_1080.join("settings.xml")).unwrap();
+    assert!(xml_4k.contains("<width>3840</width>"), "4K folder must stay untouched");
+    assert!(xml_1080.contains("<width>1280</width>"), "1080p folder must receive account 1 sync");
+
+    // 4. Renaming or deleting a Windower profile in the global default folder must NOT mutate
+    // accounts bound to a separate custom Windower folder with the same profile name.
+    engine.dispatch(EngineAction::SetAccountWindowerProfile {
+        idx: 0,
+        profile: Some("Main4K".into()),
+    });
+    engine.dispatch(EngineAction::SetAccountWindowerProfile {
+        idx: 1,
+        profile: Some("Main4K".into()),
+    });
+    engine.dispatch(EngineAction::DeleteWindowerProfile {
+        name: "Main4K".into(),
+    });
+    assert!(
+        engine.config.accounts[0].windower_profile.is_none(),
+        "account on default Windower folder should have deleted profile cleared"
+    );
+    assert_eq!(
+        engine.config.accounts[1].windower_profile.as_deref(),
+        Some("Main4K"),
+        "account on custom Windower folder must not be mutated by default-folder profile delete"
+    );
+
+    // 5. Privacy mode scrubs extra Windower folder paths and extra-folder profile names.
+    engine.logs.info(
+        "test",
+        format!(
+            "Using {} profile Alt1080p",
+            hook_1080.to_string_lossy()
+        ),
+    );
+    engine.dispatch(EngineAction::TogglePrivacy);
+    let priv_snap = engine.snapshot();
+    assert!(
+        !priv_snap
+            .logs
+            .iter()
+            .any(|e| e.target == "test" && e.message.contains("Alt1080p")),
+        "extra-folder profile names must be scrubbed in privacy mode"
+    );
+    engine.dispatch(EngineAction::TogglePrivacy);
+
+    // 6. Missing/deleted custom Windower folder must NOT overwrite default settings.xml and
+    // must report windower_hook_available = false for that account only.
+    std::fs::remove_dir_all(&dir_1080).unwrap();
+    engine.refresh_hook_profiles();
+    engine.refresh_fs_probe_cache();
+    let missing_snap = engine.snapshot();
+    assert!(missing_snap.windower_detected, "default 4K folder is still present");
+    assert!(missing_snap.accounts[0].windower_hook_available);
+    assert!(
+        !missing_snap.accounts[1].windower_hook_available,
+        "deleted custom folder must report windower_hook_available=false"
+    );
+    assert!(
+        missing_snap.accounts[1].overrides.windower_overrides_res.is_none(),
+        "deleted custom folder must not show false default-folder conflict badges"
+    );
+    engine.dispatch(EngineAction::SetAccountResolution {
+        idx: 1,
+        width: 800,
+        height: 600,
+    });
+    engine.dispatch(EngineAction::SyncCrystalDisplayToWindowerProfile { account_idx: 1 });
+    let xml_4k_after = std::fs::read_to_string(dir_4k.join("settings.xml")).unwrap();
+    assert!(
+        xml_4k_after.contains("<width>3840</width>"),
+        "Sync to missing custom folder must NEVER overwrite global default settings.xml"
+    );
+
+    // 7. Removing the saved 1080p path resets account 1 back to default (4K) cleanly.
+    engine.dispatch(EngineAction::RemoveWindowerPath(0));
+    assert!(engine.config.settings.windower_paths.is_empty());
+    assert!(engine.config.accounts[1].windower_path.is_none());
+    let (_, _, fallback_spec) = engine.build_launch_spec(1, true, true).unwrap();
+    assert_eq!(
+        fallback_spec.hook_dll_path.as_deref(),
+        Some(hook_4k.to_string_lossy().as_ref())
+    );
+
+    // 8. Having ONLY an extra Windower path (no global default) must NOT set global windower_detected.
+    engine.discovered.windower_hook_dll = None;
+    engine.config.settings.windower_path = None;
+    std::fs::create_dir_all(&dir_1080).unwrap();
+    std::fs::write(&hook_1080, b"MZ-1080").unwrap();
+    engine.dispatch(EngineAction::AddWindowerPath {
+        path: dir_1080.to_string_lossy().into_owned(),
+        assign_to_account: Some(1),
+    });
+    let no_default_snap = engine.snapshot();
+    assert!(
+        !no_default_snap.windower_detected,
+        "extra windower_paths alone must not pretend a global default Windower is installed"
+    );
+    assert!(!no_default_snap.accounts[0].windower_hook_available);
+    assert!(no_default_snap.accounts[1].windower_hook_available);
+}
+
+#[test]
+fn attached_windower_path_mismatch_forces_restart_on_folder_switch_and_missing_to_present() {
+    let dir = TestDir::new("windower-path-mismatch");
+    let mut engine = new_seeded_for_test(&dir);
+    let w_a = dir.join("win-a");
+    let w_b = dir.join("win-b");
+    std::fs::create_dir_all(&w_a).unwrap();
+    std::fs::create_dir_all(&w_b).unwrap();
+    let hook_a = w_a.join("Hook.dll");
+    let hook_b = w_b.join("Hook.dll");
+    std::fs::write(&hook_a, b"MZ-A").unwrap();
+    std::fs::write(&hook_b, b"MZ-B").unwrap();
+
+    engine.dispatch(EngineAction::SetWindowerPath(Some(
+        w_a.to_string_lossy().into_owned(),
+    )));
+    engine.dispatch(EngineAction::AddWindowerPath {
+        path: w_b.to_string_lossy().into_owned(),
+        assign_to_account: Some(0),
+    });
+
+    let desired = engine
+        .effective_windower_hook_for(&engine.config.accounts[0])
+        .map(|p| p.to_string_lossy().into_owned());
+    assert_eq!(desired.as_deref(), Some(hook_b.to_string_lossy().as_ref()));
+
+    // Same folder -> no mismatch; switched folder -> mismatch; None -> Some -> mismatch.
+    use crate::engine::launch::windower_hook_path_changed;
+    assert!(!windower_hook_path_changed(
+        Some(&hook_b.to_string_lossy()),
+        desired.as_deref(),
+    ));
+    assert!(windower_hook_path_changed(
+        Some(&hook_a.to_string_lossy()),
+        desired.as_deref(),
+    ));
+    assert!(windower_hook_path_changed(None, desired.as_deref()));
+    assert!(windower_hook_path_changed(Some(&hook_b.to_string_lossy()), None));
+    assert!(!windower_hook_path_changed(None, None));
+}
+
+#[test]
+fn missing_windower_folder_never_reads_or_writes_its_parent() {
+    let dir = TestDir::new("nested-profile");
+    let mut engine = new_seeded_for_test(&dir);
+    let parent = dir.join("Unrelated");
+    let default = dir.join("Global");
+    let original = r#"<settings><profile name="Old"><width>1600</width><height>900</height></profile></settings>"#;
+    for folder in [&parent, &default] {
+        std::fs::create_dir(folder).unwrap();
+        std::fs::write(folder.join("Hook.dll"), b"inert").unwrap();
+        std::fs::write(folder.join("Windower.exe"), b"inert").unwrap();
+        std::fs::write(folder.join("settings.xml"), original).unwrap();
+    }
+    let missing = parent.join("Unplugged").to_string_lossy().into_owned();
+    engine.config.settings.windower_path = Some(default.to_string_lossy().into_owned());
+    engine.config.accounts[0].windower_path = Some(missing.clone());
+    engine.config.accounts[0].windower_profile = Some("Old".into());
+    engine.dispatch(EngineAction::SetAccountResolution {
+        idx: 0,
+        width: 1280,
+        height: 720,
+    });
+    engine.refresh_hook_profiles();
+    engine.refresh_fs_probe_cache();
+    let (_, _, spec) = engine.build_launch_spec(0, true, true).unwrap();
+    engine.dispatch(EngineAction::SyncCrystalDisplayToWindowerProfile { account_idx: 0 });
+    for folder in [&parent, &default] {
+        assert_eq!(
+            std::fs::read_to_string(folder.join("settings.xml")).unwrap(),
+            original
+        );
+    }
+    let snap = engine.snapshot();
+    assert!(!snap.accounts[0].windower_hook_available);
+    assert!(snap.accounts[0].windower_profiles.is_empty());
+    assert_eq!(
+        spec.hook_dll_path.as_deref(),
+        default.join("Hook.dll").to_str()
+    );
+    assert!(!engine.resolved_hook_dirs().contains(&parent));
+
+    engine.config.settings.windower_path = Some(missing);
+    engine.discovered.windower_hook_dll = None;
+    assert!(engine.resolved_hook_dir(HookLayer::Windower4).is_none());
+    assert_ne!(
+        engine.find_windower_exe(),
+        Some(parent.join("Windower.exe"))
+    );
+}
+
+#[test]
+fn windower_folder_stops_at_empty_child_and_accepts_legacy_exe() {
+    use super::super::launch_ops::resolve_hook_dll_path;
+
+    let dir = TestDir::new("empty-profile");
+    let child = dir.join("Child");
+    std::fs::create_dir(&child).unwrap();
+    let dll = dir.join("Hook.dll");
+    std::fs::write(&dll, b"inert").unwrap();
+    assert!(resolve_hook_dll_path(child.to_str(), "Hook.dll").is_none());
+    assert!(resolve_hook_dll_path(dir.join("Wrong.exe").to_str(), "Hook.dll").is_none());
+    let exe = dir.join("WINDOWER.EXE");
+    std::fs::write(&exe, b"inert").unwrap();
+    for path in [&dll, &exe] {
+        assert_eq!(
+            resolve_hook_dll_path(path.to_str(), "Hook.dll").as_ref(),
+            Some(&dll)
+        );
+    }
+    let ashita = dir.join("Ashita.dll");
+    std::fs::write(&ashita, b"inert").unwrap();
+    let cli = dir.join("Ashita-cli.exe");
+    std::fs::write(&cli, b"inert").unwrap();
+    assert_eq!(
+        resolve_hook_dll_path(cli.to_str(), "Ashita.dll"),
+        Some(ashita)
+    );
+    assert!(resolve_hook_dll_path(child.to_str(), "Ashita.dll").is_none());
 }

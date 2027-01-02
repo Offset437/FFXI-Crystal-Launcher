@@ -40,6 +40,50 @@ use std::time::Duration;
     }
 
     #[test]
+    fn repair_reports_registration_failure_once_and_never_as_success() {
+        let install = Installation {
+            id: "retail-eu".into(),
+            name: "Europe".into(),
+            region: Region::Eu,
+            ffxi_dir: String::new(),
+            pol_dir: String::new(),
+            patch_locked: false,
+            wrapper: GraphicsWrapper::default(),
+            wine_prefix: None,
+            proton_path: None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let failure = UpdaterError::Registration("no runner".into());
+        let result = finish_polp_job(&install, true, &tx, true, Err(failure));
+        assert!(matches!(result, Err(UpdaterError::Registration(_))));
+        let done = rx.try_recv().unwrap();
+        assert!(done.failed && !done.active && !done.succeeded);
+        assert_eq!(done.step, "Repair failed");
+        assert_eq!(
+            done.summary.as_deref(),
+            Some("Files verified, but registration failed: no runner")
+        );
+        assert!(rx.try_recv().is_err());
+
+        let interrupted = || UpdaterError::Io(std::io::ErrorKind::Interrupted.into());
+        let res = finish_polp_job(&install, true, &tx, true, Err(interrupted()));
+        assert!(matches!(res, Err(UpdaterError::Cancelled)));
+        let done = rx.try_recv().unwrap();
+        assert!(!done.active && !done.failed && !done.succeeded);
+        assert_eq!(done.summary.as_deref(), Some("Repair cancelled"));
+        let res = finish_polp_job(&install, true, &tx, false, Err(interrupted()));
+        assert!(matches!(res, Err(UpdaterError::Io(_))));
+        assert!(rx.try_recv().unwrap().failed);
+
+        let mut locked = install;
+        locked.patch_locked = true;
+        let res = run_retail_polp_repair(&locked, Arc::new(AtomicBool::new(false)), tx);
+        assert!(matches!(res, Err(UpdaterError::PatchLocked(_))));
+        assert!(rx.try_recv().unwrap().failed);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn pol_version_ordering_and_pol_host_validation_match_spec() {
         assert!(is_version_up_to_date("30261102_0", "30261102_0"));
         assert!(is_version_up_to_date("30261102_1", "30261102_0"));

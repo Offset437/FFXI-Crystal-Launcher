@@ -1,3 +1,4 @@
+use crate::sanitize::display_windower_dir_path;
 use crate::theme::SkylineTheme;
 use crate::widgets::{
     action_btn, bold_txt, card, card_heading, hairline, hbetween, hstack, icon, job_progress_box,
@@ -230,12 +231,65 @@ pub(crate) fn render_launch_tools_card(
                     snap.settings.windower_path.is_some(),
                     theme,
                     cx.listener(|_, _, _, cx| {
-                        spawn_path_picker(true, true, t("Select Windower 4 folder or Hook.dll"), cx, |app, p, cx| {
+                        spawn_path_picker(false, true, t("Select Windower 4 folder"), cx, |app, p, cx| {
                             app.dispatch(EngineAction::SetWindowerPath(Some(p.to_string_lossy().into_owned())), cx);
                         });
                     }),
                     cx.listener(|this, _, _, cx| this.dispatch(EngineAction::SetWindowerPath(None), cx)),
                 ))
+                .child(
+                    vstack(6.0)
+                        .child(
+                            hbetween(8.0)
+                                .child(bold_txt(11.5, theme.ink2, t("Additional Windower folders")))
+                                .child(action_btn(
+                                    "sys-windower-add-path",
+                                    t("Add folder…"),
+                                    false,
+                                    theme,
+                                    cx.listener(|_, _, _, cx| {
+                                        spawn_path_picker(
+                                            false,
+                                            true,
+                                            t("Select Windower 4 folder"),
+                                            cx,
+                                            |app, p, cx| {
+                                                app.dispatch(
+                                                    EngineAction::AddWindowerPath {
+                                                        path: p.to_string_lossy().into_owned(),
+                                                        assign_to_account: None,
+                                                    },
+                                                    cx,
+                                                );
+                                            },
+                                        );
+                                    }),
+                                )),
+                        )
+                        .when(!snap.settings.windower_paths.is_empty(), |list| {
+                            list.children(snap.settings.windower_paths.iter().enumerate().map(|(i, path)| {
+                                hbetween(8.0)
+                                    .id(SharedString::from(format!("sys-windower-saved-path-{i}")))
+                                    .child(
+                                        mono_txt(11.0, theme.sub, display_windower_dir_path(path, privacy_mode))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis(),
+                                    )
+                                    .child(action_btn(
+                                        SharedString::from(format!("sys-windower-remove-path-{i}")),
+                                        t("Remove"),
+                                        false,
+                                        theme,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.dispatch(EngineAction::RemoveWindowerPath(i), cx);
+                                        }),
+                                    ))
+                            }))
+                        }),
+                )
                 .child(render_tool_path_row(
                     "sys-ashita-path",
                     t("Ashita v4 path"),
@@ -243,7 +297,7 @@ pub(crate) fn render_launch_tools_card(
                     snap.settings.ashita_path.is_some(),
                     theme,
                     cx.listener(|_, _, _, cx| {
-                        spawn_path_picker(true, true, t("Select Ashita v4 folder or Ashita.dll"), cx, |app, p, cx| {
+                        spawn_path_picker(false, true, t("Select Ashita v4 folder"), cx, |app, p, cx| {
                             app.dispatch(EngineAction::SetAshitaPath(Some(p.to_string_lossy().into_owned())), cx);
                         });
                     }),
@@ -476,6 +530,15 @@ fn render_hook_update_strip(
             t("Checking…").to_string(),
             theme.ice,
             t("Querying official release manifest…").to_string(),
+            None,
+            "",
+            false,
+            false,
+        ),
+        HookUpdateState::ReviewAddons => (
+            t("Check addons").to_string(),
+            theme.warn,
+            t("Some addon files are missing or unverified. See Logs for details.").to_string(),
             None,
             "",
             false,

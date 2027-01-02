@@ -46,7 +46,8 @@ pub use config::{
 pub use discord::DiscordStatus;
 pub use game_settings::GameSettingsBackup;
 pub use graphics::{
-    DgVoodooProgress, XIrisAddonStatus, XIrisInstallOutcome, XIrisReleaseInfo, XIrisUpdateState,
+    DgVoodooProgress, ReShadeFiles, ReShadePreset, ReShadeState, XIrisAddonStatus, XIrisInstallOutcome, XIrisReShadeState,
+    XIrisReleaseInfo, XIrisUpdateState,
     RESHADE_OFFICIAL_URL, XIRIS_OFFICIAL_URL, XIRIS_RELEASES_URL,
 };
 pub use hook_manager::{
@@ -106,5 +107,5 @@ pub use tool_updates::{AshitaUpdatePlan, HookUpdateState, WindowerUpdatePlan};
 pub use updater::{InstallUpdateStatus, UpdateJobProgress};
 pub use vault::{
     generate_totp, normalize_totp_secret, preview_totp, preview_totp_at, AccountCredentials,
-    CredentialVault,
+    CredentialStatus, CredentialVault,
 };

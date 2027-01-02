@@ -10,7 +10,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "../ipc/src/build_info.rs"]
+mod build_info;
+
 fn main() {
+    println!("cargo:rerun-if-changed=../ipc/src/build_info.rs");
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
 
@@ -26,9 +30,10 @@ fn main() {
     }
 
     let rc_file = out_dir.join("crystal.rc");
-    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.3.0".into());
-    let (v_maj, v_min, v_pat) = parse_semver_triplet(&pkg_ver);
-    let ver_quad = format!("{v_maj}.{v_min}.{v_pat}.0");
+    let (v_maj, v_min, v_pat, revision) = build_info::file_version();
+    let ver_quad = format!("{v_maj}.{v_min}.{v_pat}.{revision}");
+    let product = build_info::label();
+    let flags = if revision == 0 { 0 } else { 2 }; // VS_FF_PRERELEASE
     let mut rc_contents = String::new();
     if ico.exists() {
         let ico_escaped = ico.to_string_lossy().replace('\\', "\\\\");
@@ -36,10 +41,10 @@ fn main() {
     }
     rc_contents.push_str(&format!(
         "1 VERSIONINFO\n\
-FILEVERSION {v_maj},{v_min},{v_pat},0\n\
-PRODUCTVERSION {v_maj},{v_min},{v_pat},0\n\
+FILEVERSION {v_maj},{v_min},{v_pat},{revision}\n\
+PRODUCTVERSION {v_maj},{v_min},{v_pat},{revision}\n\
 FILEFLAGSMASK 0x3fL\n\
-FILEFLAGS 0x0L\n\
+FILEFLAGS {flags}L\n\
 FILEOS 0x40004L\n\
 FILETYPE 0x1L\n\
 FILESUBTYPE 0x0L\n\
@@ -54,7 +59,7 @@ BEGIN\n\
             VALUE \"InternalName\", \"crystal.exe\\0\"\n\
             VALUE \"OriginalFilename\", \"Crystal-Launcher.exe\\0\"\n\
             VALUE \"ProductName\", \"Crystal Launcher\\0\"\n\
-            VALUE \"ProductVersion\", \"{ver_quad}\\0\"\n\
+            VALUE \"ProductVersion\", \"{product}\\0\"\n\
         END\n\
     END\n\
     BLOCK \"VarFileInfo\"\n\
@@ -288,16 +293,6 @@ fn compile_linux_glibc_math_compat(out_dir: &Path) {
         }
         println!("cargo:rustc-link-arg=-lm");
     }
-}
-
-fn parse_semver_triplet(ver: &str) -> (u16, u16, u16) {
-    let core = ver.split(['-', '+']).next().unwrap_or(ver);
-    let mut parts = core.split('.').map(|s| s.parse::<u16>().unwrap_or(0));
-    (
-        parts.next().unwrap_or(1),
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-    )
 }
 
 fn run_windres(

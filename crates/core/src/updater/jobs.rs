@@ -543,22 +543,22 @@ fn run_retail_polp_job(
     cancel: Arc<AtomicBool>,
     progress_tx: Sender<UpdateJobProgress>,
 ) -> Result<InstallUpdateStatus, UpdaterError> {
-    if install.patch_locked {
-        return Err(UpdaterError::PatchLocked(install.name.clone()));
-    }
-    if !Path::new(&install.ffxi_dir).is_dir() {
-        return Err(UpdaterError::MissingDir(install.ffxi_dir.clone()));
-    }
-    if !Path::new(&install.pol_dir).is_dir() {
-        return Err(UpdaterError::MissingDir(install.pol_dir.clone()));
-    }
-
-    let _locks = lock_product_roots(install)?;
-    let _ = sync_viewer_boot_copies(Path::new(&install.pol_dir));
-    let pol_prod = PolpProduct::viewer(install);
-    let ffxi_prod = PolpProduct::ffxi(install);
-
     let result = (|| -> Result<(String, usize, String, usize), UpdaterError> {
+        if install.patch_locked {
+            return Err(UpdaterError::PatchLocked(install.name.clone()));
+        }
+        if !Path::new(&install.ffxi_dir).is_dir() {
+            return Err(UpdaterError::MissingDir(install.ffxi_dir.clone()));
+        }
+        if !Path::new(&install.pol_dir).is_dir() {
+            return Err(UpdaterError::MissingDir(install.pol_dir.clone()));
+        }
+
+        let _locks = lock_product_roots(install)?;
+        let _ = sync_viewer_boot_copies(Path::new(&install.pol_dir));
+        let pol_prod = PolpProduct::viewer(install);
+        let ffxi_prod = PolpProduct::ffxi(install);
+
         let pol_emit = ProgressEmitter {
             tx: &progress_tx,
             install,
@@ -577,11 +577,31 @@ fn run_retail_polp_job(
         if force_verify {
             // Repair mode also verifies/restores 32-bit HKLM/COM/TypeLib/DirectPlay/DX9 entries
             // without overwriting existing user display settings.
-            let _ = crate::installer::repair_installation_registration(install);
+            if cancel.load(Ordering::Acquire) {
+                return Err(UpdaterError::Cancelled);
+            }
+            ffxi_emit.send_phase("Repairing PlayOnline and FFXI registration…".into(), 0.99);
+            if let Err(error) = crate::installer::repair_installation_registration(install) {
+                let reason = match error {
+                    crate::installer::InstallerError::Setup(message) => message,
+                    other => other.to_string(),
+                };
+                return Err(UpdaterError::Registration(reason));
+            }
         }
         Ok((pol_ver, pol_files, ffxi_ver, ffxi_files))
     })();
 
+    finish_polp_job(install, force_verify, &progress_tx, cancel.load(Ordering::Acquire), result)
+}
+
+pub(super) fn finish_polp_job(
+    install: &Installation,
+    force_verify: bool,
+    progress_tx: &Sender<UpdateJobProgress>,
+    cancel_requested: bool,
+    result: Result<(String, usize, String, usize), UpdaterError>,
+) -> Result<InstallUpdateStatus, UpdaterError> {
     match result {
         Ok((pol_ver, pol_files, ffxi_ver, ffxi_files)) => {
             let total_patched = pol_files + ffxi_files;
@@ -593,7 +613,7 @@ fn run_retail_polp_job(
             let mut done = UpdateJobProgress::terminal(
                 install.id.clone(),
                 install.name.clone(),
-                "Update complete",
+                if force_verify { "Repair complete" } else { "Update complete" },
                 true,
                 100,
                 Some(summary),
@@ -605,10 +625,19 @@ fn run_retail_polp_job(
             Ok(InstallUpdateStatus::UpToDate { pol_ver, ffxi_ver })
         }
         Err(err) => {
-            let step = if matches!(err, UpdaterError::Cancelled) {
-                "Update cancelled"
-            } else {
-                "Update failed"
+            // A cancelled manifest decoder reports Interrupted through std::io.
+            // Do not discard unrelated I/O or registration failures on a late click.
+            let err = match err {
+                UpdaterError::Io(e) if cancel_requested && e.kind() == std::io::ErrorKind::Interrupted => {
+                    UpdaterError::Cancelled
+                }
+                other => other,
+            };
+            let (step, summary) = match (&err, force_verify) {
+                (UpdaterError::Cancelled, true) => ("Repair cancelled", "Repair cancelled".into()),
+                (UpdaterError::Cancelled, false) => ("Update cancelled", "Update cancelled".into()),
+                (_, true) => ("Repair failed", err.to_string()),
+                (_, false) => ("Update failed", err.to_string()),
             };
             let _ = progress_tx.send(UpdateJobProgress::terminal(
                 install.id.clone(),
@@ -616,7 +645,7 @@ fn run_retail_polp_job(
                 step,
                 false,
                 0,
-                Some(err.to_string()),
+                Some(summary),
             ));
             Err(err)
         }

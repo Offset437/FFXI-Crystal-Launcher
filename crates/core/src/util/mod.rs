@@ -2,6 +2,7 @@
 //! atomic file writes, symlink-safe tree copy/merge, RAII scratch dirs, Win32 UAC & Authenticode,
 //! PE32 inspection, system tool discovery, and ZIP Central Directory safety pre-scanning.
 
+pub(crate) mod addons;
 mod fs;
 #[cfg(test)]
 mod tests;
@@ -14,14 +15,19 @@ pub use crystal_ipc::{ct_eq, decode_hex, hex_lower, hex_nibble, Sha1, Sha256};
 pub use fs::{write_atomic, write_private_atomic};
 #[cfg(test)]
 pub(crate) use fs::TestDir;
+#[cfg(test)]
+pub(crate) use tests::{build_test_zip, synthetic_pe32_with_exports};
 pub(crate) use fs::{
-    canonicalize_with_tail, canonicalize_with_tail_no_symlink, copy_file_atomic_retry,
-    copy_tree_with, create_dirs_confined, find_case_insensitive_entry, is_dir_writable,
-    is_real_dir, is_real_file, join_case_insensitive, probe_dir_writable,
+    ProfileRevision, ScratchDir, TreeCopyAction, TreeCopyOpts, canonicalize_with_tail,
+    canonicalize_with_tail_no_symlink, case_conflict, copy_tree_with,
+    create_dirs_confined, find_case_insensitive_entry, is_dir_writable, is_real_dir, is_real_file,
+    join_case_insensitive, move_new_file, probe_dir_writable, publish_new_file,
     reject_ancestor_symlinks, reject_if_symlink, reject_symlink_ancestors_in_root,
-    reject_symlinks_in_tree, rename_with_retry, split_safe_rel_path, write_all_at, ScratchDir,
-    TreeCopyAction, TreeCopyOpts,
+    reject_symlinks_in_tree, rename_with_retry, replace_verified, split_safe_rel_path,
+    write_all_at, write_profile_atomic,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use fs::check_profile_write;
 #[cfg(any(windows, test))]
 pub(crate) use tools_pe::quote_win32_arg;
 #[cfg(windows)]

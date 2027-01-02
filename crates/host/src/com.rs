@@ -9,9 +9,11 @@ use crate::d3d8::GfxRuntimeState;
 use crate::input::LatchedPadFilter;
 use crate::private::PrivateLaunchPlan;
 use crate::regvirt::init_virtual_registry;
+#[cfg(test)]
+use crystal_ipc::EcoMode;
 use crystal_ipc::{
-    EcoMode, GraphicsWrapper, HookLayer, LaunchSpec, LogLevel, ParkSpec, Region, RuntimeStage,
-    ServerTarget, VirtualGameConfig,
+    GraphicsWrapper, HookLayer, LaunchSpec, LogLevel, ParkSpec, Region, RuntimeStage, ServerTarget,
+    VirtualGameConfig,
 };
 use std::path::Path;
 #[cfg(any(test, all(windows, target_arch = "x86")))]
@@ -261,7 +263,7 @@ pub fn set_block_unfocused_pad(enabled: bool) {
 /// Return `true` when this host process is focused for controller input filtering:
 /// - On native Windows (`!is_running_under_wine()`), checks live OS foreground process ownership
 ///   (`GetForegroundWindow()` + `GetWindowThreadProcessId == GetCurrentProcessId()`), eliminating
-///   1600 ms `summon_grace` bleed and D3D8 frame-poll lag.
+///   summon-grace bleed and D3D8 frame-poll lag.
 /// - Under Wine/Wayland, retains `ctx.gfx.eco.is_focused()`.
 #[cfg(all(windows, target_arch = "x86"))]
 pub(crate) fn is_pad_input_focused(ctx: &HostHookContext) -> bool {
@@ -302,9 +304,8 @@ where
 {
     let region = spec_region(spec);
     let is_xiris = spec.wrapper == GraphicsWrapper::XIris;
-    gfx.set_passthrough_only(is_xiris);
-    let effective_eco = if is_xiris { EcoMode::Full } else { spec.eco };
-    gfx.eco.set_mode(effective_eco);
+    gfx.set_xiris_renderer(is_xiris);
+    gfx.eco.set_mode(spec.eco);
     gfx.eco.set_policy(spec.eco_policy);
     gfx.eco.set_mute_in_background(spec.mute_in_background);
     gfx.eco.set_prevent_idle_priority(spec.prevent_idle_priority);
@@ -315,7 +316,12 @@ where
     // Minidumps stay disarmed during PlayOnline login and are armed strictly after auth finishes
     // and credentials have been dropped/zeroized (see `com_session::run_session_loop`).
     gfx.set_desired_window_pos(spec.virtual_config.window_pos);
-    gfx.set_desired_window_size(spec.virtual_config.window_size);
+    // The saved dimensions remain available as a fallback to the MMF builder. A second
+    // post-map resize to that saved size would stretch the selected Windower profile.
+    let profile_size = spec.hook == HookLayer::Windower4
+        && spec.hook_dll_path.is_some()
+        && spec.virtual_config.windower_profile_size;
+    gfx.set_desired_window_size(spec.virtual_config.window_size.filter(|_| !profile_size));
     let effective_keep_signed_in = spec.keep_signed_in && !spec.target.is_private();
     keep_signed_in.store(effective_keep_signed_in, Ordering::Release);
     crate::crash::set_keep_signed_in_hint(effective_keep_signed_in);
@@ -336,14 +342,13 @@ where
         LogLevel::Info,
         "host",
         format!(
-            "Launching '{}' ({}, {}, wrapper={}, {:?}, pool={}, low_va={}, fps={}, af={}, uw={}, zdsp={}, dumps={}, start_now={}, keep_signed_in={}, skip_pad_enum={})",
+            "Launching '{}' ({}, {}, wrapper={}, {:?}, pool={}, fps={}, af={}, uw={}, zdsp={}, dumps={}, start_now={}, keep_signed_in={}, skip_pad_enum={})",
             spec.display_name,
             spec.target.short_name(),
             spec.hook.label(),
             spec.wrapper.label(),
-            effective_eco,
+            spec.eco,
             spec.asset_pool.short_label(),
-            spec.low_va_compat,
             spec.native_fps.short_label(),
             spec.anisotropic_filtering.label(),
             spec.ultrawide_aspect,
@@ -354,11 +359,11 @@ where
             skip_pad_enum,
         ),
     );
-    if is_xiris && spec.eco != EcoMode::Full {
+    if is_xiris {
         emit_log(
             LogLevel::Info,
             "d3d8",
-            "XIris active: running D3D8 hooks in passthrough mode (Eco draw-skipping disabled)"
+            "XIris D3D12 active: delegating AF, ultrawide, and native FPS divisor to XIris (Eco / 0-GPU / Ghost active)"
                 .into(),
         );
     }
@@ -683,14 +688,13 @@ mod tests {
             display_name: "Tester".into(),
             target: ServerTarget::Retail { region: Region::Us },
             hook: HookLayer::Windower4,
-            hook_dll_path: None,
+            hook_dll_path: Some("Hook.dll".into()),
             windower_profile: None,
             ashita_ini: None,
             wrapper: GraphicsWrapper::Native,
             eco: EcoMode::Full,
             eco_policy: Default::default(),
             asset_pool: Default::default(),
-            low_va_compat: false,
             native_fps: Default::default(),
             anisotropic_filtering: Default::default(),
             ultrawide_aspect: false,
@@ -703,7 +707,11 @@ mod tests {
             mute_in_background: false,
             start_game_immediately: true,
             keep_signed_in: true,
-            virtual_config: VirtualGameConfig::default(),
+            virtual_config: VirtualGameConfig {
+                window_size: Some((1532, 854)),
+                windower_profile_size: true,
+                ..Default::default()
+            },
             retail_auth: None,
             private_session: None,
         };
@@ -715,6 +723,7 @@ mod tests {
             &mut |_, _, _| {},
         );
         assert!(windower_attached);
+        assert_eq!(gfx.desired_window_size(), None, "do not stretch the profile after launch");
 
         // Switching to Vanilla on a Keep-Signed-In relaunch must keep `windower_attached == true`
         // because `Hook.dll` stays mapped in the process until exit.
@@ -730,6 +739,7 @@ mod tests {
             &mut |_, _, _| {},
         );
         assert!(windower_attached);
+        assert_eq!(gfx.desired_window_size(), Some((1532, 854)));
         assert!(
             !crate::crash::is_minidumps_enabled(),
             "apply_spec_runtime must keep crash minidumps disarmed until PlayOnline login completes"

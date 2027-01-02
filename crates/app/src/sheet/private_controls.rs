@@ -1,5 +1,5 @@
 use super::controls::{focus_field, input_field, render_totp_section, SheetInput};
-use super::draft::{commit_lsb_identity_if_needed, AccountSheetDraft, SheetField};
+use super::draft::{commit_lsb_identity_if_needed, AccountSheetDraft, LoginHints, SheetField};
 use crate::theme::SkylineTheme;
 use crate::widgets::{
     action_btn, alert_banner, bold_txt, hbetween, hstack, icon, labeled_checkbox, mono_txt,
@@ -35,14 +35,20 @@ pub(super) fn format_tofu_fingerprint(fp: &str) -> Option<String> {
 pub(super) fn resolve_lsb_op_for_account<'a>(
     status: Option<&'a LsbOpStatus>,
     account_id: &str,
-) -> Option<&'a LsbOpStatus> {
-    status.filter(|s| !account_id.is_empty() && s.account_id == account_id)
+) -> (Option<&'a LsbOpStatus>, bool) {
+    // Only the owner can see a result. All accounts share the same worker slot.
+    let busy = status.is_some_and(|s| s.busy);
+    (
+        status.filter(|s| !account_id.is_empty() && s.account_id == account_id),
+        busy,
+    )
 }
 
 pub(super) fn render_private_server_controls(
     acc: &AccountView,
     snap: &AppSnapshot,
     draft: &AccountSheetDraft,
+    hints: &LoginHints,
     theme: SkylineTheme,
     cx: &mut Context<CrystalApp>,
 ) -> Div {
@@ -51,8 +57,7 @@ pub(super) fn render_private_server_controls(
     let tls_on = draft.effective_tls();
     let hairpin_on = draft.hairpin;
     let tofu_fp = acc.lsb_cert_fingerprint.as_deref().and_then(format_tofu_fingerprint);
-    let op_status = resolve_lsb_op_for_account(snap.lsb_op_status.as_ref(), &acc.id);
-    let op_busy = op_status.is_some_and(|s| s.busy);
+    let (op_status, op_busy) = resolve_lsb_op_for_account(snap.lsb_op_status.as_ref(), &acc.id);
     let host_placeholder = if draft.opened_in_privacy
         && matches!(
             draft.orig_target,
@@ -139,7 +144,7 @@ pub(super) fn render_private_server_controls(
                     }),
             )
         })
-        .child(
+        .when(!preserving_bootloader, |col| col.child(
             div()
                 .flex()
                 .gap(px(10.0))
@@ -147,7 +152,7 @@ pub(super) fn render_private_server_controls(
                     SheetInput {
                         id: "field-user",
                         label: t("Username"),
-                        placeholder: if acc.has_saved_credentials { t("Saved in vault") } else { t("Server username") },
+                        placeholder: t(hints.username),
                         value: &draft.username,
                         secret: privacy_on,
                         focused: draft.active_field == Some(SheetField::Username),
@@ -159,7 +164,7 @@ pub(super) fn render_private_server_controls(
                     SheetInput {
                         id: "field-pass",
                         label: t("Password"),
-                        placeholder: if acc.has_saved_credentials { "••••••••••••" } else { t("Password") },
+                        placeholder: t(hints.password),
                         value: &draft.password,
                         secret: true,
                         focused: draft.active_field == Some(SheetField::Password),
@@ -167,7 +172,7 @@ pub(super) fn render_private_server_controls(
                     theme,
                     focus_field(SheetField::Password, cx),
                 ))),
-        )
+        ))
         .when(!preserving_bootloader, |col| {
             col.child(render_totp_section(
                 acc,
@@ -178,7 +183,7 @@ pub(super) fn render_private_server_controls(
                 theme,
                 cx,
             ))
-            .child(render_lsb_account_tools(snap, draft, op_status, theme, cx))
+            .child(render_lsb_account_tools(snap, draft, op_status, op_busy, theme, cx))
         })
 }
 
@@ -186,10 +191,10 @@ fn render_lsb_account_tools(
     snap: &AppSnapshot,
     draft: &AccountSheetDraft,
     op_status: Option<&LsbOpStatus>,
+    op_busy: bool,
     theme: SkylineTheme,
     cx: &mut Context<CrystalApp>,
 ) -> Div {
-    let op_busy = op_status.is_some_and(|s| s.busy);
     let change_pw_open = draft.lsb_change_pw_open;
     let can_confirm_pw = !op_busy && !draft.lsb_new_password.trim().is_empty();
     vstack(8.0)
@@ -250,19 +255,28 @@ fn render_lsb_account_tools(
                         if op_busy {
                             return;
                         }
-                        let Some((username, current_password, new_password)) = this.sheet_draft.take_lsb_password_change() else {
+                        if !super::draft::is_input(&this.sheet_draft.lsb_new_password) {
                             this.clear_transient_inputs();
                             this.sheet_draft.active_field = Some(SheetField::LsbNewPassword);
                             cx.notify();
                             return;
-                        };
-                        if let Some(account_id) = commit_lsb_identity_if_needed(this, cx) {
+                        }
+                        if let Some(account_id) = commit_lsb_identity_if_needed(this, cx)
+                            && let Some((username, current_password, new_password)) = this.sheet_draft.take_lsb_password_change()
+                        {
                             this.dispatch(EngineAction::ChangeLsbPassword { account_id, username, current_password, new_password }, cx);
                         } else {
                             cx.notify();
                         }
                     }))),
             )
+        })
+        .when(op_busy && op_status.is_none(), |box_el| {
+            box_el.child(alert_banner(
+                theme.ice,
+                "icons/refresh.svg",
+                t("Wait for the other account action to finish, then try again."),
+            ))
         })
         .when_some(op_status, |box_el, st| {
             let (tone, ico) = if st.busy {

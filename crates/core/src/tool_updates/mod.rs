@@ -1,8 +1,8 @@
 //! Native HTTPS update checking and parallel updating for Windower 4 and Ashita v4.
 //!
-//! - **Windower 4:** Checks `files.windower.net/4/live/manifest.xml` (`Hook.dll`, `Windower.exe`,
+//! - **Windower 4:** Checks `files.windower.net/4/stable/manifest.xml` (`Hook.dll`, `Windower.exe`,
 //!   installed/required plugins via PE `VS_FIXEDFILEINFO`), `files.windower.net/res/manifest.xml`
-//!   (`res/*.lua`), and `Windower/Lua` `live` (`addons/libs/*` + already-installed addons, strictly
+//!   (`res/*.lua`), and `Windower/Lua` `stable` (`addons/libs/*` + already-installed addons, strictly
 //!   preserving `data/`, `settings.xml`, and third-party addons). Runs natively on Windows and
 //!   Linux without launching `Windower.exe` or requiring `.NET 4.8`.
 //! - **Ashita v4:** Checks `AshitaXI/Ashita-v4beta` (`main` commit + Git blob SHA-1 verification
@@ -29,12 +29,12 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub(crate) const WINDOWER_MANIFEST_URL: &str = "https://files.windower.net/4/live/manifest.xml";
-pub(crate) const WINDOWER_FILES_BASE: &str = "https://files.windower.net/4/live";
+pub(crate) const WINDOWER_MANIFEST_URL: &str = "https://files.windower.net/4/stable/manifest.xml";
+pub(crate) const WINDOWER_FILES_BASE: &str = "https://files.windower.net/4/stable";
 pub(super) const WINDOWER_RES_MANIFEST_URL: &str = "https://files.windower.net/res/manifest.xml";
 pub(super) const WINDOWER_RES_LUA_BASE: &str = "https://files.windower.net/res/lua";
-pub(super) const WINDOWER_LUA_COMMIT_API: &str = "https://api.github.com/repos/Windower/Lua/commits/live";
-pub(crate) const WINDOWER_LUA_ARCHIVE_URL: &str = "https://github.com/Windower/Lua/archive/refs/heads/live.zip";
+pub(super) const WINDOWER_LUA_COMMIT_API: &str = "https://api.github.com/repos/Windower/Lua/commits/stable";
+pub(super) const WINDOWER_LUA_ARCHIVE_URL: &str = "https://github.com/Windower/Lua/archive/refs/heads/stable.zip";
 
 pub(super) const ASHITA_COMMIT_API: &str = "https://api.github.com/repos/AshitaXI/Ashita-v4beta/commits/main";
 pub(super) const ASHITA_TREE_API: &str =
@@ -54,6 +54,7 @@ pub enum HookUpdateState {
     UpToDate {
         version_label: String,
     },
+    ReviewAddons,
     Available {
         summary: String,
         badge: String,
@@ -91,6 +92,9 @@ pub(super) struct WindowerStamp {
     lua_commit_sha: String,
     #[serde(default)]
     lua_tree_sha: String,
+    /// Display only. These addon names were skipped during the last automatic Lua merge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) protected_addons: Vec<String>,
 }
 
 impl WindowerStamp {
@@ -108,6 +112,7 @@ impl WindowerStamp {
             },
             lua_commit_sha: pick(&plan.lua_commit_sha, prev.lua_commit_sha),
             lua_tree_sha: pick(&plan.lua_tree_sha, prev.lua_tree_sha),
+            protected_addons: prev.protected_addons,
         }
     }
 }
@@ -154,6 +159,7 @@ pub struct WindowerUpdatePlan {
     pub res_last_modified: String,
     pub res_items_size: u64,
     pub update_lua_addons: bool,
+    pub library_note: Option<String>,
     pub lua_commit_sha: String,
     pub lua_tree_sha: String,
     pub raw_manifest_xml: String,

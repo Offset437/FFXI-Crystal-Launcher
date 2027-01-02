@@ -4,6 +4,59 @@ use super::super::totp_pacing::{
 use super::super::types::{AccountLamp, DeferredTotpLaunch, TotpClaim};
 use super::*;
 
+#[test]
+fn queued_login_cancels_deferred_play_for_only_the_changed_account() {
+    let dir = TestDir::new("queued-play-edit");
+    let mut engine = new_seeded_for_test(&dir);
+    for acc in &engine.config.accounts[..2] {
+        engine.deferred_totp_launches.push(DeferredTotpLaunch {
+            account_id: acc.id.clone(),
+            due: Instant::now() + Duration::from_secs(20),
+            start_game: true,
+            auto_presign: false,
+        });
+        engine.sessions.entry(acc.id.clone()).or_default().lamp = AccountLamp::Working;
+    }
+    engine.save_account_credentials(0, make_creds("edited", "changed", "viewer", None));
+    assert_eq!(engine.deferred_totp_launches.len(), 1);
+    assert_eq!(
+        engine.deferred_totp_launches[0].account_id,
+        engine.config.accounts[1].id
+    );
+    assert_eq!(
+        engine.sessions[&engine.config.accounts[0].id].lamp,
+        AccountLamp::Ready
+    );
+    assert_eq!(
+        engine.sessions[&engine.config.accounts[1].id].lamp,
+        AccountLamp::Working
+    );
+}
+
+#[test]
+fn queued_login_retires_a_waiting_host_before_reusing_a_changed_login() {
+    let dir = TestDir::new("waiting-play-edit");
+    let mut engine = new_seeded_for_test(&dir);
+    let id = engine.config.accounts[0].id.clone();
+    let (rx, host) = super::b5_fixes::attach_mock_host(&engine, &id, 0x76, 1);
+    let session = engine.sessions.entry(id.clone()).or_default();
+    session.lamp = AccountLamp::Working;
+    session.waiting_sqex_auth = true;
+    session.deferred_sqex_otp_bucket_key = Some("test".into());
+    engine
+        .pending_deferred_sqex_auth
+        .push((id.clone(), Instant::now()));
+    engine.save_account_credentials(0, make_creds("edited", "updated", "viewer", None));
+    assert!(engine.pending_deferred_sqex_auth.is_empty());
+    assert!(!engine.sessions[&id].waiting_sqex_auth);
+    assert!(engine.sessions[&id].deferred_sqex_otp_bucket_key.is_none());
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        HostCommand::SignOut
+    );
+    host.join().unwrap();
+}
+
 fn seed_six_shared_otp_accounts(engine: &mut Engine, differing_se_ids: bool, secret: &str) {
     engine.config.accounts.clear();
     let inst_id = engine.config.installations[0].id.clone();
@@ -28,6 +81,7 @@ fn seed_six_shared_otp_accounts(engine: &mut Engine, differing_se_ids: bool, sec
             mute_in_background: false,
             virtual_config: VirtualGameConfig::default(),
             windower_profile: None,
+            windower_path: None,
             ashita_ini: None,
             portrait: None,
             asset_pool: None,
@@ -380,6 +434,13 @@ fn boundary_arrival_stale_events_double_slot_wake_and_auto_presign_toggle() {
     let _ = tx2_done.send(());
     mock1.join().unwrap();
     mock2.join().unwrap();
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < drain_deadline
+        && (engine.supervisor.has_host("box-1") || engine.supervisor.has_host("box-2"))
+    {
+        let _ = engine.poll_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     // 2. Stale ReadyForSqexAuth / NeedOtp arriving AFTER SignOutOne MUST NOT resurrect or burn OTP.
     let listener_stale = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

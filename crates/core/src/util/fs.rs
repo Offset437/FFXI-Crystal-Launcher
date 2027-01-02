@@ -55,15 +55,83 @@ pub(crate) fn reject_symlinks_in_tree(root: &Path) -> io::Result<()> {
 
 /// Atomically write `bytes` to `path` using a sibling temp file + `sync_all` + `rename_with_retry`.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_atomic_inner(path, bytes, false)
+    write_atomic_inner(path, bytes, false, rename_with_retry)
 }
 
 /// Atomically write `bytes` to `path` with private `0600` permissions from creation (zero chmod race).
 pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_atomic_inner(path, bytes, true)
+    write_atomic_inner(path, bytes, true, rename_with_retry)
 }
 
-fn write_atomic_inner(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
+// A profile is player data. Never remove its read-only flag or replace a link.
+pub(crate) fn check_profile_write(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !meta.permissions().readonly() => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "The saved file is read-only, linked or not a regular file.",
+        )),
+    }
+}
+
+pub(crate) fn write_profile_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_inner(path, bytes, true, |from, to| {
+        rename_after_check(from, to, || check_profile_write(to))
+    })
+}
+
+/// An open launcher must not undo a restored backup or a different launcher's save.
+/// Track the original bytes, including formatting, without keeping another plaintext copy.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ProfileRevision(Option<([u8; 32], u64)>);
+
+impl ProfileRevision {
+    pub(crate) fn read(bytes: &[u8]) -> Self {
+        let mut hash = super::Sha256::new();
+        hash.update(bytes);
+        Self(Some((hash.finalize(), bytes.len() as u64)))
+    }
+
+    pub(crate) fn check(&self, path: &Path) -> io::Result<()> {
+        let current = match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.0.is_none(),
+            Err(e) => return Err(e),
+            Ok(meta) => match self.0 {
+                Some((hash, size)) if meta.is_file() && meta.len() == size => {
+                    super::sha256_file_bounded(path, Some(size))? == (hash, size)
+                }
+                _ => false,
+            },
+        };
+        if current {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "The file changed outside Crystal. Reopen Crystal before saving.",
+            ))
+        }
+    }
+
+    pub(crate) fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        write_atomic_inner(path, bytes, true, |from, to| {
+            rename_after_check(from, to, || {
+                check_profile_write(to)?;
+                self.check(to)
+            })
+        })?;
+        *self = Self::read(bytes);
+        Ok(())
+    }
+}
+
+fn write_atomic_inner(
+    path: &Path,
+    bytes: &[u8],
+    private: bool,
+    commit: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -98,11 +166,120 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], private: bool) -> io::Result<()
         return Err(err);
     }
 
-    if let Err(err) = rename_with_retry(&tmp, path) {
+    if let Err(err) = commit(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
     Ok(())
+}
+
+/// Publish a staged file without overwriting a file that appeared after preflight.
+/// The caller owns the source and must discard it without further writes. A hard link
+/// publishes complete bytes atomically, with exclusive creation for FAT and some shares.
+pub(crate) fn publish_new_file(source: &Path, target: &Path) -> io::Result<()> {
+    let Some((parent, name)) = target.parent().zip(target.file_name()) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected a target file"));
+    };
+    reject_if_symlink(source)?;
+    reject_if_symlink(parent)?;
+    let path = join_case_insensitive(parent, name);
+    if path != target {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, path.display().to_string()));
+    }
+    match fs::hard_link(source, target) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => {
+            let mut input = File::open(source)?;
+            let mut output = File::create_new(target)?;
+            io::copy(&mut input, &mut output).map(|_| ())
+        }
+    }
+}
+
+/// A Wine path must not hide an existing sibling that differs only by case.
+/// Call with the resolved spelling used on disk.
+pub(crate) fn case_conflict(path: &Path) -> io::Result<bool> {
+    let Some((parent, name)) = path.parent().zip(path.file_name()) else {
+        return Ok(false);
+    };
+    let entries = match fs::read_dir(parent) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    let mut seen = false;
+    for entry in entries {
+        let other = entry?.file_name();
+        if other.eq_ignore_ascii_case(name) {
+            // Windows resolves a single differently cased entry directly.
+            if seen || (other != name && fs::symlink_metadata(path).is_err()) {
+                return Ok(true);
+            }
+            seen = true;
+        }
+    }
+    Ok(false)
+}
+
+/// Move a same-volume file without replacing anything that arrived after preflight.
+/// On Windows an extra hard link and its deletion can interfere with an immediate
+/// second update. A direct move also leaves the original intact on collision.
+pub(crate) fn move_new_file(source: &Path, target: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        publish_new_file(source, target)?;
+        fs::remove_file(source)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+        reject_if_symlink(source)?;
+        let parent = target
+            .parent()
+            .ok_or_else(|| io::Error::other("Missing destination folder"))?;
+        reject_if_symlink(parent)?;
+        if case_conflict(target)? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                target.display().to_string(),
+            ));
+        }
+        let from = super::wide_nul(source);
+        let to = super::wide_nul(target);
+        // SAFETY: both strings live through the call. Zero flags prohibit replacement
+        // and a copy/delete fallback across volumes.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// Re-read the destination on every attempt, preserving edits, removals and
+/// read-only files. The check applies to whichever file is at this name now.
+pub(crate) fn replace_verified(
+    root: &Path,
+    staged: &Path,
+    target: &Path,
+    mut unchanged: impl FnMut() -> io::Result<bool>,
+) -> io::Result<()> {
+    rename_after_check(staged, target, || {
+        reject_symlink_ancestors_in_root(root, staged)?;
+        reject_symlink_ancestors_in_root(root, target)?;
+        let meta = fs::symlink_metadata(target)?;
+        if !meta.is_file()
+            || meta.permissions().readonly()
+            || case_conflict(target)?
+            || !unchanged()?
+        {
+            return Err(io::Error::other(format!(
+                "File changed or is read-only: {}",
+                target.display()
+            )));
+        }
+        Ok(())
+    })
 }
 
 /// Atomically copy `src` to `dst` via a sibling `.part` file + `rename_with_retry`.
@@ -147,36 +324,36 @@ fn clear_readonly_non_symlink(path: &Path) {
     let _ = fs::set_permissions(path, perms);
 }
 
-/// Rename `from` to `to`, clearing any read-only attribute on an existing non-symlink `to` and
-/// retrying transient Windows Defender / AV sharing violations (`5` / `32`).
+/// Rename a file that Crystal owns, clearing a read-only attribute if necessary.
 pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
-    clear_readonly_non_symlink(to);
-    #[cfg(not(windows))]
-    {
-        fs::rename(from, to)
-    }
+    rename_after_check(from, to, || {
+        clear_readonly_non_symlink(to);
+        Ok(())
+    })
+}
+
+/// A sharing violation can outlast a player's save. Revalidate the destination
+/// after each wait and retry only the rename itself, never a failed check.
+fn rename_after_check(
+    from: &Path,
+    to: &Path,
+    mut check: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
     #[cfg(windows)]
-    {
-        let mut attempt = 0u32;
-        loop {
-            match fs::rename(from, to) {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    let transient = err.kind() == io::ErrorKind::PermissionDenied
-                        || matches!(err.raw_os_error(), Some(5 | 32));
-                    if transient && attempt < 5 {
-                        clear_readonly_non_symlink(to);
-                        attempt += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(
-                            30 * u64::from(attempt),
-                        ));
-                        continue;
-                    }
-                    return Err(err);
-                }
+    for delay in [30, 60, 90, 120, 150] {
+        check()?;
+        match fs::rename(from, to) {
+            Err(e)
+                if e.kind() == io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(5 | 32)) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
             }
+            result => return result,
         }
     }
+    check()?;
+    fs::rename(from, to)
 }
 
 /// Probe whether `dir` is an existing non-symlink writable directory by creating & deleting a probe file.

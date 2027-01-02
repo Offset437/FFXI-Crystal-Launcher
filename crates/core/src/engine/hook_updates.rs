@@ -2,14 +2,14 @@
 use super::types::EngineAction;
 use super::types::HookUpdateMsg;
 use super::Engine;
-use crate::discovery::{discover_ashita_inis, discover_windower_profiles};
+use crate::discovery::{configured_tool_dir, discover_ashita_inis, discover_windower_profiles};
 use crate::installer::{
     resolve_windower_install_dir,
     ToolInstallProgress,
 };
 use crate::tool_updates::{self, HookUpdateState};
 use crystal_ipc::HookLayer;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self};
 use std::sync::Arc;
@@ -17,7 +17,141 @@ use std::sync::Arc;
 
 use super::updates_tools::resolve_custom_tool_path;
 
+pub(super) fn windower_path_eq(a: &str, b: &str) -> bool {
+    let a = a.trim().trim_end_matches(['/', '\\']);
+    let b = b.trim().trim_end_matches(['/', '\\']);
+    if cfg!(windows) {
+        a.len() == b.len()
+            && a.bytes().zip(b.bytes()).all(|(x, y)| {
+                let nx = if x == b'/' { b'\\' } else { x.to_ascii_lowercase() };
+                let ny = if y == b'/' { b'\\' } else { y.to_ascii_lowercase() };
+                nx == ny
+            })
+    } else {
+        a == b
+    }
+}
+
+pub(super) fn windower_dir_from_path(raw: &str) -> Option<PathBuf> {
+    configured_tool_dir(raw, "Hook.dll")
+}
+
 impl Engine {
+    pub(super) fn all_configured_extra_windower_paths(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for p in self
+            .config
+            .settings
+            .windower_paths
+            .iter()
+            .map(String::as_str)
+            .chain(
+                self.config
+                    .accounts
+                    .iter()
+                    .filter_map(|acc| acc.windower_path.as_deref()),
+            )
+        {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && !out.iter().any(|e| windower_path_eq(e, trimmed)) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+
+    pub(super) fn default_windower_hook(&self) -> Option<PathBuf> {
+        super::launch_ops::resolve_hook_dll_path(
+            self.config.settings.windower_path.as_deref(),
+            "Hook.dll",
+        )
+        .or_else(|| {
+            self.discovered
+                .windower_hook_dll
+                .clone()
+                .filter(|p| p.is_file())
+        })
+    }
+
+    /// Resolve the effective `Hook.dll` path for an account, honoring any per-account Windower
+    /// folder override before falling back to the global custom path and auto-discovery.
+    pub(super) fn effective_windower_hook_for(
+        &self,
+        acc: &crate::config::AccountProfile,
+    ) -> Option<PathBuf> {
+        if let Some(raw) = acc
+            .windower_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(found) = super::launch_ops::resolve_hook_dll_path(Some(raw), "Hook.dll")
+        {
+            return Some(found);
+        }
+        self.default_windower_hook()
+    }
+
+    /// Resolve the effective Windower folder for an account (for profile sync & display checks).
+    /// When an account specifies a custom `windower_path` that is missing on disk, returns `None`
+    /// rather than falling back to the global default folder (so writes never clobber default).
+    pub(super) fn effective_windower_dir_for(
+        &self,
+        acc: &crate::config::AccountProfile,
+    ) -> Option<PathBuf> {
+        if let Some(raw) = acc
+            .windower_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return windower_dir_from_path(raw);
+        }
+        self.resolved_windower_update_dir()
+            .or_else(|| self.resolved_hook_dir(HookLayer::Windower4))
+    }
+
+    /// Cached Windower profile names for an account's effective Windower folder (zero disk I/O).
+    pub(super) fn cached_windower_profiles_for(
+        &self,
+        acc: &crate::config::AccountProfile,
+    ) -> &[String] {
+        if let Some(raw) = acc
+            .windower_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return self
+                .cached_extra_windower_profiles
+                .iter()
+                .find(|(k, _)| windower_path_eq(k, raw))
+                .map(|(_, list)| list.as_slice())
+                .unwrap_or(&[]);
+        }
+        self.windower_profiles.as_slice()
+    }
+
+    /// Zero-I/O check of whether the account's configured Windower folder currently has `Hook.dll`
+    /// available on disk (respects per-account custom folder overrides).
+    pub(super) fn cached_windower_hook_available_for(
+        &self,
+        acc: &crate::config::AccountProfile,
+    ) -> bool {
+        if let Some(raw) = acc
+            .windower_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return self
+                .cached_extra_windower_hooks
+                .iter()
+                .find(|(k, _)| windower_path_eq(k, raw))
+                .is_some_and(|(_, present)| *present);
+        }
+        self.cached_windower_hook_available
+    }
+
     pub(super) fn is_hook_updating(&self, hook: HookLayer) -> bool {
         match hook {
             HookLayer::Windower4 => matches!(self.windower_update, HookUpdateState::Updating { .. }),
@@ -75,35 +209,20 @@ impl Engine {
     }
 
     pub(super) fn resolved_hook_dir(&self, hook: HookLayer) -> Option<PathBuf> {
-        let (cfg_raw, disc_path) = match hook {
+        let (cfg_raw, disc_path, dll) = match hook {
             HookLayer::Windower4 => (
                 self.config.settings.windower_path.as_deref(),
                 self.discovered.windower_hook_dll.as_deref(),
+                "Hook.dll",
             ),
             HookLayer::Ashita4 => (
                 self.config.settings.ashita_path.as_deref(),
                 self.discovered.ashita_dll.as_deref(),
+                "Ashita.dll",
             ),
             HookLayer::Vanilla => return None,
         };
-        let configured = cfg_raw
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .map(|p| {
-                if p.is_dir() {
-                    p
-                } else {
-                    p.parent().map(Path::to_path_buf).unwrap_or(p)
-                }
-            })
-            .filter(|p| p.is_dir());
-        configured.or_else(|| {
-            disc_path
-                .and_then(Path::parent)
-                .filter(|p| p.is_dir())
-                .map(Path::to_path_buf)
-        })
+        crate::discovery::resolve_tool_dir(cfg_raw, disc_path, dll).filter(|dir| dir.is_dir())
     }
 
     pub(super) fn resolved_windower_update_dir(&self) -> Option<PathBuf> {
@@ -115,13 +234,14 @@ impl Engine {
 
     pub(super) fn find_windower_exe(&self) -> Option<PathBuf> {
         let mut dirs: Vec<PathBuf> = Vec::new();
-        if let Some(ref raw) = self.config.settings.windower_path {
-            let p = PathBuf::from(raw.trim());
-            if p.is_dir() {
-                dirs.push(p);
-            } else if let Some(parent) = p.parent() {
-                dirs.push(parent.to_path_buf());
-            }
+        if let Some(dir) = self
+            .config
+            .settings
+            .windower_path
+            .as_deref()
+            .and_then(windower_dir_from_path)
+        {
+            dirs.push(dir);
         }
         if let Some(ref hook) = self.discovered.windower_hook_dll
             && let Some(parent) = hook.parent()
@@ -131,27 +251,29 @@ impl Engine {
         let (prefix, _) = self.primary_wine_prefix_and_proton();
         dirs.push(resolve_windower_install_dir(prefix.as_deref(), &self.data_dir));
         dirs.into_iter()
-            .map(|d| d.join("Windower.exe"))
+            .map(|d| crate::util::join_case_insensitive(&d, std::ffi::OsStr::new("Windower.exe")))
             .find(|exe| exe.is_file())
     }
 
     pub(super) fn resolved_hook_dirs(&self) -> Vec<PathBuf> {
+        let extra_paths = self.all_configured_extra_windower_paths();
         let mut dirs = Vec::new();
-        for raw in [
-            self.config.settings.windower_path.as_deref(),
-            self.config.settings.ashita_path.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
+        let settings = &self.config.settings;
+        let configured = [
+            settings
+                .windower_path
+                .as_deref()
+                .and_then(windower_dir_from_path),
+            settings
+                .ashita_path
+                .as_deref()
+                .and_then(|p| configured_tool_dir(p, "Ashita.dll")),
+        ];
+        for dir in configured
+            .into_iter()
+            .flatten()
+            .chain(extra_paths.iter().filter_map(|p| windower_dir_from_path(p)))
         {
-            let p = PathBuf::from(raw);
-            let dir = if p.is_dir() {
-                p
-            } else if let Some(parent) = p.parent() {
-                parent.to_path_buf()
-            } else {
-                continue;
-            };
             if !dirs.contains(&dir) {
                 dirs.push(dir);
             }
@@ -178,10 +300,87 @@ impl Engine {
             self.config.settings.windower_path.as_deref(),
             self.discovered.windower_hook_dll.as_deref(),
         );
+        self.cached_extra_windower_profiles.clear();
+        for path in self.all_configured_extra_windower_paths() {
+            let profiles = discover_windower_profiles(Some(&path), None);
+            self.cached_extra_windower_profiles.insert(path, profiles);
+        }
         self.ashita_inis = discover_ashita_inis(
             self.config.settings.ashita_path.as_deref(),
             self.discovered.ashita_dll.as_deref(),
         );
+    }
+
+    pub(super) fn add_windower_path(&mut self, raw: String, assign_to_account: Option<usize>) {
+        let Some(path) = resolve_custom_tool_path(Some(raw), "Hook.dll", "windower.exe") else {
+            self.logs.warn(
+                "tools",
+                "Ignored Windower path because neither Hook.dll nor Windower.exe was found there",
+            );
+            return;
+        };
+        let saved = if let Some(existing) = self
+            .config
+            .settings
+            .windower_paths
+            .iter()
+            .find(|p| windower_path_eq(p, &path))
+        {
+            existing.clone()
+        } else {
+            self.config.settings.windower_paths.push(path.clone());
+            self.logs.info("tools", format!("Saved Windower 4 path -> {path}"));
+            path
+        };
+        if let Some(idx) = assign_to_account
+            && let Some(acc) = self.config.accounts.get_mut(idx)
+        {
+            acc.windower_path = Some(saved.clone());
+            self.logs.info(
+                "tools",
+                format!("Set Windower 4 path for '{}' -> {saved}", acc.name),
+            );
+        }
+        self.refresh_hook_profiles();
+        self.refresh_fs_probe_cache();
+        self.save_config();
+    }
+
+    pub(super) fn remove_windower_path(&mut self, index: usize) {
+        if index >= self.config.settings.windower_paths.len() {
+            return;
+        }
+        let removed = self.config.settings.windower_paths.remove(index);
+        for account in &mut self.config.accounts {
+            if account
+                .windower_path
+                .as_deref()
+                .is_some_and(|p| windower_path_eq(p, &removed))
+            {
+                account.windower_path = None;
+            }
+        }
+        self.refresh_hook_profiles();
+        self.refresh_fs_probe_cache();
+        self.save_config();
+        self.logs
+            .info("tools", format!("Removed saved Windower 4 path -> {removed}"));
+    }
+
+    pub(super) fn set_account_windower_path(&mut self, idx: usize, path_index: Option<usize>) {
+        let path = match path_index {
+            Some(path_idx) => {
+                let Some(found) = self.config.settings.windower_paths.get(path_idx).cloned() else {
+                    return;
+                };
+                Some(found)
+            }
+            None => None,
+        };
+        if let Some(acc) = self.config.accounts.get_mut(idx) {
+            acc.windower_path = path;
+            self.save_config();
+        }
     }
 
     pub(super) fn set_custom_hook_path(&mut self, hook: HookLayer, raw: Option<String>) {
@@ -342,10 +541,13 @@ impl Engine {
                         };
                         let version_label = plan.version_label();
                         let res = if !plan.has_updates() {
-                            Ok(format!("Windower 4 is already up to date ({version_label})"))
+                            Ok(tool_updates::WindowerUpdateReport {
+                                review_addons: plan.library_note.is_some(),
+                                summary: plan.library_note.unwrap_or_else(|| format!("Windower 4 is already up to date ({version_label})")),
+                            })
                         } else {
                             let tx_prog = tx.clone();
-                            tool_updates::apply_windower_updates(&plan, cancel, |percent, step| {
+                            tool_updates::apply_windower_updates_report(&plan, cancel, |percent, step| {
                                 let _ = tx_prog.send(HookUpdateMsg::Progress {
                                     hook: HookLayer::Windower4,
                                     percent,
@@ -395,7 +597,7 @@ impl Engine {
                         let version_label = plan.version_label();
                         if !plan.needs_update {
                             let _ = tx.send(HookUpdateMsg::AshitaDone {
-                                result: Ok(dir.join("Ashita.dll")),
+                                result: Ok((dir.join("Ashita.dll"), format!("Ready at {}", dir.display()))),
                                 version_label,
                             });
                             return;
@@ -412,17 +614,20 @@ impl Engine {
                                             percent: p.percent,
                                             step: p.step,
                                         });
+                                    } else if p.succeeded {
+                                        // Keep the installer's summary of any preserved local addons.
+                                        return Some(p.detail);
                                     }
                                 }
+                                None
                             })
                             .ok();
                         let res = tool_updates::apply_ashita_updates(&plan, cancel, prog_tx)
                             .map_err(|e| e.to_string());
-                        if let Some(h) = fwd {
-                            let _ = h.join();
-                        }
+                        let detail = fwd.and_then(|h| h.join().ok()).flatten()
+                            .unwrap_or_else(|| format!("Ready at {}", dir.display()));
                         let _ = tx.send(HookUpdateMsg::AshitaDone {
-                            result: res,
+                            result: res.map(|dll| (dll, detail)),
                             version_label,
                         });
                     })
@@ -466,6 +671,10 @@ impl Engine {
                         {
                             auto_apply_windower = true;
                         }
+                    } else if let Some(note) = plan.library_note {
+                        self.logs.warn("tools", note);
+                        self.pending_windower_plan = None;
+                        self.windower_update = HookUpdateState::ReviewAddons;
                     } else {
                         let version_label = plan.version_label();
                         self.logs
@@ -524,10 +733,15 @@ impl Engine {
                 } => {
                     let queued = self.take_pending_hook_launches(HookLayer::Windower4);
                     match result {
-                        Ok(summary) => {
-                            self.logs.info("tools", summary);
+                        Ok(report) => {
                             self.pending_windower_plan = None;
-                            self.windower_update = HookUpdateState::UpToDate { version_label };
+                            self.windower_update = if report.review_addons {
+                                self.logs.warn("tools", report.summary);
+                                HookUpdateState::ReviewAddons
+                            } else {
+                                self.logs.info("tools", report.summary);
+                                HookUpdateState::UpToDate { version_label }
+                            };
                             let hook_dll = crate::util::join_case_insensitive(
                                 &windower_dir,
                                 std::ffi::OsStr::new("Hook.dll"),
@@ -552,10 +766,10 @@ impl Engine {
                 } => {
                     let queued = self.take_pending_hook_launches(HookLayer::Ashita4);
                     match result {
-                        Ok(dll) => {
+                        Ok((dll, detail)) => {
                             self.logs.info(
                                 "tools",
-                                format!("Updated Ashita v4 ({version_label}) at {}", dll.display()),
+                                format!("Updated Ashita v4 ({version_label}) · {detail}"),
                             );
                             self.pending_ashita_plan = None;
                             self.ashita_update = HookUpdateState::UpToDate { version_label };

@@ -1,31 +1,29 @@
 //! Windower 4 catalog scanning, profile CRUD, and plugin/addon install & uninstall.
 
+use crystal_ipc::windower_xml;
 use super::windower_scripts::{
-    extract_default_init_command, is_safe_profile_name, load_or_seed_settings_xml,
+    find_profile, extract_default_init_command, is_safe_profile_name, load_or_seed_settings_xml,
     parse_autoload_ordered, parse_windower_init_scripts, rename_profile_in_place,
     toggle_windower_autoload, upsert_profile_fields, windower_init_loads_item, MAX_SETTINGS_BYTES,
     SETTINGS_LOCK,
 };
 use super::xml::{
-    decode_xml_entities, ensure_one_time_orig_backup, escape_xml, extract_attr_value,
+    decode_xml_entities, escape_xml,
     extract_tag_value, find_uncommented_tag, read_bounded_utf8, strip_xml_comments,
 };
 use super::{
-    is_safe_hook_item_name, is_safe_http_url, order_of, read_lua_addon_meta_file, HookItemKind,
-    HookItemSource, HookManagedItem, WindowerProfileSummary,
+    is_safe_hook_item_name, is_safe_http_url, order_of, read_lua_addon_with_content, HookItemKind,
+    HookItemSource, HookItemStatus, HookManagedItem, WindowerProfileSummary,
 };
 use crate::http::{host_matches_domain, parse_https_host_and_path};
-use crate::installer::{download_file_resumable, extract_zip_archive};
 use crate::tool_updates::{
-    copy_tree_preserving_user_data, curl_https_get_with_headers, download_pe_atomic,
-    find_case_insensitive_dir, find_case_insensitive_file, find_lua_archive_addons_dir,
-    format_dotted_version, is_safe_manifest_token, parse_windower_manifest, read_pe_file_version,
-    WINDOWER_FILES_BASE, WINDOWER_LUA_ARCHIVE_URL, WINDOWER_MANIFEST_URL,
+    apply_windower_lua, curl_https_get_with_headers, download_pe_atomic,
+    find_case_insensitive_dir, find_case_insensitive_file,
+    format_dotted_version, is_safe_manifest_token, parse_dotted_version, parse_windower_manifest,
+    read_pe_file_version, WindowerStamp, WINDOWER_FILES_BASE, WINDOWER_MANIFEST_URL, WINDOWER_STAMP_FILE,
 };
 use crate::util::{
-    canonicalize_with_tail_no_symlink, copy_tree_with, is_real_dir, is_real_file,
-    reject_if_symlink, reject_symlinks_in_tree, write_private_atomic, ScratchDir, TreeCopyAction,
-    TreeCopyOpts,
+    is_real_dir, is_real_file, reject_if_symlink, write_private_atomic,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -33,7 +31,7 @@ use std::path::Path;
 use std::sync::{atomic::AtomicBool, Arc};
 
 pub const WINDOWER_ADDONS_XML_URL: &str =
-    "https://raw.githubusercontent.com/Windower/Lua/live/addons/addons.xml";
+    "https://raw.githubusercontent.com/Windower/Lua/stable/addons/addons.xml";
 const MAX_CATALOG_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -71,45 +69,35 @@ fn parse_windower_addons_xml(raw_xml: &str) -> Vec<AddonCatalogSpec> {
 }
 
 fn parse_profiles_from_xml(xml: &str) -> Vec<WindowerProfileSummary> {
-    let apply_body = |base: &mut WindowerProfileSummary, body: &str| {
-        if let Some(v) = extract_tag_value(body, "consolekey")
-            .map(|s| decode_xml_entities(&s))
+    let apply_body = |base: &mut WindowerProfileSummary, body: &windower_xml::Profile<'_>| {
+        if let Some(v) = body.value("consolekey")
+            .map(decode_xml_entities)
             .filter(|s| !s.is_empty())
         {
             base.console_key = v;
         }
-        if let Some(v) = extract_tag_value(body, "uiscale")
+        if let Some(v) = body.value("uiscale")
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|v| v.is_finite())
         {
             base.ui_scale = v.clamp(0.5, 4.0);
         }
-        if let Some(v) = extract_tag_value(body, "alwaysenablegamepad") {
+        if let Some(v) = body.value("alwaysenablegamepad") {
             base.always_enable_gamepad = v.eq_ignore_ascii_case("true");
         }
-        if let Some(v) = extract_tag_value(body, "allowwinkey") {
+        if let Some(v) = body.value("allowwinkey") {
             base.allow_win_key = v.eq_ignore_ascii_case("true");
         }
     };
-    let (mut default_prof, mut raw_named, mut cur) = (
-        WindowerProfileSummary::default(),
-        Vec::<(String, String)>::new(),
-        0usize,
-    );
-    while let Some(sp) = find_uncommented_tag(xml, cur, "profile") {
-        cur = sp.close_end;
-        let name = decode_xml_entities(
-            extract_attr_value(&xml[sp.open_start..sp.header_end], "name").unwrap_or(""),
-        );
-        let body = if sp.self_closing {
-            ""
-        } else {
-            &xml[sp.header_end..sp.inner_end]
-        };
+    let mut default_prof = WindowerProfileSummary::default();
+    let mut raw_named = Vec::<(String, _)>::new();
+    let view = windower_xml::parse(xml).unwrap_or_default();
+    for body in &view.profiles {
+        let name = decode_xml_entities(body.name());
         if name.is_empty() {
             apply_body(&mut default_prof, body);
         } else if !raw_named.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
-            raw_named.push((name, body.to_string()));
+            raw_named.push((name, body));
         }
     }
     raw_named.sort_by_key(|(n, _)| n.to_ascii_lowercase());
@@ -120,10 +108,38 @@ fn parse_profiles_from_xml(xml: &str) -> Vec<WindowerProfileSummary> {
             name,
             ..default_prof.clone()
         };
-        apply_body(&mut p, &body);
+        apply_body(&mut p, body);
         out.push(p);
     }
     out
+}
+
+/// An active host's temporary helper must not become a permanent autoload entry.
+/// Keep similarly named, edited and extended player addons in the inventory.
+fn temporary_exit_addon(dir: &Path, name: &str, contents: Option<&[u8]>) -> bool {
+    let Some(suffix) = name.strip_prefix(crystal_ipc::WINDOWER_EXIT_PREFIX) else {
+        return false;
+    };
+    if suffix.len() != 16
+        || !suffix.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        || !matches!(
+            contents,
+            Some(crystal_ipc::WINDOWER_EXIT_SCRIPT | crystal_ipc::WINDOWER_CONFIG_EXIT_SCRIPT)
+        )
+    {
+        return false;
+    }
+    let script = format!("{name}.lua");
+    fs::read_dir(dir).is_ok_and(|mut files| {
+        files.all(|file| file.is_ok_and(|f| {
+            f.file_name() == script.as_str()
+                || (f.file_name() == "shutdown" && is_real_file(&f.path()))
+                || (contents == Some(crystal_ipc::WINDOWER_CONFIG_EXIT_SCRIPT)
+                    && f.file_name() == "config"
+                    && is_real_file(&f.path())
+                    && matches!(read_bounded_utf8(&f.path(), 1).as_deref(), Some("?" | "+")))
+        }))
+    })
 }
 
 /// Scan Windower 4's `settings.xml`, `scripts/init.txt`, `updates/{manifest,addons}.xml`,
@@ -162,14 +178,10 @@ pub fn scan_windower_inventory(
             for entry in entries.flatten() {
                 let p = entry.path();
                 let fname = entry.file_name().to_string_lossy().into_owned();
-                if !is_real_file(&p)
-                    || fname.len() <= 4
-                    || !fname[fname.len() - 4..].eq_ignore_ascii_case(".dll")
-                {
+                let Some((stem, ext)) = fname.rsplit_once('.') else {
                     continue;
-                }
-                let stem = &fname[..fname.len() - 4];
-                if !is_safe_hook_item_name(stem) {
+                };
+                if !ext.eq_ignore_ascii_case("dll") || !is_safe_hook_item_name(stem) || !is_real_file(&p) {
                     continue;
                 }
                 let ver = read_pe_file_version(&p)
@@ -185,6 +197,13 @@ pub fn scan_windower_inventory(
     }
 
     let mut disk_addons: BTreeMap<String, (String, bool, bool, super::LuaAddonMeta)> = BTreeMap::new();
+    let mut addon_status: BTreeMap<_, _> = read_bounded_utf8(
+        &windower_dir.join(WINDOWER_STAMP_FILE), MAX_CATALOG_BYTES,
+    )
+    .and_then(|json| serde_json::from_str::<WindowerStamp>(&json).ok())
+    .unwrap_or_default().protected_addons.into_iter()
+    .map(|id| (id, HookItemStatus::Protected))
+    .collect();
     if let Some(adir) = find_case_insensitive_dir(windower_dir, "addons")
         && let Ok(entries) = fs::read_dir(&adir)
     {
@@ -197,14 +216,19 @@ pub fn scan_windower_inventory(
             }
             let lua_file = find_case_insensitive_file(&p, &format!("{dname}.lua"));
             let has_data = find_case_insensitive_dir(&p, "data").is_some();
-            let meta = lua_file
-                .as_deref()
-                .map(read_lua_addon_meta_file)
-                .unwrap_or_default();
-            disk_addons.insert(
-                dname.to_ascii_lowercase(),
-                (dname, lua_file.is_some(), has_data, meta),
-            );
+            let id = dname.to_ascii_lowercase();
+            let (meta, contents) = lua_file.as_deref().map(read_lua_addon_with_content).unwrap_or_default();
+            if temporary_exit_addon(&p, &dname, contents.as_deref())
+                && !auto_addons.contains(&id) && !init_addons.contains(&id)
+            {
+                continue;
+            }
+            if let Some(bytes) = contents
+                && crate::util::addons::windower_script_modified(&p, &id, &bytes)
+            {
+                addon_status.insert(id.clone(), HookItemStatus::Modified);
+            }
+            disk_addons.insert(id, (dname, lua_file.is_some(), has_data, meta));
         }
     }
 
@@ -239,9 +263,12 @@ pub fn scan_windower_inventory(
             init_txt_order,
             version: disk
                 .map(|(_, v, _)| v.as_str())
-                .filter(|v| !v.is_empty())
                 .unwrap_or(&spec.version)
                 .to_string(),
+            status: disk.and_then(|(_, v, _)| parse_dotted_version(v))
+                .zip(parse_dotted_version(&spec.version))
+                .filter(|(local, remote)| local < remote)
+                .map(|_| HookItemStatus::UpdateAvailable),
             author: "Windower".into(),
             description: if desc.is_empty() && spec.name.eq_ignore_ascii_case("LuaCore") {
                 "Core Lua runtime required by all Windower 4 addons.".into()
@@ -268,6 +295,7 @@ pub fn scan_windower_inventory(
                 autoload_order,
                 init_txt_order,
                 version: ver,
+                status: None,
                 author: String::new(),
                 description: String::new(),
                 has_data_dir: has_data,
@@ -298,6 +326,7 @@ pub fn scan_windower_inventory(
             autoload_order,
             init_txt_order,
             version: meta.map(|m| m.version.clone()).unwrap_or_default(),
+            status: addon_status.get(&id).copied().filter(|_| installed),
             author: if !spec.author.is_empty() {
                 spec.author.clone()
             } else {
@@ -335,6 +364,7 @@ pub fn scan_windower_inventory(
                 autoload_order,
                 init_txt_order,
                 version: meta.version,
+                status: addon_status.get(&id).copied(),
                 author: meta.author,
                 description: meta.description,
                 has_data_dir: has_data,
@@ -461,6 +491,14 @@ pub fn install_windower_addon_with_opts(
     name: &str,
     prefer_init_txt: bool,
 ) -> Result<(), String> {
+    install_windower_addon_report(windower_dir, name, prefer_init_txt).map(|_| ())
+}
+
+pub(crate) fn install_windower_addon_report(
+    windower_dir: &Path,
+    name: &str,
+    prefer_init_txt: bool,
+) -> Result<Option<String>, String> {
     if !is_safe_hook_item_name(name) || !is_real_dir(windower_dir) {
         return Err("Invalid Windower addon or folder.".into());
     }
@@ -470,6 +508,9 @@ pub fn install_windower_addon_with_opts(
         .find(|a| !a.name.eq_ignore_ascii_case("Example") && a.name.eq_ignore_ascii_case(name))
         .ok_or_else(|| format!("Addon '{name}' is not in the official Windower 4 catalog."))?;
 
+    // Check the requested addon before enabling LuaCore or changing autoload.
+    let report = apply_windower_lua(windower_dir, "", Some(&spec.name), &AtomicBool::new(false))?;
+
     if find_case_insensitive_dir(windower_dir, "plugins")
         .and_then(|d| find_case_insensitive_file(&d, "LuaCore.dll"))
         .is_none()
@@ -477,62 +518,10 @@ pub fn install_windower_addon_with_opts(
         install_windower_plugin_with_opts(windower_dir, "LuaCore", prefer_init_txt)?;
     }
 
-    let stage = ScratchDir::new_in(windower_dir, ".crystal-addon-stage")
-        .map_err(|e| format!("Create staging dir failed: {e}"))?;
-    let (zip_path, unpacked) = (stage.path().join("lua-live.zip"), stage.path().join("unpacked"));
-    download_file_resumable(
-        WINDOWER_LUA_ARCHIVE_URL,
-        &zip_path,
-        None,
-        &AtomicBool::new(false),
-        |_, _| {},
-    )
-    .map_err(|e| format!("Download Windower Lua archive failed: {e}"))?;
-    fs::create_dir_all(&unpacked).map_err(|e| format!("Create unpack dir failed: {e}"))?;
-    extract_zip_archive(&zip_path, &unpacked)
-        .map_err(|e| format!("Extract Windower Lua archive failed: {e}"))?;
-
-    let src_addons = find_lua_archive_addons_dir(&unpacked)
-        .ok_or_else(|| "Windower Lua archive is missing addons/ folder.".to_string())?;
-    let dst_addons = find_case_insensitive_dir(windower_dir, "addons")
-        .unwrap_or_else(|| windower_dir.join("addons"));
-    reject_if_symlink(&dst_addons)
-        .map_err(|_| "Refused symbolic link for addons dir.".to_string())?;
-    fs::create_dir_all(&dst_addons).map_err(|e| format!("Create addons dir failed: {e}"))?;
-
-    if let Some(src_libs) = find_case_insensitive_dir(&src_addons, "libs") {
-        let dst_libs = find_case_insensitive_dir(&dst_addons, "libs")
-            .unwrap_or_else(|| dst_addons.join("libs"));
-        let opts = TreeCopyOpts {
-            case_insensitive_dest: true,
-            atomic_files: true,
-            ..Default::default()
-        };
-        copy_tree_with(&src_libs, &dst_libs, &opts, |_, dst_p, is_dir| {
-            if !is_dir && fs::symlink_metadata(dst_p).is_ok() {
-                TreeCopyAction::Skip
-            } else {
-                TreeCopyAction::Copy
-            }
-        })
-        .map_err(|e| format!("Install Windower libs failed: {e}"))?;
+    if !prefer_init_txt && !windower_init_loads_item(windower_dir, HookItemKind::Addon, &spec.name) {
+        toggle_windower_autoload(windower_dir, HookItemKind::Addon, &spec.name, true)?;
     }
-
-    let src_dir = find_case_insensitive_dir(&src_addons, &spec.name)
-        .ok_or_else(|| format!("Addon '{}' was not found inside Windower Lua archive.", spec.name))?;
-    let matched = src_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| is_safe_hook_item_name(s))
-        .unwrap_or(&spec.name);
-    let dst_dir = find_case_insensitive_dir(&dst_addons, matched)
-        .unwrap_or_else(|| dst_addons.join(matched));
-    copy_tree_preserving_user_data(&src_dir, &dst_dir)
-        .map_err(|e| format!("Install addon '{}' failed: {e}", spec.name))?;
-    if !prefer_init_txt && !windower_init_loads_item(windower_dir, HookItemKind::Addon, matched) {
-        toggle_windower_autoload(windower_dir, HookItemKind::Addon, matched, true)?;
-    }
-    Ok(())
+    Ok(report.preserved_path("libs").map(|path| format!("Kept local files in addons/{path}.")))
 }
 
 /// Disable and uninstall a Windower 4 plugin or addon, strictly preserving `addons/<name>/data/`.
@@ -550,70 +539,12 @@ pub fn uninstall_windower_item(
     {
         return Err("Invalid Windower item name.".into());
     }
-    if find_case_insensitive_file(windower_dir, "settings.xml").is_some() {
-        toggle_windower_autoload(windower_dir, kind, name, false)?;
-    }
-    let canon_root = canonicalize_with_tail_no_symlink(windower_dir)?;
-    match kind {
-        HookItemKind::Plugin => {
-            if let Some(dll) = find_case_insensitive_dir(windower_dir, "plugins")
-                .and_then(|d| find_case_insensitive_file(&d, &format!("{name}.dll")))
-            {
-                if !canonicalize_with_tail_no_symlink(&dll)?.starts_with(&canon_root)
-                    || !is_real_file(&dll)
-                {
-                    return Err("Refused unconfined plugin path.".into());
-                }
-                let fname = dll.file_name().and_then(|s| s.to_str()).unwrap_or(name);
-                fs::remove_file(&dll).map_err(|e| format!("Remove '{fname}' failed: {e}"))?;
-            }
+    super::uninstall_hook_item(windower_dir, kind, name, || {
+        if find_case_insensitive_file(windower_dir, "settings.xml").is_some() {
+            toggle_windower_autoload(windower_dir, kind, name, false)?;
         }
-        HookItemKind::Addon => {
-            if let Some(adir) = find_case_insensitive_dir(windower_dir, "addons")
-                && let Some(target) = find_case_insensitive_dir(&adir, name)
-            {
-                let (canon_adir, canon_target) = (
-                    canonicalize_with_tail_no_symlink(&adir)?,
-                    canonicalize_with_tail_no_symlink(&target)?,
-                );
-                if !canon_adir.starts_with(&canon_root)
-                    || !canon_target.starts_with(&canon_adir)
-                    || canon_target == canon_adir
-                    || !is_real_dir(&target)
-                {
-                    return Err("Refused unconfined addon folder.".into());
-                }
-                for entry in
-                    fs::read_dir(&target).map_err(|e| format!("Read addon folder failed: {e}"))?
-                {
-                    let entry = entry.map_err(|e| format!("Read addon entry failed: {e}"))?;
-                    let ft = entry
-                        .file_type()
-                        .map_err(|e| format!("Inspect addon entry failed: {e}"))?;
-                    let efname = entry.file_name();
-                    let efname = efname.to_string_lossy();
-                    if ft.is_dir() && efname.eq_ignore_ascii_case("data") {
-                        continue;
-                    }
-                    let ep = entry.path();
-                    if ft.is_symlink() || ft.is_file() {
-                        fs::remove_file(&ep)
-                            .map_err(|e| format!("Remove '{efname}' failed: {e}"))?;
-                    } else if ft.is_dir() {
-                        reject_symlinks_in_tree(&ep)
-                            .map_err(|_| format!("Refused symbolic link inside '{efname}'."))?;
-                        fs::remove_dir_all(&ep)
-                            .map_err(|e| format!("Remove '{efname}' failed: {e}"))?;
-                    }
-                }
-                if find_case_insensitive_dir(&target, "data").is_none() {
-                    let _ = fs::remove_dir(&target);
-                }
-            }
-        }
-        HookItemKind::PolPlugin => {}
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn format_ui_scale(scale: f32) -> String {
@@ -669,11 +600,11 @@ pub fn save_windower_profile_with_rename(
         return Err("Invalid Windower console key.".into());
     }
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (settings_path, raw_xml) = load_or_seed_settings_xml(windower_dir)?;
-    let working_xml = match old_name {
-        Some(old) => rename_profile_in_place(&raw_xml, old, pname)?,
-        None => raw_xml,
-    };
+    let settings = load_or_seed_settings_xml(windower_dir)?;
+    let renamed = old_name
+        .map(|old| rename_profile_in_place(&settings.xml, old, pname))
+        .transpose()?;
+    let working_xml = renamed.as_deref().unwrap_or(&settings.xml);
     let nl = if working_xml.contains("\r\n") { "\r\n" } else { "\n" };
     let fields = [
         ("consolekey", escape_xml(ckey)),
@@ -697,9 +628,8 @@ pub fn save_windower_profile_with_rename(
             .into(),
         ),
     ];
-    let updated = upsert_profile_fields(&working_xml, pname, &fields, nl)?;
-    write_private_atomic(&settings_path, updated.as_bytes())
-        .map_err(|e| format!("Save Windower profile failed: {e}"))
+    let updated = upsert_profile_fields(working_xml, pname, &fields, nl)?;
+    settings.save(&updated)
 }
 
 /// Delete a named `<profile name="...">` from Windower's `settings.xml` (never deletes `""`).
@@ -712,24 +642,12 @@ pub fn delete_windower_profile(windower_dir: &Path, name: &str) -> Result<(), St
         return Err("Invalid Windower profile name.".into());
     }
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = find_case_insensitive_file(windower_dir, "settings.xml")
-        .ok_or_else(|| "Windower settings.xml was not found.".to_string())?;
-    ensure_one_time_orig_backup(&path)?;
-    let raw_xml = read_bounded_utf8(&path, MAX_SETTINGS_BYTES)
-        .ok_or_else(|| "Could not read Windower settings.xml.".to_string())?;
+    let settings = load_or_seed_settings_xml(windower_dir)?;
+    let raw_xml = &settings.xml;
 
-    let (mut cur, mut target) = (0usize, None);
-    while let Some(sp) = find_uncommented_tag(&raw_xml, cur, "profile") {
-        let attr = decode_xml_entities(
-            extract_attr_value(&raw_xml[sp.open_start..sp.header_end], "name").unwrap_or(""),
-        );
-        if !attr.is_empty() && attr.eq_ignore_ascii_case(wanted) {
-            target = Some(sp);
-            break;
-        }
-        cur = sp.close_end;
-    }
-    let sp = target.ok_or_else(|| format!("Windower profile '{wanted}' was not found."))?;
+    let view = windower_xml::parse(raw_xml)?;
+    let sp = find_profile(&view, wanted)?
+        .ok_or_else(|| format!("Windower profile '{wanted}' was not found."))?.span;
     let mut start = sp.open_start;
     while start > 0 && matches!(raw_xml.as_bytes()[start - 1], b' ' | b'\t') {
         start -= 1;
@@ -740,6 +658,5 @@ pub fn delete_windower_profile(windower_dir: &Path, name: &str) -> Result<(), St
     } else if raw_xml[end..].starts_with('\n') {
         end += 1;
     }
-    write_private_atomic(&path, format!("{}{}", &raw_xml[..start], &raw_xml[end..]).as_bytes())
-        .map_err(|e| format!("Save Windower settings.xml failed: {e}"))
+    settings.save(&format!("{}{}", &raw_xml[..start], &raw_xml[end..]))
 }

@@ -11,6 +11,8 @@ mod com_session;
 #[cfg(any(test, windows))]
 mod com_util;
 #[cfg(any(test, all(windows, target_arch = "x86")))]
+mod config_exit;
+#[cfg(any(test, all(windows, target_arch = "x86")))]
 mod config_guard;
 mod crash;
 mod d3d8;
@@ -25,6 +27,8 @@ mod dsound_buffer;
 mod dsound_device;
 mod dsound_proxy;
 mod eco;
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+mod game_start;
 #[cfg(all(windows, target_arch = "x86"))]
 mod iat;
 mod input;
@@ -55,6 +59,8 @@ mod sibling_spawn;
 mod win32_util;
 mod window;
 #[cfg(any(test, all(windows, target_arch = "x86")))]
+mod windower_exit;
+#[cfg(any(test, all(windows, target_arch = "x86")))]
 mod windower_init;
 #[cfg(any(test, all(windows, target_arch = "x86")))]
 mod windower_mmf;
@@ -77,6 +83,21 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
+
+const SHUTDOWN_FAULT_PREFIX: &str =
+    "Shutdown-teardown fault suppressed (forcing exit with code 0): ";
+
+fn dump_event(result: Result<String, &'static str>) -> HostEvent {
+    use crystal_ipc::LogLevel;
+    let (level, message) = match result {
+        Ok(path) => (LogLevel::Info, format!("Saved crash minidump: {path}")),
+        Err(reason) => (
+            LogLevel::Warn,
+            format!("Could not save a crash minidump ({reason}). Check Logs for the original crash details before restarting Crystal."),
+        ),
+    };
+    HostEvent::Log { level, target: "crash".into(), message }
+}
 
 fn main() {
     #[cfg(windows)]
@@ -162,12 +183,13 @@ fn run() -> Result<(bool, i32), Box<dyn std::error::Error>> {
 
     {
         let crash_writer = writer.clone();
+        let dump_writer = writer.clone();
         let shutdown_writer = writer.clone();
         let wine_tag = wine_version.clone();
         let shutdown_wine_tag = wine_version.clone();
         crash::install_crash_handler_with_dump(
-            move |summary, dump_path| {
-                if dump_path.is_none() && summary.len() <= 384 {
+            move |summary, heap_unsafe| {
+                if heap_unsafe {
                     try_send_stack_crash_notice(&crash_writer, summary, wine_tag.as_deref());
                 } else {
                     let full = match &wine_tag {
@@ -177,16 +199,17 @@ fn run() -> Result<(bool, i32), Box<dyn std::error::Error>> {
                     try_send_event(
                         &crash_writer,
                         &HostEvent::CrashNotice {
-                            dump_path: dump_path.map(str::to_string),
+                            dump_path: None,
                             summary: full,
                         },
                     );
                 }
             },
+            move |result| try_send_event(&dump_writer, &dump_event(result)),
             move |summary| {
                 try_send_stack_warn_log(
                     &shutdown_writer,
-                    "Shutdown-teardown fault suppressed (exiting cleanly with code 0): ",
+                    SHUTDOWN_FAULT_PREFIX,
                     summary,
                     shutdown_wine_tag.as_deref(),
                 );
@@ -269,7 +292,7 @@ fn run() -> Result<(bool, i32), Box<dyn std::error::Error>> {
     let deferred_stage_cb = stage_cb.clone();
     let deferred_waiter = deferred_sqex_box.clone();
     let roster_writer = writer.clone();
-    if let Err(err) = com::run_host_session(
+    let session = com::run_host_session(
         &ctrl_rx,
         gfx,
         keep_signed_in,
@@ -334,12 +357,19 @@ fn run() -> Result<(bool, i32), Box<dyn std::error::Error>> {
                 poll
             },
         },
-    ) {
+    );
+    // GameStart can return normally while a different thread reports a fault.
+    // Give that report the same bounded chance to finish before closing IPC.
+    #[cfg(windows)]
+    crash::finish_pending_report();
+    if let Err(err) = session {
         send_event(&writer, &HostEvent::FatalError { message: err });
         exit_code = 1;
         std::thread::sleep(Duration::from_millis(80));
     }
 
+    #[cfg(all(windows, target_arch = "x86"))]
+    crate::windower_exit::native::cleanup();
     shutdown_requested.store(true, Ordering::Release);
     clear_reattach_token();
     stop_telemetry.store(true, Ordering::Relaxed);
@@ -453,4 +483,15 @@ fn enable_high_dpi_awareness() {
             let _ = set_aware();
         }
     }
+}
+
+#[test]
+fn failed_dump_is_a_warning_and_never_a_second_crash_notice() {
+    use crystal_ipc::LogLevel;
+    assert!(matches!(dump_event(Err("empty or incomplete dump")),
+        HostEvent::Log { level: LogLevel::Warn, ref message, .. }
+            if message.contains("empty or incomplete dump") && !message.contains("Saved")));
+    assert!(matches!(dump_event(Ok("test.dmp".into())),
+        HostEvent::Log { level: LogLevel::Info, ref message, .. }
+            if message == "Saved crash minidump: test.dmp"));
 }

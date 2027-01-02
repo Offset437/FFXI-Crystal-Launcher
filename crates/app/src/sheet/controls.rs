@@ -1,16 +1,18 @@
 use super::draft::{
-    commit_sheet_draft, format_totp_preview_code, resolve_sheet_idx, AccountSheetDraft,
+    commit_sheet_draft, format_totp_preview_code, is_input, resolve_sheet_idx, AccountSheetDraft,
     SheetDropdown, SheetField,
 };
-use crate::sanitize::{display_ashita_ini_name, display_profile_name};
+use crate::sanitize::{
+    display_ashita_ini_name, display_profile_name, display_reshade_preset, display_windower_dir_path,
+};
 use crate::settings_page::scope_bar::effective_asset_pool_override;
 use crate::settings_page::SettingsTab;
 use crate::theme::SkylineTheme;
 use crate::widgets::{
     action_btn, alert_banner, asset_pool_badge, bold_txt, dropdown_trigger, eco_mode_options,
     format_live_telemetry_parts, hbetween, hstack, icon, inline_menu, labeled_checkbox,
-    menu_check_item, mono_txt, pill_badge, redact_sensitive_text, redact_user_path, seg_options,
-    text_input_box, txt, vstack, TextInput, WindowerLaunchState,
+    menu_check_item, mono_txt, redact_sensitive_text, redact_user_path, seg_options,
+    spawn_path_picker, text_input_box, txt, vstack, TextInput, WindowerLaunchState,
 };
 use crate::{CrystalApp, Page};
 use crystal_core::locale::fmt;
@@ -18,9 +20,37 @@ use crystal_core::{
     is_japanese, t, AccountLamp, AccountView, AppSnapshot, EngineAction, HookManagerTool,
     Installation,
 };
-use crystal_ipc::{AssetPoolSize, HookLayer};
+use crystal_ipc::{AssetPoolSize, GraphicsWrapper, HookLayer};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+
+fn launch_summary(
+    acc: &AccountView,
+    snap: &AppSnapshot,
+    install_id: &str,
+    theme: SkylineTheme,
+) -> Option<Div> {
+    let (label, tool, wrapper) = if let Some((tool, wrapper)) = acc.launched_with {
+        (t("Launched with"), tool, wrapper)
+    } else {
+        let install = snap.installations.iter().find(|i| i.id == install_id)?;
+        (t("Selected for launch"), acc.hook, install.wrapper)
+    };
+    let launch = [label, t(tool.label()), t(wrapper.label())].join(" · ");
+    let preset = match wrapper {
+        GraphicsWrapper::XIris if snap.xiris_reshade == crystal_core::XIrisReShadeState::Enabled => {
+            Some(&snap.xiris_preset)
+        }
+        GraphicsWrapper::DgVoodoo2 if snap.settings.reshade_enabled => Some(&snap.dg_preset),
+        _ => None,
+    };
+    // Launch metadata comes from the attached host. The preset is the current
+    // configuration, which can change while the game is running.
+    Some(vstack(2.0).min_w_0().child(txt(11.5, theme.sub, launch)).when_some(preset, |col, p| {
+        let configured = format!("{} · {}", t("Configured ReShade preset"), display_reshade_preset(p));
+        col.child(txt(11.5, theme.sub, configured).overflow_hidden().whitespace_nowrap().text_ellipsis())
+    }))
+}
 
 pub(super) fn render_launch_and_status_sections(
     acc: &AccountView,
@@ -31,6 +61,14 @@ pub(super) fn render_launch_and_status_sections(
 ) -> Div {
     let privacy_on = snap.settings.privacy_mode;
     let is_live = acc.lamp == AccountLamp::Game || (acc.lamp == AccountLamp::Working && !acc.pre_signing_in);
+    let can_shutdown = acc.can_shutdown;
+    let action_label = if acc.shutting_down {
+        t("Force stop")
+    } else if can_shutdown {
+        t("Shut down")
+    } else {
+        t("Play now")
+    };
     let auto_login_on = acc.auto_login_slot.is_some();
     let hooks = [
         (HookLayer::Windower4, "Windower"),
@@ -72,12 +110,13 @@ pub(super) fn render_launch_and_status_sections(
         AccountLamp::Off => theme.faint,
     };
     let is_signed_in = acc.lamp == AccountLamp::SignedIn;
-    let draft_has_retail_creds = acc.has_saved_credentials
-        || (!draft.pol_password.trim().is_empty() && !draft.password.trim().is_empty());
-    let has_pol_id = !draft.pol_id.trim().is_empty()
-        || (draft.opened_in_privacy && !acc.pol_id.trim().is_empty());
+    let draft_has_retail_creds = acc.credentials.has_login(false)
+        || (is_input(&draft.pol_password) && is_input(&draft.password));
+    let has_pol_id = is_input(&draft.pol_id)
+        || (draft.keeps_saved_pol_id() && !acc.pol_id.trim().is_empty());
     let can_presign = !draft.is_private
-        && !is_live
+        && acc.lamp != AccountLamp::Game
+        && !can_shutdown
         && !is_signed_in
         && !acc.pre_signing_in
         && draft_has_retail_creds
@@ -106,13 +145,21 @@ pub(super) fn render_launch_and_status_sections(
                         .when(acc.hook == HookLayer::Windower4, |el| {
                             el.child(
                                 vstack(6.0)
+                                    .child(render_windower_path_dropdown(
+                                        acc,
+                                        &snap.settings.windower_paths,
+                                        draft.open_dropdown == Some(SheetDropdown::WindowerPath),
+                                        privacy_on,
+                                        theme,
+                                        cx,
+                                    ))
                                     .child(optional_profile_dropdown(
                                         ProfileDropdownSpec {
                                             slug: "wprof",
                                             label: t("Windower profile"),
                                             default_opt: t("Default (Windower's default profile)"),
                                             cur_label: &cur_windower_label,
-                                            items: &snap.windower_profiles,
+                                            items: &acc.windower_profiles,
                                             current: acc.windower_profile.as_deref(),
                                             dd: SheetDropdown::WindowerProfile,
                                             open: draft.open_dropdown == Some(SheetDropdown::WindowerProfile),
@@ -281,14 +328,7 @@ pub(super) fn render_launch_and_status_sections(
                         .child(render_install_dropdown(&snap.installations, &draft.install_id, privacy_on, draft.open_dropdown == Some(SheetDropdown::Installation), theme, cx))
                         .child(
                             vstack(5.0)
-                                .child(
-                                    hbetween(8.0)
-                                        .flex_wrap()
-                                        .child(field_label(t("Background power mode"), theme))
-                                        .when(acc.overrides.xiris_bypasses_crystal_gfx, |row| {
-                                            row.child(pill_badge(t("Bypassed on XIris"), theme.warn, false))
-                                        }),
-                                )
+                                .child(field_label(t("Background power mode"), theme))
                                 .child(seg_options(
                                     "sheet-eco",
                                     36.0,
@@ -331,13 +371,11 @@ pub(super) fn render_launch_and_status_sections(
                                 (Some(AssetPoolSize::Mb512), "512M", custom_pool == Some(AssetPoolSize::Mb512)),
                                 (Some(AssetPoolSize::Gb1), "1G", custom_pool == Some(AssetPoolSize::Gb1)),
                             ];
-                            let pool_help = if custom_pool.is_none() {
-                                format!(
-                                    "Inheriting Global Default ({}). Raises FFXI's 192 MiB limit on next launch.",
-                                    global_pool.short_label()
-                                )
+                            let requested = custom_pool.unwrap_or(global_pool);
+                            let pool_help = if snap.settings.launch_asset_pool(requested) != requested {
+                                t("Next launch uses 384 MiB. You can remove the beta 6 limit in Graphics.").to_owned()
                             } else {
-                                t("Custom override for this account. Raises FFXI's 192 MiB limit on next launch.").to_string()
+                                fmt::asset_pool_on_launch(requested.short_label(), custom_pool.is_none())
                             };
                             vstack(5.0)
                                 .child(
@@ -421,17 +459,18 @@ pub(super) fn render_launch_and_status_sections(
                                                         this.dispatch(EngineAction::PreSignInOne(live_idx), cx);
                                                     }
                                                 }))))
-                                                .child(action_btn("sheet-status-act", if is_live { t("Shut down") } else { t("Play now") }, is_signed_in, theme, cx.listener(move |this, _, _, cx| {
-                                                    if is_live {
+                                                .when(acc.lamp != AccountLamp::Game || can_shutdown, |el| el.child(action_btn("sheet-status-act", action_label, is_signed_in, theme, cx.listener(move |this, _, _, cx| {
+                                                    if can_shutdown {
                                                         if let Some(live_idx) = resolve_sheet_idx(this) {
                                                             this.dispatch(EngineAction::ShutdownOne(live_idx), cx);
                                                         }
                                                     } else if let Some(live_idx) = commit_sheet_draft(this, cx) {
                                                         this.dispatch(EngineAction::LaunchOne(live_idx), cx);
                                                     }
-                                                }))),
+                                                })))),
                                         ),
                                 )
+                                .children(launch_summary(acc, snap, &draft.install_id, theme))
                                 .when(
                                     is_live && (acc.telemetry.fps > 0.05 || acc.telemetry.ram_mb > 0),
                                     |box_el| {
@@ -527,6 +566,127 @@ pub(super) fn build_profile_dropdown_options(
         opts.push((Some(cur.to_string()), format_item(cur, privacy_on)));
     }
     opts
+}
+
+fn render_windower_path_dropdown(
+    acc: &AccountView,
+    paths: &[String],
+    open: bool,
+    privacy_on: bool,
+    theme: SkylineTheme,
+    cx: &mut Context<CrystalApp>,
+) -> Div {
+    let custom_path = acc
+        .windower_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let current_label = custom_path
+        .map(|p| display_windower_dir_path(p, privacy_on))
+        .unwrap_or_else(|| t("Default (launcher setting)").into());
+    let current_index = acc.windower_path_index;
+    let orphan_path = custom_path.filter(|_| current_index.is_none());
+    vstack(5.0)
+        .child(field_label(t("Windower folder"), theme))
+        .child(dropdown_trigger(
+            "sheet-wpath-trigger",
+            current_label,
+            open,
+            38.0,
+            theme,
+            toggle_sheet_dd(SheetDropdown::WindowerPath, cx),
+        ))
+        .when(open, |box_el| {
+            box_el.child(
+                inline_menu(theme)
+                    .child(menu_check_item(
+                        "sheet-wpath-opt-default",
+                        t("Default (launcher setting)"),
+                        custom_path.is_none(),
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.sheet_draft.open_dropdown = None;
+                            if let Some(live_idx) = resolve_sheet_idx(this) {
+                                this.dispatch(
+                                    EngineAction::SetAccountWindowerPath {
+                                        idx: live_idx,
+                                        path_index: None,
+                                    },
+                                    cx,
+                                );
+                            }
+                        }),
+                    ))
+                    .children(paths.iter().enumerate().map(|(index, path)| {
+                        menu_check_item(
+                            SharedString::from(format!("sheet-wpath-opt-{index}")),
+                            display_windower_dir_path(path, privacy_on),
+                            current_index == Some(index),
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.sheet_draft.open_dropdown = None;
+                                if let Some(live_idx) = resolve_sheet_idx(this) {
+                                    this.dispatch(
+                                        EngineAction::SetAccountWindowerPath {
+                                            idx: live_idx,
+                                            path_index: Some(index),
+                                        },
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                    }))
+                    .when_some(orphan_path, |menu, orphan| {
+                        menu.child(menu_check_item(
+                            "sheet-wpath-opt-orphan",
+                            display_windower_dir_path(orphan, privacy_on),
+                            true,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.sheet_draft.open_dropdown = None;
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .child(
+                        div()
+                            .id("sheet-wpath-add")
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .border_t_1()
+                            .border_color(theme.hairline)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.fill2))
+                            .child(bold_txt(12.0, theme.ice, t("+ Add Windower folder…")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sheet_draft.open_dropdown = None;
+                                let target_account_id = this.sheet_draft.account_id.clone();
+                                spawn_path_picker(
+                                    false,
+                                    true,
+                                    t("Select Windower 4 folder"),
+                                    cx,
+                                    move |app, p, cx| {
+                                        let live_idx = app
+                                            .engine
+                                            .snapshot()
+                                            .accounts
+                                            .iter()
+                                            .position(|a| a.id == target_account_id);
+                                        app.dispatch(
+                                            EngineAction::AddWindowerPath {
+                                                path: p.to_string_lossy().into_owned(),
+                                                assign_to_account: live_idx,
+                                            },
+                                            cx,
+                                        );
+                                    },
+                                );
+                            })),
+                    ),
+            )
+        })
 }
 
 fn optional_profile_dropdown(
@@ -695,15 +855,19 @@ pub(super) fn render_totp_section(
     theme: SkylineTheme,
     cx: &mut Context<CrystalApp>,
 ) -> Div {
+    let private = draft.is_private;
+    let has_totp = acc.credentials.has_totp(private);
     let totp_placeholder = if draft.clear_totp_requested {
         t("Will be removed on Save")
-    } else if acc.has_totp {
+    } else if has_totp && acc.credentials.pending {
+        t("Session only")
+    } else if has_totp {
         t("Saved in vault (enter new key or URI)")
     } else {
         t("Base32 key or otpauth://totp/... URI")
     };
     let totp_preview =
-        (!draft.totp_secret.is_empty()).then(|| crystal_core::preview_totp(&draft.totp_secret));
+        is_input(&draft.totp_secret).then(|| crystal_core::preview_totp(&draft.totp_secret));
 
     vstack(4.0)
         .child(input_with_btn(
@@ -728,7 +892,7 @@ pub(super) fn render_totp_section(
             hbetween(8.0)
                 .items_start()
                 .child(txt(11.5, theme.faint, t(hint)).flex_1().min_w_0())
-                .when(acc.has_totp || draft.clear_totp_requested, |row| {
+                .when((has_totp && !acc.credentials.discard_only) || draft.clear_totp_requested, |row| {
                     let removing = draft.clear_totp_requested;
                     row.child(
                         bold_txt(11.5, if removing { theme.ice } else { theme.warn }, if removing { t("Undo remove TOTP") } else { t("Remove TOTP") })
@@ -738,6 +902,11 @@ pub(super) fn render_totp_section(
                             .active(|s| s.opacity(0.75))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.sheet_draft.is_private != private {
+                                    return;
+                                }
+                                this.sheet_draft.show_totp = false;
+                                this.sheet_draft.confirm_clear_vault = false;
                                 crystal_core::util::zeroize_string(&mut this.sheet_draft.totp_secret);
                                 this.sheet_draft.clear_totp_requested = !removing;
                                 cx.notify();
@@ -745,6 +914,9 @@ pub(super) fn render_totp_section(
                     )
                 }),
         )
+        .when(acc.credentials.legacy_totp && !has_totp, |col| {
+            col.child(txt(11.5, theme.warn, t("Your old key is saved but inactive. Enter the key for this login to enable codes.")))
+        })
         .when_some(totp_preview, |col, preview| match preview {
             Some((mut code, secs_left)) => {
                 let display_code = format_totp_preview_code(&code, privacy_on);

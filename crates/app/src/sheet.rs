@@ -24,6 +24,19 @@ use crystal_ipc::Region;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+pub(crate) const ACCOUNT_SHEET_WIDTH: f32 = 460.0;
+
+fn select_login(this: &mut CrystalApp, private: bool) {
+    if this.sheet_draft.is_private == private {
+        return;
+    }
+    let snap = this.engine.snapshot();
+    let saved_pol_id = snap.accounts.iter()
+        .find(|acc| acc.id == this.sheet_draft.account_id && !snap.settings.privacy_mode)
+        .map_or("", |acc| acc.pol_id.as_str());
+    this.sheet_draft.switch_target(private, saved_pol_id);
+}
+
 pub fn render_account_sheet(
     acc: &AccountView,
     snap: &AppSnapshot,
@@ -32,6 +45,9 @@ pub fn render_account_sheet(
     cx: &mut Context<CrystalApp>,
 ) -> impl IntoElement {
     let privacy_on = snap.settings.privacy_mode;
+    let private = draft.is_private;
+    let discard = acc.credentials.discard_only;
+    let hints = draft.login_hints(acc.credentials, snap.vault_error.is_some());
     let has_unsaved = draft.has_identity_edits(acc) || draft.has_credential_edits();
     let regions = [
         (Region::Us, status::region_label(Region::Us)),
@@ -51,7 +67,7 @@ pub fn render_account_sheet(
         .child(
             vstack(0.0)
                 .id("sheet-panel")
-                .w(px(460.0))
+                .w(px(ACCOUNT_SHEET_WIDTH))
                 .h_full()
                 .overflow_hidden()
                 .bg(theme.rail)
@@ -144,27 +160,24 @@ pub fn render_account_sheet(
                                 .child(
                                     seg_bar(36.0, theme)
                                         .child(seg_item("sheet-srv-retail", t("Retail PlayOnline"), !draft.is_private, theme, cx.listener(|this, _, _, cx| {
-                                            this.sheet_draft.is_private = false;
-                                            this.sheet_draft.close_lsb_change_password();
+                                            select_login(this, false);
                                             cx.notify();
                                         })))
                                         .child(seg_item("sheet-srv-lsb", t("Private Server"), draft.is_private, theme, cx.listener(|this, _, _, cx| {
-                                            this.sheet_draft.is_private = true;
+                                            select_login(this, true);
                                             cx.notify();
                                         }))),
                                 ),
                         )
                         .when(!draft.is_private, |el| {
-                            let pol_pass_placeholder = if acc.has_saved_credentials { "••••••••••••" } else { t("PlayOnline password") };
-                            let se_pass_placeholder = if acc.has_saved_credentials { "••••••••••••" } else { t("Password") };
-                            let pol_id_placeholder = if draft.opened_in_privacy && !acc.pol_id.is_empty() {
+                            let pol_id_placeholder = if draft.keeps_saved_pol_id() && !acc.pol_id.is_empty() {
                                 "••••••••"
                             } else {
                                 t("Your PlayOnline ID")
                             };
                             let pol_pass_too_long = pol_password_exceeds_limit(&draft.pol_password);
-                            let has_saved_creds = acc.has_saved_credentials;
-                            let pol_btn_lbl = if draft.pol_password.is_empty() && has_saved_creds { t("Change") } else if draft.show_pol_pass && !privacy_on { t("Hide") } else { t("Show") };
+                            let has_pol_pass = acc.credentials.pol_password;
+                            let pol_btn_lbl = if draft.pol_password.is_empty() && has_pol_pass { t("Change") } else if draft.show_pol_pass && !privacy_on { t("Hide") } else { t("Show") };
                             el.child(input_with_btn(
                                 SheetInput {
                                     id: "field-polid",
@@ -189,7 +202,7 @@ pub fn render_account_sheet(
                                         SheetInput {
                                             id: "field-polpass",
                                             label: t("PlayOnline password"),
-                                            placeholder: pol_pass_placeholder,
+                                            placeholder: t(hints.pol_password),
                                             value: &draft.pol_password,
                                             secret: !draft.show_pol_pass || privacy_on,
                                             focused: draft.active_field == Some(SheetField::PolPassword),
@@ -198,7 +211,7 @@ pub fn render_account_sheet(
                                         theme,
                                         focus_field(SheetField::PolPassword, cx),
                                         cx.listener(move |this, _, _, cx| {
-                                            match this.sheet_draft.handle_pol_pass_button(has_saved_creds, privacy_on) {
+                                            match this.sheet_draft.handle_pol_pass_button(has_pol_pass, privacy_on) {
                                                 Some(true) => {
                                                     this.clear_transient_inputs();
                                                     this.sheet_draft.active_field = Some(SheetField::PolPassword);
@@ -226,7 +239,7 @@ pub fn render_account_sheet(
                                         SheetInput {
                                             id: "field-user",
                                             label: t("Square Enix ID"),
-                                            placeholder: if acc.has_saved_credentials { t("Saved in vault") } else { t("Square Enix account ID") },
+                                            placeholder: t(hints.username),
                                             value: &draft.username,
                                             secret: privacy_on,
                                             focused: draft.active_field == Some(SheetField::Username),
@@ -257,7 +270,7 @@ pub fn render_account_sheet(
                                                         )
                                                     }),
                                             )
-                                            .child(text_input_box("field-pass", TextInput { placeholder: se_pass_placeholder, value: &draft.password, secret: !draft.show_se_pass || privacy_on, focused: draft.active_field == Some(SheetField::Password), height: 38.0 }, theme, focus_field(SheetField::Password, cx))),
+                                            .child(text_input_box("field-pass", TextInput { placeholder: t(hints.password), value: &draft.password, secret: !draft.show_se_pass || privacy_on, focused: draft.active_field == Some(SheetField::Password), height: 38.0 }, theme, focus_field(SheetField::Password, cx))),
                                     ),
                             )
                             .child(render_totp_section(
@@ -328,43 +341,42 @@ pub fn render_account_sheet(
                             )
                         })
                         .when(draft.is_private, |el| {
-                            el.child(render_private_server_controls(acc, snap, draft, theme, cx))
+                            el.child(render_private_server_controls(acc, snap, draft, &hints, theme, cx))
                         })
                         .child(
                             hbetween(8.0)
                                 .flex_wrap()
-                                .child(
-                                    hstack(7.0)
+                                .when(!draft.confirm_clear_vault || !hints.can_clear, |el| {
+                                    el.child(hstack(7.0)
                                         .flex_1()
                                         .min_w_0()
-                                        .child(icon("icons/check.svg", 12.0, 12.0, if acc.has_saved_credentials { theme.ok } else { theme.sub }).flex_shrink_0())
-                                        .child(
-                                            txt(
-                                                11.5,
-                                                theme.sub,
-                                                if draft.is_private {
-                                                    t("Saved encrypted on this PC. Sent only to your private server.")
-                                                } else {
-                                                    t("Saved encrypted on this PC. Sent only to PlayOnline.")
-                                                },
-                                            )
-                                            .flex_1()
-                                            .min_w_0(),
-                                        ),
-                                )
-                                .when(acc.has_saved_credentials, |el| {
+                                        .when(hints.saved, |row| {
+                                            row.child(icon("icons/check.svg", 12.0, 12.0, theme.ok).flex_shrink_0())
+                                        })
+                                        .child(txt(11.5, theme.sub, t(hints.summary)).flex_1().min_w_0()))
+                                })
+                                .when(hints.can_clear, |el| {
                                     if draft.confirm_clear_vault {
                                         el.child(inline_confirm_bar(
                                             "sheet-clear-vault",
-                                            t("Clear vault?"),
-                                            t("Clear"),
+                                            t(match (discard, private) {
+                                                (true, true) => "Discard private edits?",
+                                                (true, false) => "Discard retail edits?",
+                                                (false, true) => "Clear private login?",
+                                                (false, false) => "Clear retail login?",
+                                            }),
+                                            t(if discard { "Discard" } else { "Clear" }),
                                             theme,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.sheet_draft.confirm_clear_vault = false;
-                                                if let Some(live_idx) = resolve_sheet_idx(this) {
-                                                    this.dispatch(EngineAction::ClearAccountCredentials(live_idx), cx);
-                                                } else {
-                                                    cx.notify();
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Some(idx) = resolve_sheet_idx(this)
+                                                    && this.sheet_draft.confirm_clear_login(private)
+                                                {
+                                                    let action = if discard {
+                                                        EngineAction::DiscardLoginEdits { idx, private }
+                                                    } else {
+                                                        EngineAction::ClearAccountCredentialsFor { idx, private }
+                                                    };
+                                                    this.dispatch(action, cx);
                                                 }
                                             }),
                                             cx.listener(|this, _, _, cx| {
@@ -374,7 +386,7 @@ pub fn render_account_sheet(
                                         ))
                                     } else {
                                         el.child(
-                                            bold_txt(11.5, theme.danger, t("Clear saved"))
+                                            bold_txt(11.5, theme.danger, t(if discard { "Discard edits" } else { "Clear login" }))
                                                 .id("sheet-clear-vault")
                                                 .flex_shrink_0()
                                                 .hover(|s| s.opacity(0.85))
@@ -424,8 +436,9 @@ pub fn render_account_sheet(
                                 })
                                 .child(action_btn("sheet-footer-cancel", t("Cancel"), false, theme, cx.listener(|this, _, _, cx| this.close_sheet(cx))))
                                 .child(action_btn("sheet-footer-save", t("Save"), true, theme, cx.listener(|this, _, _, cx| {
-                                    let _ = commit_sheet_draft(this, cx);
-                                    this.close_sheet(cx);
+                                    if commit_sheet_draft(this, cx).is_some() {
+                                        this.close_sheet(cx);
+                                    }
                                 }))),
                         ),
                 ),

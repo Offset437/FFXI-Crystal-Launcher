@@ -20,26 +20,26 @@ enum PrimaryUpdateAction {
     None,
     CheckRetailUpdates,
     UpdateInstall,
+    RepairInstall,
 }
 
 fn resolve_primary_update_action(
     has_primary_retail: bool,
-    ffxi_installed: bool,
+    dirs_installed: (bool, bool),
     any_needs_upd: bool,
     update_job_active: bool,
     status: &InstallUpdateStatus,
 ) -> PrimaryUpdateAction {
     if !has_primary_retail
-        || !ffxi_installed
+        || dirs_installed != (true, true)
         || update_job_active
         || matches!(status, InstallUpdateStatus::Checking)
     {
         return PrimaryUpdateAction::None;
     }
-    if any_needs_upd {
-        return PrimaryUpdateAction::UpdateInstall;
-    }
     match status {
+        InstallUpdateStatus::RegistrationFailed => PrimaryUpdateAction::RepairInstall,
+        _ if any_needs_upd => PrimaryUpdateAction::UpdateInstall,
         InstallUpdateStatus::UpdateAvailable { .. } | InstallUpdateStatus::Error(_) => {
             PrimaryUpdateAction::UpdateInstall
         }
@@ -47,6 +47,38 @@ fn resolve_primary_update_action(
         InstallUpdateStatus::Checking | InstallUpdateStatus::UpToDate { .. } => {
             PrimaryUpdateAction::None
         }
+    }
+}
+
+fn primary_update_labels(
+    status: &InstallUpdateStatus,
+    any_needs_upd: bool,
+) -> (&'static str, &'static str) {
+    match status {
+        InstallUpdateStatus::Checking => ("Checking…", "Contacting Square Enix patch server…"),
+        InstallUpdateStatus::RegistrationFailed => ("Retry repair", "Files verified · Registration failed"),
+        InstallUpdateStatus::Error(_) => ("Retry update", "Patch server check failed · Click Retry update"),
+        InstallUpdateStatus::UpdateAvailable { .. } => ("Update now", "Official patch ready · Click Update now or press Play"),
+        _ if any_needs_upd => ("Update now", "Needs initial patch · Click Update now or press Play"),
+        InstallUpdateStatus::UpToDate { .. } => ("Up to date", "Latest official version · Click Check files to verify"),
+        InstallUpdateStatus::Unknown => ("Check now", "Compares directly with Square Enix POLP servers"),
+    }
+}
+
+fn show_install_job(stage: InstallStage, registration_failed: bool) -> bool {
+    !registration_failed || stage != InstallStage::Completed
+}
+
+fn playonline_label(status: &InstallUpdateStatus, has_version: bool) -> &'static str {
+    match status {
+        InstallUpdateStatus::RegistrationFailed => "Registration failed",
+        InstallUpdateStatus::Checking => "Checking…",
+        InstallUpdateStatus::UpToDate { .. }
+        | InstallUpdateStatus::UpdateAvailable { pol_needs_update: false, .. } => "Up to date",
+        InstallUpdateStatus::UpdateAvailable { .. } => "Update needed",
+        _ if !has_version => "Update needed",
+        InstallUpdateStatus::Error(_) => "Check failed",
+        InstallUpdateStatus::Unknown => "Not checked",
     }
 }
 
@@ -71,6 +103,7 @@ pub fn render_downloads_page(
     let primary_status = primary_retail.and_then(|i| snap.install_update_status.get(&i.id)).cloned().unwrap_or(InstallUpdateStatus::Unknown);
     let privacy_on = snap.settings.privacy_mode;
     let (ffxi_installed, pol_installed) = primary_dirs_installed;
+    let both_installed = ffxi_installed && pol_installed;
     let ffxi_ver_label = if primary_retail.is_some() && !ffxi_installed {
         t("Not installed").into()
     } else {
@@ -89,28 +122,33 @@ pub fn render_downloads_page(
             InstallUpdateStatus::UpdateAvailable { pol_local, pol_server, pol_needs_update: true, .. } => {
                 format!("{} → {}", pol_local.as_deref().unwrap_or(t("Unpatched")), pol_server)
             }
+            InstallUpdateStatus::UpdateAvailable { pol_server, .. } => pol_server.clone(),
             InstallUpdateStatus::UpToDate { pol_ver, .. } => pol_ver.clone(),
             _ => pol_ver.clone().unwrap_or_else(|| t("Unpatched").into()),
         }
     };
     let ffxi_needs_upd = ffxi_installed
         && matches!(primary_status, InstallUpdateStatus::UpdateAvailable { ffxi_needs_update: true, .. });
-    let pol_needs_upd = pol_installed
-        && matches!(primary_status, InstallUpdateStatus::UpdateAvailable { pol_needs_update: true, .. });
     let has_primary_retail = primary_retail.is_some();
     let any_needs_upd = has_primary_retail
-        && ffxi_installed
-        && (primary_status.needs_update() || ffxi_ver.is_none() || (pol_installed && pol_ver.is_none()));
+        && both_installed
+        && (primary_status.needs_update() || ffxi_ver.is_none() || pol_ver.is_none());
     let pol_dir_label = primary_any.map(|i| i.pol_dir.as_str()).filter(|s| !s.is_empty()).map(|s| redact_user_path(s, privacy_on)).unwrap_or_else(|| t("Not detected").into());
     let game_dir_label = primary_any.map(|i| i.ffxi_dir.as_str()).filter(|s| !s.is_empty()).map(|s| redact_user_path(s, privacy_on)).unwrap_or_else(|| t("Not selected").into());
     let extra_installs: Vec<_> = snap.installations.iter().filter(|i| primary_any.is_none_or(|p| p.id != i.id)).collect();
-    let install_job = snap.install_job.as_ref();
     let job = snap.update_job.as_ref();
-    let fill_pct = install_job.filter(|j| j.active).map(|j| j.percent)
+    let registration_failed = matches!(primary_status, InstallUpdateStatus::RegistrationFailed);
+    // An earlier completed installation must not obscure a later repair failure.
+    let install_job = snap
+        .install_job
+        .as_ref()
+        .filter(|j| show_install_job(j.stage, registration_failed));
+    let unknown_install_total = install_job.is_some_and(|j| j.display_percent().is_none());
+    let fill_pct = install_job.filter(|j| j.active).map(|j| j.display_percent().unwrap_or(0))
         .or_else(|| job.filter(|j| j.active).map(|j| j.percent))
-        .or_else(|| install_job.map(|j| j.percent))
+        .or_else(|| install_job.and_then(|j| j.display_percent()))
         .or_else(|| job.map(|j| j.percent))
-        .unwrap_or(0);
+        .unwrap_or(0).min(100);
     let crystal_h = 320.0_f32;
     let inst_status = &snap.installer_status;
     let inst_region = snap.installer_region;
@@ -158,13 +196,14 @@ pub fn render_downloads_page(
                         InstallStage::Cancelled => theme.warn,
                         _ => theme.ice,
                     };
-                    let stats = if ij.bytes_total > 0 {
-                        format!("{} / {}", format_bytes(ij.bytes_done), format_bytes(ij.bytes_total))
-                    } else if ij.parts_total > 0 {
-                        fmt::parts_progress(ij.parts_done, ij.parts_total)
-                    } else {
-                        String::new()
-                    };
+                    let stats = ij.display_bytes().unwrap_or_else(|| {
+                        // Setup is a single job even when it reads several media volumes.
+                        if ij.parts_total > 1 && !ij.active {
+                            fmt::parts_progress(ij.parts_done, ij.parts_total)
+                        } else {
+                            String::new()
+                        }
+                    });
                     let cancel = ij.active.then(|| {
                         let label = if ij.stage == InstallStage::RunningSetup {
                             t("× Cancel")
@@ -178,7 +217,7 @@ pub fn render_downloads_page(
                     el.child(dl_progress_card(
                         DlProgressCard {
                             title: fmt::official_installer_header(ij.region.label(), &ij.step),
-                            percent: ij.percent,
+                            percent: ij.display_percent(),
                             active: ij.active,
                             is_error: ij.stage == InstallStage::Error,
                             accent,
@@ -214,7 +253,7 @@ pub fn render_downloads_page(
                     el.child(dl_progress_card(
                         DlProgressCard {
                             title: format!("{} · {}", j.install_name, j.step),
-                            percent: j.percent,
+                            percent: Some(j.percent),
                             active: j.active,
                             is_error,
                             accent,
@@ -260,47 +299,26 @@ pub fn render_downloads_page(
                             let is_checking = matches!(primary_status, InstallUpdateStatus::Checking);
                             let primary_action = resolve_primary_update_action(
                                 has_primary_retail,
-                                ffxi_installed,
+                                primary_dirs_installed,
                                 any_needs_upd,
                                 update_job_active,
                                 &primary_status,
                             );
-                            let show_primary_pill = any_needs_upd && !is_checking && !update_job_active;
-                            let ffxi_ok = has_primary_retail && ffxi_installed && primary_status.is_up_to_date() && !ffxi_needs_upd;
-                            let status_badge = t(if !has_primary_retail {
-                                if snap.installations.is_empty() { "Not installed" } else { "Patch-locked" }
-                            } else if !ffxi_installed {
-                                "Not installed"
-                            } else if is_checking {
-                                "Checking…"
-                            } else if any_needs_upd {
-                                "Update now"
-                            } else {
-                                match &primary_status {
-                                    InstallUpdateStatus::UpToDate { .. } => "Up to date",
-                                    InstallUpdateStatus::Error(_) => "Retry update",
-                                    _ => "Check now",
+                            let show_primary_pill = both_installed && (registration_failed || any_needs_upd) && !is_checking && !update_job_active;
+                            let ffxi_ok = has_primary_retail && both_installed && primary_status.is_up_to_date() && !ffxi_needs_upd;
+                            let (badge, hint) = if !has_primary_retail {
+                                if snap.installations.is_empty() {
+                                    ("Not installed", "Compares directly with Square Enix POLP servers")
+                                } else {
+                                    ("Patch-locked", "Patch-locked (Private Servers)")
                                 }
-                            });
-                            let status_sub = t(if has_primary_retail && !ffxi_installed {
-                                "Run Install PlayOnline and FFXI below, or click Browse… beside Game folder"
-                            } else if !has_primary_retail && !snap.installations.is_empty() {
-                                "Patch-locked (Private Servers)"
+                            } else if !both_installed {
+                                let missing = if ffxi_installed { "Missing viewer" } else { "Not installed" };
+                                (missing, "Run Install PlayOnline and FFXI below, or click Browse… beside Game folder")
                             } else {
-                                match &primary_status {
-                                    InstallUpdateStatus::UpToDate { .. } => "Latest official version · Click Check files to verify",
-                                    InstallUpdateStatus::Checking => "Contacting Square Enix patch server…",
-                                    InstallUpdateStatus::UpdateAvailable { .. } => "Official patch ready · Click Update now or press Play",
-                                    InstallUpdateStatus::Error(_) => "Patch server check failed · Click Retry update",
-                                    InstallUpdateStatus::Unknown => {
-                                        if any_needs_upd {
-                                            "Needs initial patch · Click Update now or press Play"
-                                        } else {
-                                            "Compares directly with Square Enix POLP servers"
-                                        }
-                                    }
-                                }
-                            });
+                                primary_update_labels(&primary_status, any_needs_upd)
+                            };
+                            let (status_badge, status_sub) = (t(badge), t(hint));
                             vstack(4.0)
                                 .child(
                                     hstack(12.0)
@@ -321,7 +339,7 @@ pub fn render_downloads_page(
                                         .child(
                                             bold_txt(
                                                 13.0,
-                                                if !has_primary_retail || !ffxi_installed { theme.warn } else if show_primary_pill { theme.ice_ink } else if ffxi_ok { theme.ok } else { theme.ice },
+                                                if !has_primary_retail || !both_installed { theme.warn } else if show_primary_pill { theme.ice_ink } else if ffxi_ok { theme.ok } else { theme.ice },
                                                 status_badge,
                                             )
                                             .id("dl-update-primary")
@@ -334,6 +352,11 @@ pub fn render_downloads_page(
                                                     match primary_action {
                                                         PrimaryUpdateAction::CheckRetailUpdates => {
                                                             this.dispatch(EngineAction::CheckRetailUpdates, cx);
+                                                        }
+                                                        PrimaryUpdateAction::RepairInstall => {
+                                                            if let Some(ref id) = rid {
+                                                                this.dispatch(EngineAction::RepairInstall(id.clone()), cx);
+                                                            }
                                                         }
                                                         PrimaryUpdateAction::UpdateInstall => {
                                                             if let Some(ref id) = rid {
@@ -349,8 +372,18 @@ pub fn render_downloads_page(
                                 .child(txt(12.0, theme.faint, t("Checks and downloads updates directly from Square Enix's patch servers.")).pl(px(24.0)))
                         })
                         .child({
-                            let pol_ok = pol_installed && primary_status.is_up_to_date() && !pol_needs_upd;
-                            let pol_warn = !pol_installed || pol_needs_upd || pol_ver.is_none();
+                            let pol_badge = if !pol_installed {
+                                "Not installed"
+                            } else if !has_primary_retail {
+                                "Patch-locked"
+                            } else {
+                                playonline_label(&primary_status, pol_ver.is_some())
+                            };
+                            let pol_ok = pol_installed && matches!(primary_status,
+                                InstallUpdateStatus::UpToDate { .. }
+                                | InstallUpdateStatus::UpdateAvailable { pol_needs_update: false, .. });
+                            let pol_warn = !pol_installed || pol_ver.is_none() || registration_failed
+                                || matches!(primary_status, InstallUpdateStatus::Error(_) | InstallUpdateStatus::UpdateAvailable { .. });
                             hstack(12.0)
                                 .child(
                                     hstack(10.0)
@@ -370,7 +403,7 @@ pub fn render_downloads_page(
                                 .child(bold_txt(
                                     13.0,
                                     if pol_ok { theme.ok } else if pol_warn { theme.warn } else { theme.ice },
-                                    t(if pol_ok { "Up to date" } else if !pol_installed { "Not installed" } else if pol_needs_upd || pol_ver.is_none() { "Update needed" } else { "Checking…" }),
+                                    t(pol_badge),
                                 ))
                         })
                         .child(
@@ -651,14 +684,24 @@ pub fn render_downloads_page(
         )
         .when(!small, |el| {
             let gauge_active = install_job.is_some_and(|j| j.active) || job.is_some_and(|j| j.active);
-            let up_to_date = !gauge_active && primary_status.is_up_to_date() && ffxi_installed;
-            let gauge_title = if gauge_active || fill_pct > 0 { format!("{fill_pct}%") } else if up_to_date { t("Up to date").into() } else { t("Ready").into() };
+            let up_to_date = !gauge_active && primary_status.is_up_to_date() && both_installed;
+            let gauge_title = if registration_failed && !gauge_active {
+                t("Repair failed").into()
+            } else if unknown_install_total {
+                t("Working").into()
+            } else if gauge_active || fill_pct > 0 {
+                format!("{fill_pct}%")
+            } else if up_to_date {
+                t("Up to date").into()
+            } else {
+                t("Ready").into()
+            };
             let gauge_sub = install_job.filter(|j| j.active).map(|j| j.step.clone())
                 .or_else(|| job.filter(|j| j.active).map(|j| j.step.clone()))
                 .unwrap_or_else(|| if up_to_date { t("Crystal Gauge · Verified").into() } else { t("Crystal Gauge").into() });
             let display_fill_pct = if up_to_date && fill_pct == 0 { 100u8 } else { fill_pct };
             let display_fill_h = (crystal_h * (display_fill_pct as f32 / 100.0)).round();
-            let title_col = if up_to_date { theme.ok } else { theme.ink };
+            let title_col = if registration_failed { theme.danger } else if up_to_date { theme.ok } else { theme.ink };
             let title_el = if is_japanese() && !gauge_title.is_ascii() {
                 bold_txt(17.0, title_col, gauge_title)
             } else {
@@ -709,7 +752,7 @@ fn smart_mono_txt(size: f32, color: Hsla, content: String) -> Div {
 
 struct DlProgressCard {
     title: String,
-    percent: u8,
+    percent: Option<u8>,
     active: bool,
     is_error: bool,
     accent: Hsla,
@@ -726,11 +769,11 @@ fn dl_progress_card(p: DlProgressCard, theme: SkylineTheme) -> Div {
                 .child(bold_txt(14.5, theme.ink, p.title).flex_1().min_w_0().overflow_hidden())
                 .child(
                     hstack(10.0)
-                        .child(mono_txt(13.0, p.accent, format!("{}%", p.percent)).font_weight(FontWeight::SEMIBOLD))
+                        .when_some(p.percent, |r, pct| r.child(mono_txt(13.0, p.accent, format!("{pct}%")).font_weight(FontWeight::SEMIBOLD)))
                         .when_some(p.cancel_btn, |r, b| r.child(b)),
                 ),
         )
-        .child(progress_bar(p.percent, 5.0, p.accent, theme.field))
+        .when_some(p.percent, |r, pct| r.child(progress_bar(pct, 5.0, p.accent, theme.field)))
         .child(
             hbetween(12.0)
                 .child(smart_mono_txt(11.5, if p.is_error { theme.danger } else { theme.sub }, p.detail).flex_1().min_w_0().overflow_hidden())
@@ -855,37 +898,121 @@ mod tests {
     use super::*;
 
     #[core::prelude::v1::test]
+    fn failed_registration_does_not_hide_a_followup_installer_error() {
+        assert!(show_install_job(InstallStage::Completed, false));
+        assert!(!show_install_job(InstallStage::Completed, true));
+        assert!(show_install_job(InstallStage::RunningSetup, true));
+        assert!(show_install_job(InstallStage::Error, true));
+        assert!(show_install_job(InstallStage::Cancelled, true));
+    }
+
+    #[core::prelude::v1::test]
+    fn playonline_only_shows_checking_during_a_check() {
+        let failed = InstallUpdateStatus::Error("offline".into());
+        assert_eq!(playonline_label(&failed, true), "Check failed");
+        assert_eq!(playonline_label(&failed, false), "Update needed");
+        assert_eq!(playonline_label(&InstallUpdateStatus::Unknown, true), "Not checked");
+        assert_eq!(playonline_label(&InstallUpdateStatus::Unknown, false), "Update needed");
+        assert_eq!(playonline_label(&InstallUpdateStatus::Checking, true), "Checking…");
+        assert_eq!(playonline_label(&InstallUpdateStatus::RegistrationFailed, true), "Registration failed");
+        let game_only = InstallUpdateStatus::UpdateAvailable {
+            pol_local: Some("1".into()), pol_server: "1".into(), pol_needs_update: false,
+            ffxi_local: Some("2".into()), ffxi_server: "3".into(), ffxi_needs_update: true,
+        };
+        assert_eq!(playonline_label(&game_only, true), "Up to date");
+    }
+
+    #[core::prelude::v1::test]
+    fn failed_patch_check_offers_retry_even_without_local_versions() {
+        let failed = InstallUpdateStatus::Error("offline".into());
+        for needs_update in [false, true] {
+            assert_eq!(
+                resolve_primary_update_action(true, (true, true), needs_update, false, &failed),
+                PrimaryUpdateAction::UpdateInstall
+            );
+            assert_eq!(
+                primary_update_labels(&failed, needs_update),
+                ("Retry update", "Patch server check failed · Click Retry update")
+            );
+        }
+        assert_eq!(primary_update_labels(&InstallUpdateStatus::Unknown, true).0, "Update now");
+        assert_eq!(primary_update_labels(&InstallUpdateStatus::Unknown, false).0, "Check now");
+        assert_eq!(primary_update_labels(&InstallUpdateStatus::Checking, true).0, "Checking…");
+        assert_eq!(primary_update_labels(&InstallUpdateStatus::RegistrationFailed, true).0, "Retry repair");
+    }
+
+    #[core::prelude::v1::test]
     fn primary_update_action_gates_patch_locked_checking_unknown_and_up_to_date() {
         // Patch-locked / missing retail install is never clickable.
         assert_eq!(
-            resolve_primary_update_action(false, true, false, false, &InstallUpdateStatus::Unknown),
+            resolve_primary_update_action(
+                false,
+                (true, true),
+                false,
+                false,
+                &InstallUpdateStatus::Unknown
+            ),
             PrimaryUpdateAction::None
         );
         // Missing game directory is never clickable.
         assert_eq!(
-            resolve_primary_update_action(true, false, true, false, &InstallUpdateStatus::Unknown),
+            resolve_primary_update_action(
+                true,
+                (false, true),
+                true,
+                false,
+                &InstallUpdateStatus::Unknown
+            ),
             PrimaryUpdateAction::None
         );
+        // A game-only prefix also cannot run a dual-product update or repair.
+        for status in [
+            InstallUpdateStatus::Unknown,
+            InstallUpdateStatus::RegistrationFailed,
+        ] {
+            assert_eq!(
+                resolve_primary_update_action(true, (true, false), true, false, &status),
+                PrimaryUpdateAction::None
+            );
+        }
         // Active update job suppresses clicks.
         assert_eq!(
-            resolve_primary_update_action(true, true, true, true, &InstallUpdateStatus::Unknown),
+            resolve_primary_update_action(
+                true,
+                (true, true),
+                true,
+                true,
+                &InstallUpdateStatus::Unknown
+            ),
             PrimaryUpdateAction::None
         );
         // Checking status is a no-op even when unpatched (`any_needs_upd == true`).
         assert_eq!(
-            resolve_primary_update_action(true, true, true, false, &InstallUpdateStatus::Checking),
+            resolve_primary_update_action(
+                true,
+                (true, true),
+                true,
+                false,
+                &InstallUpdateStatus::Checking
+            ),
             PrimaryUpdateAction::None
         );
         // Retail install with Unknown status and versions present dispatches CheckRetailUpdates.
         assert_eq!(
-            resolve_primary_update_action(true, true, false, false, &InstallUpdateStatus::Unknown),
+            resolve_primary_update_action(
+                true,
+                (true, true),
+                false,
+                false,
+                &InstallUpdateStatus::Unknown
+            ),
             PrimaryUpdateAction::CheckRetailUpdates
         );
         // Retail install that is UpToDate is not clickable.
         assert_eq!(
             resolve_primary_update_action(
                 true,
-                true,
+                (true, true),
                 false,
                 false,
                 &InstallUpdateStatus::UpToDate {
@@ -895,15 +1022,33 @@ mod tests {
             ),
             PrimaryUpdateAction::None
         );
+        for needs_update in [true, false] {
+            assert_eq!(
+                resolve_primary_update_action(
+                    true,
+                    (true, true),
+                    needs_update,
+                    false,
+                    &InstallUpdateStatus::RegistrationFailed
+                ),
+                PrimaryUpdateAction::RepairInstall
+            );
+        }
         // Retail install needing update or retrying error dispatches UpdateInstall.
         assert_eq!(
-            resolve_primary_update_action(true, true, true, false, &InstallUpdateStatus::Unknown),
+            resolve_primary_update_action(
+                true,
+                (true, true),
+                true,
+                false,
+                &InstallUpdateStatus::Unknown
+            ),
             PrimaryUpdateAction::UpdateInstall
         );
         assert_eq!(
             resolve_primary_update_action(
                 true,
-                true,
+                (true, true),
                 false,
                 false,
                 &InstallUpdateStatus::Error("timeout".into())

@@ -1,14 +1,12 @@
 use super::types::{AccountLamp, LastUpdateResult};
-use super::Engine;
+use super::{Engine, RetailStatusReply, XIrisJobResult};
 use super::launch_ops::reason_indicates_maintenance;
 use super::totp_pacing::drain_due_deferred_totp;
 use super::types::SocialWorkerResult;
 use super::updates_tools::probe_install_versions;
 
 use crate::discord::DiscordStatus;
-use crate::discovery::{
-    has_live_ffxi_window_for_account, probe_game_compat_for_install, probe_system_health,
-};
+use crate::discovery::{probe_game_compat_for_install, probe_system_health};
 use crate::graphics::XIrisUpdateState;
 use crate::installer::InstallStage;
 use crate::pol::PolSocialState;
@@ -28,6 +26,10 @@ impl Engine {
     /// When `ui_visible` is `false` (unfocused, minimized, or hidden in tray), routine 1 Hz FPS
     /// telemetry ticks update internal session state without flagging a UI redraw.
     pub fn poll_events_with_visibility(&mut self, ui_visible: bool) -> bool {
+        self.poll_with_account_editor(ui_visible, false)
+    }
+
+    pub fn poll_with_account_editor(&mut self, ui_visible: bool, editor_open: bool) -> bool {
         let mut changed = false;
         self.drain_hotkey_errors();
         while let Ok(hk) = self.hotkey_rx.try_recv() {
@@ -77,26 +79,39 @@ impl Engine {
             }
             changed = true;
         }
-        while let Ok((prog, installed_ver)) = self.xiris_job_rx.try_recv() {
+        while let Ok((prog, result)) = self.xiris_job_rx.try_recv() {
             let mut should_check_xiris = false;
-            let mut finished_ok = false;
+            let mut resume_hosts = false;
             if !prog.active {
                 if let Some(ref err) = prog.error {
                     self.logs.error("graphics", err.clone());
                 } else {
                     self.logs.info("graphics", prog.step.clone());
-                    finished_ok = true;
-                    if let Some(version) = installed_ver {
-                        self.xiris_update = XIrisUpdateState::UpToDate { version };
-                    } else {
-                        self.xiris_update = XIrisUpdateState::Idle;
-                        should_check_xiris = true;
-                    }
+                    resume_hosts = true;
                 }
-                self.refresh_fs_probe_cache();
+                if let Some(XIrisJobResult::ReShade { digest, state, preset }) = result {
+                    self.cached_xiris_reshade = state;
+                    self.cached_xiris_preset = preset;
+                    if let Some(hash) = digest {
+                        self.config.settings.xiris_reshade_sha256 = Some(hash);
+                        self.save_config();
+                    }
+                    // A rejected ReShade edit leaves the renderer intact.
+                    resume_hosts = self.cached_xiris_installed;
+                } else {
+                    if prog.error.is_none() {
+                        if let Some(XIrisJobResult::Release(version)) = result {
+                            self.xiris_update = XIrisUpdateState::UpToDate { version };
+                        } else {
+                            self.xiris_update = XIrisUpdateState::Idle;
+                            should_check_xiris = true;
+                        }
+                    }
+                    self.refresh_fs_probe_cache();
+                }
             }
             self.xiris_job = (prog.active || prog.error.is_some()).then_some(prog);
-            if finished_ok {
+            if resume_hosts {
                 self.on_wrapper_ready(GraphicsWrapper::XIris);
             }
             #[cfg(not(test))]
@@ -159,22 +174,6 @@ impl Engine {
         if auto_download_release {
             self.download_launcher_update();
         }
-        while let Ok(res) = self.release_apply_rx.try_recv() {
-            match res {
-                Ok(()) => {
-                    self.logs.info(
-                        "release",
-                        "Self-update helper launched — restarting Crystal Launcher into the new version",
-                    );
-                    self.restart_requested = true;
-                }
-                Err(err) => {
-                    self.logs.warn("release", &err);
-                    self.release_update = ReleaseUpdateState::Failed(err);
-                }
-            }
-            changed = true;
-        }
         while let Ok(prog) = self.prereq_rx.try_recv() {
             if !prog.active {
                 if let Some(ref err) = prog.error {
@@ -213,6 +212,41 @@ impl Engine {
         // Keep Linux Wayland compositors' authoritative window focus synced into live Wine hosts
         // so Eco / Zero-GPU / Ghost activate immediately whenever focus moves to native apps.
         self.sync_compositor_focus(false);
+
+        // A server result drained above may have staged an unsaved login in this very poll.
+        while let Ok(result) = self.release_apply_rx.try_recv() {
+            changed = true;
+            let pending = self.vault.has_pending_sign_ins();
+            let result = match result {
+                Ok((ready, downloaded))
+                    if pending || self.lsb_state.is_op_busy() || editor_open =>
+                {
+                    ready.defer();
+                    self.release_update = downloaded;
+                    self.logs.warn(
+                        "release",
+                        crate::t(if pending {
+                            "Retry on Home to save sign-in changes before restarting."
+                        } else {
+                            "Finish editing the account, then select Install & Restart again."
+                        }),
+                    );
+                    continue;
+                }
+                Ok((ready, _)) => ready.restart(),
+                Err(err) => Err(err),
+            };
+            match result {
+                Ok(()) => {
+                    self.logs.info("release", "Self-update helper launched — restarting Crystal Launcher into the new version");
+                    self.restart_requested = true;
+                }
+                Err(err) => {
+                    self.logs.warn("release", &err);
+                    self.release_update = ReleaseUpdateState::Failed(err);
+                }
+            }
+        }
         changed
     }
 
@@ -221,7 +255,21 @@ impl Engine {
         let mut settled_installs: Vec<(String, bool, bool)> = Vec::new();
         let mut launch_after_check_ready: Vec<usize> = Vec::new();
         let mut start_update_after_check: Vec<(String, Vec<usize>)> = Vec::new();
-        while let Ok((inst_id, status)) = self.update_status_rx.try_recv() {
+        while let Ok(reply) = self.update_status_rx.try_recv() {
+            let (inst_id, status) = match reply {
+                RetailStatusReply::Reinstalled(region, prefix) => {
+                    self.clear_repaired_install(region, prefix.as_deref());
+                    changed = true;
+                    continue;
+                }
+                RetailStatusReply::Repaired(id, status) => (id, status),
+                RetailStatusReply::Status(id, status) => {
+                    if matches!(self.install_update_status.get(&id), Some(InstallUpdateStatus::RegistrationFailed)) {
+                        continue;
+                    }
+                    (id, status)
+                }
+            };
             let mut is_up_to_date = false;
             let mut allow_local_park = false;
             let mut needs_update = false;
@@ -338,12 +386,16 @@ impl Engine {
                 if prog.succeeded {
                     self.logs
                         .info("updater", format!("{}: {summary}", prog.install_name));
+                } else if prog.failed {
+                    self.logs
+                        .error("updater", format!("{}: {summary}", prog.install_name));
                 } else {
                     self.logs
                         .warn("updater", format!("{}: {summary}", prog.install_name));
                 }
             }
             if !prog.active {
+                self.update_target = None;
                 update_finished = true;
                 self.install_versions = probe_install_versions(&self.config.installations);
                 self.game_compat = probe_game_compat_for_install(
@@ -446,6 +498,7 @@ impl Engine {
         let mut tool_job_finished = false;
         while let Ok(prog) = self.tool_install_rx.try_recv() {
             if !prog.active {
+                self.windower_deps_drive = None;
                 tool_job_finished = true;
                 if prog.succeeded {
                     self.logs.info(
@@ -560,21 +613,27 @@ impl Engine {
             && self.sessions.values().any(|s| s.external_live)
         {
             self.last_external_window_poll = Instant::now();
-            let comp = self.linux_compositor;
             for acc in &self.config.accounts {
-                let is_ext = self
-                    .sessions
-                    .get(&acc.id)
-                    .is_some_and(|s| s.external_live && !self.supervisor.has_host(&acc.id));
-                if is_ext && !has_live_ffxi_window_for_account(comp, &acc.name) {
-                    if let Some(s) = self.sessions.get_mut(&acc.id) {
-                        s.external_live = false;
-                        s.shutdown_requested = false;
-                        s.lamp = AccountLamp::Ready;
-                        s.status_text = "Ready".into();
-                        s.started_at = None;
-                        s.started_clock = None;
-                    }
+                if !self.sessions.get(&acc.id).is_some_and(|s| s.external_live)
+                    || self.supervisor.has_host(&acc.id)
+                {
+                    continue;
+                }
+                let probe = self.external_game_probe(acc);
+                let Some(s) = self.sessions.get_mut(&acc.id) else {
+                    continue;
+                };
+                // A game may change titles on zoning. Keep its original process
+                // pinned for duplicate-login protection, never for a new close.
+                if !probe.detected && !s.external_window.is_some_and(|w| w.still_running()) {
+                    s.external_live = false;
+                    s.external_window = None;
+                    s.external_manual = false;
+                    s.shutdown_requested = false;
+                    s.lamp = AccountLamp::Ready;
+                    s.status_text = "Ready".into();
+                    s.started_at = None;
+                    s.started_clock = None;
                     self.logs.info(
                         "engine",
                         format!(
@@ -583,11 +642,19 @@ impl Engine {
                         ),
                     );
                     changed = true;
+                } else if !s.external_manual && probe.window != s.external_window {
+                    s.external_manual = true;
+                    s.shutdown_requested = false;
+                    s.status_text = "Use /shutdown in FFXI".into();
+                    changed = true;
                 }
             }
         }
 
         let now_inst = Instant::now();
+        if !self.config.settings.auto_relaunch_crashes {
+            changed |= self.cancel_all_scheduled_relaunches();
+        }
         let mut due_crash_relaunches: Vec<String> = Vec::new();
         self.pending_crash_relaunches.retain(|id, due| {
             if now_inst >= *due {
@@ -674,6 +741,53 @@ impl Engine {
             }
         }
 
+        // Drain sibling launches held briefly while a cold Linux Wine/Proton container finishes
+        // booting its first anchor (`Hello`), evaluated one-by-one so if the anchor exits early
+        // only the next queued box promotes to anchor.
+        changed |= self.flush_deferred_lsb_spawns(now_inst);
+        if !self.pending_cold_launches.is_empty() {
+            let mut still_waiting = Vec::new();
+            let queued = std::mem::take(&mut self.pending_cold_launches);
+            for item in queued {
+                let Some(idx) = self
+                    .config
+                    .accounts
+                    .iter()
+                    .position(|a| a.id == item.account_id)
+                else {
+                    continue;
+                };
+                let wait = self
+                    .config
+                    .installations
+                    .iter()
+                    .find(|i| i.id == self.config.accounts[idx].install_id)
+                    .is_some_and(|inst| {
+                        self.should_wait_for_cold_prefix_anchor(
+                            &item.account_id,
+                            inst,
+                            Some(item.waiting_since),
+                            now_inst,
+                        )
+                    });
+                if wait {
+                    still_waiting.push(item);
+                } else {
+                    if let Some(sess) = self.sessions.get_mut(&item.account_id)
+                        && !self.supervisor.has_host(&item.account_id)
+                        && sess.lamp == AccountLamp::Working
+                    {
+                        sess.lamp = AccountLamp::Ready;
+                        sess.status_text = "Ready".into();
+                    }
+                    self.launch_index_inner(idx, false);
+                    changed = true;
+                }
+            }
+            still_waiting.append(&mut self.pending_cold_launches);
+            self.pending_cold_launches = still_waiting;
+        }
+
         // Drain any staggered background (or deferred manual) Pre-Sign-In requests whose due time arrived.
         let mut due_presigns = Vec::new();
         self.pending_presigns.retain(|p| {
@@ -698,26 +812,19 @@ impl Engine {
                         anchor_wait_started: item.anchor_wait_started,
                     });
                 } else {
-                    // On Linux, if a cold Wine/Proton host with the same graphics wrapper is still
-                    // booting on this prefix (not yet connected via `Hello`), hold sibling
-                    // pre-sign-ins briefly (capped at 15s) so they launch via instant
-                    // `HostCommand::SpawnSibling` once the anchor connects.
-                    #[cfg(not(target_os = "windows"))]
-                    let wait_for_cold_anchor = !self.supervisor.has_host(&acc.id)
-                        && item
-                            .anchor_wait_started
-                            .is_none_or(|t| now_inst.duration_since(t) < Duration::from_secs(15))
-                        && self
-                            .config
-                            .installations
-                            .iter()
-                            .find(|i| i.id == acc.install_id)
-                            .is_some_and(|inst| {
-                                self.supervisor.has_connecting_anchor_in_prefix(inst)
-                                    && !self.supervisor.has_connected_anchor_in_prefix(inst)
-                            });
-                    #[cfg(target_os = "windows")]
-                    let wait_for_cold_anchor = false;
+                    let wait_for_cold_anchor = self
+                        .config
+                        .installations
+                        .iter()
+                        .find(|i| i.id == acc.install_id)
+                        .is_some_and(|inst| {
+                            self.should_wait_for_cold_prefix_anchor(
+                                &acc.id,
+                                inst,
+                                item.anchor_wait_started,
+                                now_inst,
+                            )
+                        });
                     if wait_for_cold_anchor {
                         self.pending_presigns.push(super::types::PendingPresign {
                             idx,

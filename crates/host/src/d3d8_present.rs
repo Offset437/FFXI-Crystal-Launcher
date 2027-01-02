@@ -20,13 +20,12 @@ use crate::win32_util::win::is_running_under_wine;
 use crate::window::{apply_desired_placement, x86_window};
 use crystal_ipc::NativeFpsMode;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetForegroundWindow, GetWindowTextW, IsIconic, IsWindowVisible,
-    SetForegroundWindow,
+    GetForegroundWindow, GetWindowTextW, IsIconic, IsWindowVisible,
 };
 
 const D3DCLEAR_TARGET: u32 = 0x0000_0001;
@@ -135,6 +134,7 @@ unsafe fn poll_ffxi_game_context(state: &GfxRuntimeState) {
 
     unsafe {
         let world_mode = read_usize_at(wm_ptr).and_then(|obj| read_usize_at(obj)).map(|v| v as u32);
+        crate::config_exit::on_world_mode(world_mode);
         let chdummy_open = read_usize_at(chdummy_ptr)
             .and_then(|obj| obj.checked_add(8))
             .and_then(|p8| read_usize_at(p8))
@@ -167,36 +167,28 @@ unsafe fn sync_frame_rate_divisor(state: &GfxRuntimeState) {
     let Ok(mut tracker) = DIVISOR_TRACKER.try_lock() else {
         return;
     };
-    if mode == NativeFpsMode::Off && !tracker.has_written_divisor() {
+    if mode == NativeFpsMode::Off && !tracker.has_pending_restore() {
+        tracker.forget_target();
         return;
     }
     let ptr_va = PROBE_FRAME_RATE_DIVISOR_VA.load(Ordering::Acquire);
-    if ptr_va == 0 {
-        if mode == NativeFpsMode::Off {
-            tracker.reset();
-        }
+    // Scope ownership to this live, aligned game object. An unreadable interval
+    // or a failed comparison cancels any future restoration on switching Off.
+    let Some(div_addr) = (unsafe { read_usize_at(ptr_va) })
+        .filter(|obj| *obj >= 0x10000)
+        .and_then(|obj| obj.checked_add(48))
+        .filter(|addr| addr.is_multiple_of(std::mem::align_of::<AtomicU32>()))
+        .filter(|addr| unsafe { is_writable_range(*addr as *const u8, size_of::<u32>()) })
+    else {
+        tracker.forget_target();
         return;
-    }
-    unsafe {
-        if !readable(ptr_va, std::mem::size_of::<usize>()) {
-            return;
-        }
-        let obj = (ptr_va as *const usize).read_unaligned();
-        let Some(div_addr) = obj.checked_add(48) else {
-            return;
-        };
-        if !is_writable_range(div_addr as *const u8, std::mem::size_of::<u32>()) {
-            return;
-        }
-        let current = (div_addr as *const u32).read_unaligned();
-        let (write_val, ext_zero) =
-            tracker.sync_divisor(mode, state.in_cutscene(), Some(current));
-        if ext_zero {
-            state.note_divisor_externally_zeroed();
-        }
-        if let Some(target) = write_val {
-            (div_addr as *mut u32).write_unaligned(target);
-        }
+    };
+    let divisor = unsafe { AtomicU32::from_ptr(div_addr as *mut u32) };
+    let current = divisor.load(Ordering::Relaxed);
+    if tracker.sync_slot(mode, state.in_cutscene(), div_addr, current, |new| {
+        divisor.compare_exchange(current, new, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    }) {
+        state.note_divisor_externally_zeroed();
     }
 }
 
@@ -207,12 +199,14 @@ fn handle_present_hr(real_hr: i32, state: Option<&GfxRuntimeState>) -> i32 {
     if !should_virtualize_hr(real_hr) {
         return real_hr;
     }
-    let passthrough = state.is_some_and(GfxRuntimeState::is_passthrough_only);
+    if state.is_some_and(GfxRuntimeState::is_xiris_renderer) {
+        return real_hr;
+    }
     let masked = DEVICE_LOST_GUARD
         .lock()
         .map_or(D3D_OK, |mut guard| guard.on_present(real_hr, monotonic_now_ms()));
     DEVICE_LOST_VIRTUALIZED.store(true, Ordering::Release);
-    FAST_FRAME_SKIP.store(effective_skip_gpu_draw(passthrough, true, false), Ordering::Relaxed);
+    FAST_FRAME_SKIP.store(effective_skip_gpu_draw(false, true, false), Ordering::Relaxed);
     FAST_ALLOW_BLACK_CLEAR.store(false, Ordering::Relaxed);
     if let Some(s) = state {
         s.set_device_lost_virtualized(true);
@@ -255,6 +249,12 @@ pub(crate) unsafe extern "system" fn hook_test_cooperative_level(this: *mut c_vo
     if orig == 0 {
         return D3D_OK;
     }
+    if gfx_state().is_some_and(|s| s.is_xiris_renderer()) {
+        return unsafe {
+            let f: FnTestCoop = std::mem::transmute(orig);
+            f(this)
+        };
+    }
     let now_ms = monotonic_now_ms();
     if !DEVICE_LOST_GUARD
         .lock()
@@ -279,7 +279,7 @@ pub(crate) unsafe extern "system" fn hook_test_cooperative_level(this: *mut c_vo
         if let Some(state) = gfx_state() {
             state.set_device_lost_virtualized(action.virtualized);
             let skip = effective_skip_gpu_draw(
-                state.is_passthrough_only(),
+                state.is_xiris_renderer(),
                 action.virtualized,
                 state.eco.should_skip_gpu_draw(),
             );
@@ -298,16 +298,12 @@ struct PresentArgs {
     dirty_region: *const c_void,
 }
 
-unsafe fn maybe_present_single_black_clear(
+unsafe fn emit_black_maintenance_present(
     this: *mut c_void,
-    state: &GfxRuntimeState,
     clear_fn_addr: usize,
     present_fn_addr: usize,
     args: PresentArgs,
 ) {
-    if !state.consume_black_clear_budget() {
-        return;
-    }
     unsafe {
         if clear_fn_addr != 0 {
             let clear_fn: FnClear = std::mem::transmute(clear_fn_addr);
@@ -316,6 +312,28 @@ unsafe fn maybe_present_single_black_clear(
         if present_fn_addr != 0 {
             let present_fn: FnPresent = std::mem::transmute(present_fn_addr);
             let _ = present_fn(this, args.src_rect, args.dst_rect, args.dst_hwnd, args.dirty_region);
+        }
+    }
+}
+
+unsafe fn maybe_present_skipped_frame(
+    this: *mut c_void,
+    state: &GfxRuntimeState,
+    allow_black: bool,
+    clear_fn_addr: usize,
+    present_fn_addr: usize,
+    args: PresentArgs,
+) {
+    if allow_black && state.consume_black_clear_budget() {
+        state.reset_xiris_skip_flush_counter();
+        unsafe {
+            emit_black_maintenance_present(this, clear_fn_addr, present_fn_addr, args);
+        }
+        return;
+    }
+    if state.record_xiris_skipped_present(allow_black) {
+        unsafe {
+            emit_black_maintenance_present(this, clear_fn_addr, present_fn_addr, args);
         }
     }
 }
@@ -337,16 +355,15 @@ pub(crate) unsafe extern "system" fn hook_present(
             return f(this, src_rect, dst_rect, dst_hwnd, dirty_region);
         };
 
-        let passthrough = state.is_passthrough_only();
-        let dev_lost_before = DEVICE_LOST_VIRTUALIZED.load(Ordering::Acquire);
-        let inner_hooked = !passthrough && state.is_inner_real_hooked();
+        let xiris = state.is_xiris_renderer();
+        let dev_lost_before = !xiris && DEVICE_LOST_VIRTUALIZED.load(Ordering::Acquire);
+        let inner_hooked = state.is_inner_real_hooked();
         let cur_skip_gpu = effective_skip_gpu_draw(
-            passthrough,
+            xiris,
             dev_lost_before,
             FAST_FRAME_SKIP.load(Ordering::Relaxed),
         );
-        let cur_allow_black =
-            !dev_lost_before && !passthrough && FAST_ALLOW_BLACK_CLEAR.load(Ordering::Relaxed);
+        let cur_allow_black = !dev_lost_before && FAST_ALLOW_BLACK_CLEAR.load(Ordering::Relaxed);
 
         CUR_FRAME_PRESENT_SKIP.store(cur_skip_gpu, Ordering::Relaxed);
         CUR_FRAME_ALLOW_BLACK.store(cur_allow_black, Ordering::Relaxed);
@@ -355,17 +372,19 @@ pub(crate) unsafe extern "system" fn hook_present(
         }
 
         let hr = if cur_skip_gpu && !inner_hooked {
-            if cur_allow_black {
-                maybe_present_single_black_clear(
-                    this,
-                    state,
-                    ORIG_CLEAR.load(Ordering::Relaxed),
-                    ORIG_PRESENT.load(Ordering::Relaxed),
-                    PresentArgs { src_rect, dst_rect, dst_hwnd, dirty_region },
-                );
-            }
+            maybe_present_skipped_frame(
+                this,
+                state,
+                cur_allow_black,
+                ORIG_CLEAR.load(Ordering::Relaxed),
+                ORIG_PRESENT.load(Ordering::Relaxed),
+                PresentArgs { src_rect, dst_rect, dst_hwnd, dirty_region },
+            );
             D3D_OK
         } else {
+            if !inner_hooked {
+                state.reset_xiris_skip_flush_counter();
+            }
             let orig = ORIG_PRESENT.load(Ordering::Relaxed);
             let raw_hr = if orig == 0 {
                 D3D_OK
@@ -381,7 +400,7 @@ pub(crate) unsafe extern "system" fn hook_present(
         };
 
         let frames = state.frame_count.fetch_add(1, Ordering::Relaxed) + 1;
-        let is_fast_full = passthrough || state.eco.is_full_mode();
+        let is_fast_full = state.eco.is_full_mode();
         let hwnd = state.game_hwnd.load(Ordering::Acquire) as HWND;
 
         if !hwnd.is_null() {
@@ -390,8 +409,7 @@ pub(crate) unsafe extern "system" fn hook_present(
                 && IsIconic(hwnd) == 0
                 && state.take_pending_foreground()
             {
-                BringWindowToTop(hwnd);
-                let _ = SetForegroundWindow(hwnd);
+                x86_window::bring_to_foreground(hwnd);
             }
             let fg = GetForegroundWindow();
             let visible = IsWindowVisible(hwnd) != 0;
@@ -401,9 +419,12 @@ pub(crate) unsafe extern "system" fn hook_present(
                 && fg == hwnd
                 && (!is_running_under_wine() || state.wm_focused());
             state.eco.set_focused(focused);
-            if !passthrough && state.eco.hover_to_peek_enabled() {
+            if focused && !state.eco.has_external_focus() {
+                state.eco.clear_summon_grace();
+            }
+            if state.eco.hover_to_peek_enabled() {
                 x86_window::poll_hover_to_peek(hwnd, state);
-            } else if !passthrough {
+            } else {
                 state.eco.set_hovered(false);
             }
             if frames == 1 || should_refresh_window_title(monotonic_now_ms()) {
@@ -414,7 +435,7 @@ pub(crate) unsafe extern "system" fn hook_present(
                     state.cache_window_title((!s.is_empty()).then_some(s));
                 }
             }
-            if !passthrough && (!is_fast_full || state.window_hidden.load(Ordering::Relaxed)) {
+            if !is_fast_full || state.window_hidden.load(Ordering::Relaxed) {
                 state.sync_window_visibility();
             }
             if frames == 12 && state.claim_initial_pos_settlement() {
@@ -425,7 +446,7 @@ pub(crate) unsafe extern "system" fn hook_present(
                     false,
                 );
             }
-            if passthrough
+            if xiris
                 && frames >= 120
                 && !XIRIS_PAD_WAKE_SENT.load(Ordering::Relaxed)
                 && !crate::runtime::is_gamepad_enum_skipped()
@@ -438,18 +459,18 @@ pub(crate) unsafe extern "system" fn hook_present(
         if state.should_poll_game_context(frames) {
             poll_ffxi_game_context(state);
         }
-        if !passthrough {
+        if !xiris {
             sync_frame_rate_divisor(state);
         }
 
         let decision = state.eco.decide_next_frame();
-        let dev_lost_now = DEVICE_LOST_VIRTUALIZED.load(Ordering::Acquire);
+        let dev_lost_now = !xiris && DEVICE_LOST_VIRTUALIZED.load(Ordering::Acquire);
         FAST_FRAME_SKIP.store(
-            effective_skip_gpu_draw(passthrough, dev_lost_now, decision.skip_gpu_draw),
+            effective_skip_gpu_draw(xiris, dev_lost_now, decision.skip_gpu_draw),
             Ordering::Relaxed,
         );
         FAST_ALLOW_BLACK_CLEAR.store(
-            !passthrough && !dev_lost_now && decision.allow_black_clear,
+            !dev_lost_now && decision.allow_black_clear,
             Ordering::Relaxed,
         );
         state.set_eco_state(decision.state);
@@ -458,13 +479,15 @@ pub(crate) unsafe extern "system" fn hook_present(
         }
 
         if !dev_lost_now && state.try_claim_ghost_vram_eviction_at(monotonic_now_ms(), decision) {
-            let target_dev = if inner_hooked {
-                let inner = INNER_REAL_DEVICE.load(Ordering::Acquire) as *mut c_void;
-                if !inner.is_null() { inner } else { this }
-            } else {
-                this
-            };
-            discard_managed_vram(target_dev);
+            if !xiris {
+                let target_dev = if inner_hooked {
+                    let inner = INNER_REAL_DEVICE.load(Ordering::Acquire) as *mut c_void;
+                    if !inner.is_null() { inner } else { this }
+                } else {
+                    this
+                };
+                discard_managed_vram(target_dev);
+            }
             if state.eco.try_claim_ghost_ram_trim() {
                 state.mark_pending_ram_trim();
             }
@@ -501,24 +524,28 @@ pub(crate) unsafe extern "system" fn inner_hook_present(
     dst_hwnd: HWND,
     dirty_region: *const c_void,
 ) -> i32 {
-    if DEVICE_LOST_VIRTUALIZED.load(Ordering::Acquire) {
+    if !gfx_state().is_some_and(|s| s.is_xiris_renderer())
+        && DEVICE_LOST_VIRTUALIZED.load(Ordering::Acquire)
+    {
         return D3D_OK;
     }
     if CUR_FRAME_PRESENT_SKIP.load(Ordering::Relaxed)
         && let Some(state) = gfx_state()
     {
-        if CUR_FRAME_ALLOW_BLACK.load(Ordering::Relaxed) {
-            unsafe {
-                maybe_present_single_black_clear(
-                    this,
-                    state,
-                    INNER_ORIG_CLEAR.load(Ordering::Relaxed),
-                    INNER_ORIG_PRESENT.load(Ordering::Relaxed),
-                    PresentArgs { src_rect, dst_rect, dst_hwnd, dirty_region },
-                );
-            }
+        unsafe {
+            maybe_present_skipped_frame(
+                this,
+                state,
+                CUR_FRAME_ALLOW_BLACK.load(Ordering::Relaxed),
+                INNER_ORIG_CLEAR.load(Ordering::Relaxed),
+                INNER_ORIG_PRESENT.load(Ordering::Relaxed),
+                PresentArgs { src_rect, dst_rect, dst_hwnd, dirty_region },
+            );
         }
         return D3D_OK;
+    }
+    if let Some(state) = gfx_state() {
+        state.reset_xiris_skip_flush_counter();
     }
     let orig = INNER_ORIG_PRESENT.load(Ordering::Relaxed);
     if orig == 0 {
@@ -546,7 +573,7 @@ pub(crate) unsafe fn dispatch_set_transform(
             && !matrix.is_null()
             && let Some(state) = gfx_state()
             && state.ultrawide_aspect()
-            && !state.is_passthrough_only()
+            && !state.is_xiris_renderer()
         {
             let (bb_w, bb_h) = state.backbuffer_dims();
             if bb_w >= 320 && bb_h >= 240 && readable(matrix as usize, 64) {
@@ -575,7 +602,7 @@ pub(crate) unsafe fn dispatch_set_texture_stage_state(
         if (state_type == D3DTSS_MINFILTER || state_type == D3DTSS_MAXANISOTROPY)
             && stage < 8
             && let Some(state) = gfx_state()
-            && !state.is_passthrough_only()
+            && !state.is_xiris_renderer()
         {
             let aniso_level = state.anisotropic_filtering().level();
             if aniso_level > 0 {
@@ -617,7 +644,7 @@ pub(crate) unsafe fn dispatch_set_vertex_shader(
         if now_2d != prev_2d
             && orig_stss_addr != 0
             && let Some(state) = gfx_state()
-            && !state.is_passthrough_only()
+            && !state.is_xiris_renderer()
         {
             let aniso_level = state.anisotropic_filtering().level();
             let mask = STAGE_LINEAR_MASK.load(Ordering::Relaxed);

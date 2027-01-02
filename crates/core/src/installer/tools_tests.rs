@@ -46,6 +46,80 @@ use super::*;
     }
 
     #[test]
+    fn ashita_merge_updates_stock_but_keeps_local_addons_as_a_unit() {
+        use std::fs;
+
+        let root = TestDir::new("ashita-addon-preservation");
+        let src = root.join("release");
+        let dst = root.join("Ashita4");
+        for name in ["Stock", "Edited", "Custom"] {
+            let addon = src.join("addons").join(name);
+            fs::create_dir_all(&addon).unwrap();
+            fs::write(addon.join("main.lua"), "v1").unwrap();
+            fs::write(addon.join("support.lua"), "helper v1").unwrap();
+        }
+        fs::create_dir_all(dst.join("Addons/CUSTOM")).unwrap();
+        fs::write(dst.join("Addons/CUSTOM/main.lua"), "my own addon").unwrap();
+        fs::write(dst.join("Addons/personal.lua"), "custom script").unwrap();
+        fs::write(dst.join("Addons/.crystal-fresh.lua.part"), "player scratch file").unwrap();
+        fs::write(src.join("addons/personal.lua"), "upstream script").unwrap();
+        fs::write(src.join("addons/fresh.lua"), "new script").unwrap();
+        let merge = || {
+            merge_tool_tree_preserving_config(&src, &dst)
+                .unwrap().join(",").to_ascii_lowercase()
+        };
+        assert_eq!(merge(), "custom,personal.lua");
+        assert!(!dst.join("Addons/CUSTOM/support.lua").exists());
+        assert_eq!(fs::read(dst.join("Addons/fresh.lua")).unwrap(), b"new script");
+        assert_eq!(fs::read(dst.join("Addons/.crystal-fresh.lua.part")).unwrap(), b"player scratch file");
+        fs::remove_file(src.join("addons/fresh.lua")).unwrap();
+
+        fs::write(dst.join("Addons/Edited/support.lua"), "player edits").unwrap();
+        for name in ["Stock", "Edited", "Custom"] {
+            let addon = src.join("addons").join(name);
+            fs::write(addon.join("main.lua"), "v2").unwrap();
+            fs::write(addon.join("support.lua"), "helper v2").unwrap();
+            fs::write(addon.join("extra.lua"), "new helper").unwrap();
+        }
+        fs::write(src.join("Ashita.dll"), "updated core").unwrap();
+        for _ in 0..2 {
+            assert_eq!(merge(), "custom,edited,personal.lua");
+            assert_eq!(fs::read(dst.join("Ashita.dll")).unwrap(), b"updated core");
+            assert_eq!(fs::read(dst.join("Addons/Stock/main.lua")).unwrap(), b"v2");
+            assert!(dst.join("Addons/Stock/extra.lua").exists());
+            assert_eq!(fs::read(dst.join("Addons/Edited/main.lua")).unwrap(), b"v1");
+            assert_eq!(fs::read(dst.join("Addons/Edited/support.lua")).unwrap(), b"player edits");
+            assert!(!dst.join("Addons/Edited/extra.lua").exists());
+            assert_eq!(fs::read(dst.join("Addons/CUSTOM/main.lua")).unwrap(), b"my own addon");
+            assert_eq!(fs::read(dst.join("Addons/personal.lua")).unwrap(), b"custom script");
+        }
+        #[cfg(not(windows))]
+        assert!(!dst.join("addons").exists(), "do not create a second Wine addon tree");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn ashita_does_not_choose_between_two_wine_addon_trees() {
+        use std::fs;
+
+        let root = TestDir::new("ashita-case-collision");
+        let src = root.join("source");
+        let dst = root.join("dest");
+        fs::create_dir_all(src.join("addons/Test")).unwrap();
+        fs::write(src.join("addons/Test/Test.lua"), b"stock").unwrap();
+        fs::write(src.join("addons/other.lua"), b"loose file").unwrap();
+        fs::write(src.join("Ashita.dll"), b"core").unwrap();
+        fs::create_dir_all(dst.join("addons")).unwrap();
+        fs::create_dir_all(dst.join("Addons/TEST")).unwrap();
+        fs::write(dst.join("Addons/TEST/Test.lua"), b"custom").unwrap();
+        let kept = merge_tool_tree_preserving_config(&src, &dst).unwrap();
+        assert_eq!(kept, ["multiple addons folders"]);
+        assert_eq!(fs::read(dst.join("Addons/TEST/Test.lua")).unwrap(), b"custom");
+        assert!(dst.join("Ashita.dll").exists());
+        assert_eq!(fs::read_dir(dst.join("addons")).unwrap().count(), 0);
+    }
+
+    #[test]
     fn windower_url_allowlist_and_html_parser_enforce_official_domain() {
         assert!(is_allowed_windower_url(
             "https://www.windower.net/downloads/Windower.exe"

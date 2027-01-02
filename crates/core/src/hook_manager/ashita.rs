@@ -1,7 +1,7 @@
 //! Ashita v4 boot `.ini` (`[ashita.polplugins]`), startup script (`/load`, `/addon load`),
 //! plugin/polplugin PE scanning, and Lua addon metadata scanning.
 
-use super::xml::ensure_one_time_orig_backup;
+use super::xml::{ensure_one_time_orig_backup, read_bounded_bytes, save_checked_config};
 use super::{
     first_script_arg, is_reserved_windows_device_stem, is_safe_hook_item_name, order_of,
     read_lua_addon_meta_file, resolve_confined_script, strip_dll_suffix_ci, HookItemKind,
@@ -13,13 +13,12 @@ use crate::tool_updates::{
     read_pe_file_version,
 };
 use crate::util::{
-    canonicalize_with_tail_no_symlink, is_real_dir, is_real_file, join_case_insensitive,
-    reject_if_symlink, write_private_atomic,
+    canonicalize_with_tail_no_symlink, case_conflict, is_real_dir, is_real_file,
+    join_case_insensitive, reject_if_symlink,
 };
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
@@ -44,16 +43,38 @@ fn stock_ashita_plugin_info(id_lower: &str) -> Option<(HookItemSource, &'static 
     }
 }
 
+fn decode_ashita(bytes: &[u8]) -> String {
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .unwrap_or_else(|_| bytes.iter().copied().map(char::from).collect())
+}
+
 fn read_bounded_text(path: &Path) -> Option<String> {
-    if !is_real_file(path) {
-        return None;
+    Some(decode_ashita(&read_bounded_bytes(
+        path,
+        MAX_ASHITA_TEXT_BYTES,
+    )?))
+}
+
+fn save_ashita_edit(path: &Path, original: Option<&[u8]>, mut text: String) -> Result<(), String> {
+    let before = original.unwrap_or_default();
+    if before.starts_with(b"\xef\xbb\xbf") {
+        text.insert(0, '\u{FEFF}');
     }
-    let mut raw = Vec::new();
-    File::open(path).ok()?.take(MAX_ASHITA_TEXT_BYTES + 1).read_to_end(&mut raw).ok()?;
-    if raw.len() as u64 > MAX_ASHITA_TEXT_BYTES || raw.contains(&0) {
-        return None;
-    }
-    Some(String::from_utf8(raw).unwrap_or_else(|e| e.as_bytes().iter().map(|&b| char::from(b)).collect()))
+    let bytes = if std::str::from_utf8(before).is_ok() {
+        text.into_bytes()
+    } else {
+        // The editor inserts ASCII only. Reverse decode_ashita's byte mapping
+        // instead of transcoding legacy scripts (including Shift-JIS) to UTF-8.
+        text.chars()
+            .map(u8::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "Could not preserve Ashita text encoding.".to_string())?
+    };
+    ensure_one_time_orig_backup(path)?;
+    save_checked_config(path, original, &bytes).map_err(|_| {
+        "Could not save Ashita settings. Check for changes or a read-only file.".into()
+    })
 }
 
 /// Strictly validate `[ashita.boot] script = <name>.txt` as a single confined `.txt` filename.
@@ -75,9 +96,9 @@ pub(crate) fn sanitize_ashita_script_name(raw: &str) -> Option<String> {
         .then(|| unquoted.to_string())
 }
 
-fn parse_ashita_boot_ini(ini_text: &str) -> (String, Vec<String>) {
+fn parse_ashita_boot_ini(ini_text: &str) -> (Option<String>, Vec<String>) {
     let ini_text = ini_text.strip_prefix('\u{FEFF}').unwrap_or(ini_text);
-    let mut script_name = "default.txt".to_string();
+    let mut script_name = Some("default.txt".to_string());
     let mut polplugins = Vec::new();
     let mut section = String::new();
     for line in ini_text.lines() {
@@ -92,7 +113,7 @@ fn parse_ashita_boot_ini(ini_text: &str) -> (String, Vec<String>) {
         let Some((k, v)) = trimmed.split_once('=') else { continue };
         let key = k.trim();
         if section == "ashita.boot" && key.eq_ignore_ascii_case("script") {
-            script_name = sanitize_ashita_script_name(v).unwrap_or_else(|| "default.txt".into());
+            script_name = sanitize_ashita_script_name(v);
         } else if section == "ashita.polplugins" && is_safe_hook_item_name(key) {
             let val = v.split(';').next().unwrap_or("").trim();
             let low = key.to_ascii_lowercase();
@@ -270,7 +291,8 @@ pub fn scan_ashita_inventory(
     let ini_path = join_case_insensitive(&boot_dir, OsStr::new(&active_ini));
     let (script_name, enabled_pol) = read_bounded_text(&ini_path)
         .map(|s| parse_ashita_boot_ini(&s))
-        .unwrap_or_else(|| ("default.txt".into(), Vec::new()));
+        .unwrap_or_default();
+    let script_name = script_name.unwrap_or_else(|| "default.txt".into());
 
     let scripts_dir = join_case_insensitive(ashita_dir, OsStr::new("scripts"));
     let script_path = join_case_insensitive(&scripts_dir, OsStr::new(&script_name));
@@ -293,11 +315,10 @@ pub fn scan_ashita_inventory(
             for entry in entries.flatten() {
                 let p = entry.path();
                 let fname = entry.file_name().to_string_lossy().into_owned();
-                if !is_real_file(&p) || fname.len() <= 4 || !fname[fname.len() - 4..].eq_ignore_ascii_case(".dll") {
+                let Some((stem, ext)) = fname.rsplit_once('.') else {
                     continue;
-                }
-                let stem = &fname[..fname.len() - 4];
-                if !is_safe_hook_item_name(stem) {
+                };
+                if !ext.eq_ignore_ascii_case("dll") || !is_safe_hook_item_name(stem) || !is_real_file(&p) {
                     continue;
                 }
                 let id = stem.to_ascii_lowercase();
@@ -335,6 +356,7 @@ pub fn scan_ashita_inventory(
                     has_data_dir: has_data,
                     url: None,
                     github: None,
+                    status: None,
                 });
             }
         }
@@ -363,9 +385,10 @@ pub fn scan_ashita_inventory(
             } else {
                 dname.clone()
             };
-            let has_data = cfg_addons_dir
-                .as_ref()
-                .is_some_and(|ca| find_case_insensitive_dir(ca, &dname).is_some());
+            let has_data = find_case_insensitive_dir(&p, "data").is_some()
+                || cfg_addons_dir
+                    .as_ref()
+                    .is_some_and(|ca| find_case_insensitive_dir(ca, &dname).is_some());
             let autoload_order = order_of(&enabled_addons, &id);
             let init_txt_order = order_of(&exec_addons, &id);
             items.push(HookManagedItem {
@@ -384,6 +407,7 @@ pub fn scan_ashita_inventory(
                 has_data_dir: has_data,
                 url: meta.url,
                 github: None,
+                status: None,
             });
         }
     }
@@ -397,6 +421,29 @@ pub fn scan_ashita_inventory(
         (rank(a.kind), &a.id).cmp(&(rank(b.kind), &b.id))
     });
     (boot_inis, active_ini, script_name, items, addons_plugin_enabled)
+}
+
+fn edit_path(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    let path = join_case_insensitive(parent, OsStr::new(name));
+    reject_if_symlink(&path).map_err(|_| format!("Refused symbolic link for Ashita '{name}'."))?;
+    if case_conflict(&path).unwrap_or(true) {
+        return Err(format!("Could not identify a unique Ashita '{name}'."));
+    }
+    Ok(path)
+}
+
+fn script_for_edit(path: &Path, ini: &str) -> Result<String, String> {
+    if ini.eq_ignore_ascii_case("default.ini")
+        && fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok("default.txt".into());
+    }
+    let bytes = read_bounded_bytes(path, MAX_ASHITA_TEXT_BYTES)
+        .ok_or_else(|| format!("Could not read Ashita boot config '{ini}'."))?;
+    parse_ashita_boot_ini(&decode_ashita(&bytes))
+        .0
+        .filter(|name| name.is_ascii() || std::str::from_utf8(&bytes).is_ok())
+        .ok_or_else(|| format!("Could not identify the startup script in '{ini}'."))
 }
 
 /// Toggle an Ashita v4 `PolPlugin` (in `config/boot/<ini_name>`) or `Plugin` / `Addon`
@@ -424,43 +471,41 @@ pub fn toggle_ashita_item(
     };
 
     let _guard = ASHITA_SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let cfg_dir = join_case_insensitive(ashita_dir, OsStr::new("config"));
-    let boot_dir = join_case_insensitive(&cfg_dir, OsStr::new("boot"));
-    reject_if_symlink(&cfg_dir).map_err(|_| "Refused symbolic link for Ashita config dir.".to_string())?;
-    reject_if_symlink(&boot_dir).map_err(|_| "Refused symbolic link for Ashita boot dir.".to_string())?;
-    let ini_path = join_case_insensitive(&boot_dir, OsStr::new(&effective_ini));
-    reject_if_symlink(&ini_path).map_err(|_| format!("Refused symbolic link for '{effective_ini}'."))?;
+    let cfg_dir = edit_path(ashita_dir, "config")?;
+    let boot_dir = edit_path(&cfg_dir, "boot")?;
+    let ini_path = edit_path(&boot_dir, &effective_ini)?;
 
     if kind == HookItemKind::PolPlugin {
         if !is_real_file(&ini_path) {
             return Err(format!("Ashita boot config '{effective_ini}' was not found."));
         }
-        ensure_one_time_orig_backup(&ini_path)?;
-        let raw_ini = read_bounded_text(&ini_path)
+        let original = read_bounded_bytes(&ini_path, MAX_ASHITA_TEXT_BYTES)
             .ok_or_else(|| format!("Could not read Ashita boot config '{effective_ini}'."))?;
-        let updated = edit_ashita_polplugins_ini(&raw_ini, name, enable);
-        return write_private_atomic(&ini_path, updated.as_bytes())
-            .map_err(|e| format!("Save Ashita boot config failed: {e}"));
+        let updated = edit_ashita_polplugins_ini(&decode_ashita(&original), name, enable);
+        return save_ashita_edit(&ini_path, Some(&original), updated);
     }
 
-    let script_name = read_bounded_text(&ini_path)
-        .map(|s| parse_ashita_boot_ini(&s).0)
-        .unwrap_or_else(|| "default.txt".into());
-    let scripts_dir = join_case_insensitive(ashita_dir, OsStr::new("scripts"));
-    reject_if_symlink(&scripts_dir).map_err(|_| "Refused symbolic link for Ashita scripts dir.".to_string())?;
-    fs::create_dir_all(&scripts_dir).map_err(|e| format!("Create Ashita scripts dir failed: {e}"))?;
-    let script_path = join_case_insensitive(&scripts_dir, OsStr::new(&script_name));
-    ensure_one_time_orig_backup(&script_path)?;
-
-    let raw_script = if is_real_file(&script_path) {
-        read_bounded_text(&script_path)
-            .ok_or_else(|| format!("Could not read Ashita script '{script_name}'."))?
+    let script_name = script_for_edit(&ini_path, &effective_ini)?;
+    let scripts_dir = edit_path(ashita_dir, "scripts")?;
+    let script_path = edit_path(&scripts_dir, &script_name)?;
+    let original = if is_real_file(&script_path) {
+        Some(
+            read_bounded_bytes(&script_path, MAX_ASHITA_TEXT_BYTES)
+                .ok_or_else(|| format!("Could not read Ashita script '{script_name}'."))?,
+        )
+    } else if enable {
+        fs::create_dir_all(&scripts_dir)
+            .map_err(|e| format!("Create Ashita scripts dir failed: {e}"))?;
+        None
     } else {
-        "# Ashita v4 Startup Script\r\n\r\n/wait 3\r\n".to_string()
+        return Ok(());
     };
+    let raw_script = original
+        .as_deref()
+        .map(decode_ashita)
+        .unwrap_or_else(|| "# Ashita v4 Startup Script\r\n\r\n/wait 3\r\n".into());
     let updated = edit_ashita_script(&raw_script, kind, name, enable);
-    write_private_atomic(&script_path, updated.as_bytes())
-        .map_err(|e| format!("Save Ashita script '{script_name}' failed: {e}"))
+    save_ashita_edit(&script_path, original.as_deref(), updated)
 }
 
 fn edit_ashita_polplugins_ini(raw_ini: &str, target: &str, enable: bool) -> String {
@@ -499,7 +544,8 @@ fn edit_ashita_polplugins_ini(raw_ini: &str, target: &str, enable: bool) -> Stri
             let body = &rest[..rest.len() - eol.len()];
             let pad = &body[..body.len() - body.trim_start().len()];
             let pad = if pad.is_empty() && head.ends_with(' ') { " " } else { pad };
-            *line = format!("{head}={pad}{val_str}{eol}");
+            let comment = body.split_once(';').map_or("", |(value, _)| &body[value.trim_end().len()..]);
+            *line = format!("{head}={pad}{val_str}{comment}{eol}");
             updated_in_place = true;
         }
     }
@@ -642,25 +688,19 @@ pub fn reorder_ashita_item(
     }
 
     let _guard = ASHITA_SCRIPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let cfg_dir = join_case_insensitive(ashita_dir, OsStr::new("config"));
-    let boot_dir = join_case_insensitive(&cfg_dir, OsStr::new("boot"));
-    reject_if_symlink(&cfg_dir).map_err(|_| "Refused symbolic link for Ashita config dir.".to_string())?;
-    reject_if_symlink(&boot_dir).map_err(|_| "Refused symbolic link for Ashita boot dir.".to_string())?;
-    let ini_path = join_case_insensitive(&boot_dir, OsStr::new(&effective_ini));
-    reject_if_symlink(&ini_path).map_err(|_| format!("Refused symbolic link for '{effective_ini}'."))?;
+    let cfg_dir = edit_path(ashita_dir, "config")?;
+    let boot_dir = edit_path(&cfg_dir, "boot")?;
+    let ini_path = edit_path(&boot_dir, &effective_ini)?;
 
-    let script_name = read_bounded_text(&ini_path)
-        .map(|s| parse_ashita_boot_ini(&s).0)
-        .unwrap_or_else(|| "default.txt".into());
-    let scripts_dir = join_case_insensitive(ashita_dir, OsStr::new("scripts"));
-    reject_if_symlink(&scripts_dir).map_err(|_| "Refused symbolic link for Ashita scripts dir.".to_string())?;
-    let script_path = join_case_insensitive(&scripts_dir, OsStr::new(&script_name));
+    let script_name = script_for_edit(&ini_path, &effective_ini)?;
+    let scripts_dir = edit_path(ashita_dir, "scripts")?;
+    let script_path = edit_path(&scripts_dir, &script_name)?;
     if !is_real_file(&script_path) {
         return Ok(());
     }
-    ensure_one_time_orig_backup(&script_path)?;
-    let raw_script = read_bounded_text(&script_path)
+    let original = read_bounded_bytes(&script_path, MAX_ASHITA_TEXT_BYTES)
         .ok_or_else(|| format!("Could not read Ashita script '{script_name}'."))?;
+    let raw_script = decode_ashita(&original);
     let (exec_plugins, exec_addons) =
         parse_ashita_exec_subscripts(&scripts_dir, &script_path, &raw_script);
     let exec_set = match kind {
@@ -731,8 +771,7 @@ pub fn reorder_ashita_item(
     if !lines[a].ends_with('\n') { lines[a].push_str(nl); }
     if !lines[b].ends_with('\n') { lines[b].push_str(nl); }
     lines.swap(a, b);
-    write_private_atomic(&script_path, lines.concat().as_bytes())
-        .map_err(|e| format!("Save Ashita script '{script_name}' failed: {e}"))
+    save_ashita_edit(&script_path, Some(&original), lines.concat())
 }
 
 fn line_is_ashita_exec(line: &str) -> bool {

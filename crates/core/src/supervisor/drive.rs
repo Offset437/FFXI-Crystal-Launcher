@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream};
 #[cfg(not(target_os = "windows"))]
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -30,6 +30,36 @@ pub(super) struct SessionDriveCtx<'a> {
     pub pending_siblings: &'a PendingSiblingsMap,
     pub evt_tx: &'a Sender<SessionEvent>,
     pub logs: &'a LogRing,
+}
+
+impl SessionDriveCtx<'_> {
+    // Both startup and reattachment publish one terminal stage. An explicit
+    // host result need not wait for a wrapper process to exit.
+    pub(super) fn finish(
+        &self,
+        clean: bool,
+        reported: Option<i32>,
+        reap: impl FnOnce() -> Option<i32>,
+    ) -> i32 {
+        let publish = |code| {
+            if !self.detached.load(Ordering::Acquire) {
+                let _ = self.evt_tx.send(SessionEvent {
+                    account_id: self.account_id.to_string(),
+                    event: HostEvent::Stage(RuntimeStage::Exited { code }),
+                });
+            }
+        };
+        if let Some(code) = reported {
+            publish(code);
+            reap();
+            return code;
+        }
+        let code = reap()
+            .filter(|&code| code != 0)
+            .unwrap_or(if clean { 0 } else { -1 });
+        publish(code);
+        code
+    }
 }
 
 fn can_terminate_spawned_child(ctx: &SessionDriveCtx<'_>) -> bool {
@@ -186,18 +216,22 @@ pub(super) fn drive_connected_stream(
     let mut writer: TcpStream = stream.try_clone()?;
     let acct_for_writer = ctx.account_id.to_string();
     let logs_for_writer = ctx.logs.clone();
-    let explicit_shutdown_sent = Arc::new(AtomicBool::new(false));
-    let shutdown_flag_for_writer = Arc::clone(&explicit_shutdown_sent);
+    const RUNNING: u8 = 0;
+    const SHUTDOWN: u8 = 1;
+    const FINAL_STOP: u8 = 2;
+    let stop = Arc::new(AtomicU8::new(RUNNING));
+    let stop_for_writer = Arc::clone(&stop);
+    let explicit_shutdown_sent = || stop.load(Ordering::Acquire) != RUNNING;
 
     let writer_thread = thread::spawn(move || {
         while let Ok(Some(mut cmd)) = cmd_rx.recv() {
-            let is_shutdown = matches!(
-                cmd,
-                HostCommand::Shutdown | HostCommand::SignOut | HostCommand::ForceTerminate
-            );
             let is_force_terminate = matches!(cmd, HostCommand::ForceTerminate);
-            if is_shutdown {
-                shutdown_flag_for_writer.store(true, Ordering::Release);
+            match cmd {
+                HostCommand::Shutdown => stop_for_writer.store(SHUTDOWN, Ordering::Release),
+                HostCommand::SignOut | HostCommand::ForceTerminate => {
+                    stop_for_writer.store(FINAL_STOP, Ordering::Release);
+                }
+                _ => {}
             }
             let write_res = write_frame(&mut writer, &cmd);
             cmd.zeroize_secrets();
@@ -218,6 +252,8 @@ pub(super) fn drive_connected_stream(
 
     let mut clean_exit_seen = false;
     let mut saw_crash_or_fatal = false;
+    let mut in_countdown = false;
+    let mut countdown_failed = false;
     let mut reported_exit_code: Option<i32> = None;
     let mut read_err: Option<WireError> = None;
     loop {
@@ -225,7 +261,7 @@ pub(super) fn drive_connected_stream(
             Ok(Some(ev)) => ev,
             Ok(None) => break,
             Err(WireError::Io(ref io_err))
-                if (clean_exit_seen || explicit_shutdown_sent.load(Ordering::Acquire))
+                if (clean_exit_seen || explicit_shutdown_sent())
                     && matches!(
                         io_err.kind(),
                         std::io::ErrorKind::ConnectionReset
@@ -273,28 +309,39 @@ pub(super) fn drive_connected_stream(
             }
             #[cfg(target_os = "windows")]
             let _ = (request_id, ok, pid, error);
+        } else if let HostEvent::Telemetry(t) = &event {
+            use crystal_ipc::GameShutdown;
+            // Immediate focus/mute/eco frames omit the countdown field.
+            if let Some(state) = t.game_shutdown {
+                in_countdown = matches!(state, GameShutdown::Requested | GameShutdown::Manual);
+            }
+            if t.game_shutdown == Some(GameShutdown::Cancelled) {
+                // A cancellation in transit must never undo an explicit Force stop.
+                let _ = stop.compare_exchange(SHUTDOWN, RUNNING, Ordering::AcqRel, Ordering::Acquire);
+            }
+        } else if matches!(event, HostEvent::Stage(RuntimeStage::SigningOut | RuntimeStage::SignedIn)) {
+            in_countdown = false;
         } else if let HostEvent::Stage(RuntimeStage::Exited { code }) = event {
-            if code != 0
-                || !saw_crash_or_fatal
-                || explicit_shutdown_sent.load(Ordering::Acquire)
+            // The host closes its writer with this frame. Resolve the result here,
+            // then let finish publish it once, even if the socket resets afterwards.
+            if code != 0 || (!countdown_failed && (!saw_crash_or_fatal || explicit_shutdown_sent()))
             {
                 reported_exit_code = Some(code);
+                clean_exit_seen |= code == 0;
             }
+            break;
         } else if matches!(
             event,
             HostEvent::CrashNotice { .. } | HostEvent::FatalError { .. }
         ) {
             saw_crash_or_fatal = true;
+            countdown_failed |= in_countdown && stop.load(Ordering::Acquire) != FINAL_STOP;
             reported_exit_code.get_or_insert(-1);
         }
         if matches!(
             event,
-            HostEvent::Stage(
-                RuntimeStage::Exited { code: 0 }
-                    | RuntimeStage::SigningOut
-                    | RuntimeStage::Disconnected
-            )
-        ) && (!saw_crash_or_fatal || explicit_shutdown_sent.load(Ordering::Acquire))
+            HostEvent::Stage(RuntimeStage::SigningOut | RuntimeStage::Disconnected)
+        ) && (!saw_crash_or_fatal || explicit_shutdown_sent())
         {
             clean_exit_seen = true;
         }
@@ -363,6 +410,6 @@ pub(super) fn drive_connected_stream(
     if let Some(err) = read_err {
         return Err(err);
     }
-    let clean_exit = clean_exit_seen || explicit_shutdown_sent.load(Ordering::Acquire);
+    let clean_exit = !countdown_failed && (clean_exit_seen || explicit_shutdown_sent());
     Ok((clean_exit, reported_exit_code))
 }

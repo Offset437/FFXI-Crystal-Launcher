@@ -411,6 +411,7 @@ pub fn import_from_playonline(
             mute_in_background: false,
             virtual_config: VirtualGameConfig::default(),
             windower_profile: None,
+            windower_path: None,
             ashita_ini: None,
             portrait: None,
             asset_pool: None,
@@ -422,6 +423,8 @@ pub fn import_from_playonline(
             lsb_username: String::new(),
             lsb_password: String::new(),
             totp_secret: None,
+            lsb_totp_secret: None,
+            legacy_totp_secret: None,
         };
         accounts.push(ImportedAccount {
             profile,

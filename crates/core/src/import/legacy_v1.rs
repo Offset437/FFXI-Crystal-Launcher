@@ -14,6 +14,8 @@ use crystal_ipc::{
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+pub(crate) const CRYSTAL_V1_SOURCE: &str = "Crystal Launcher 1.2.x";
+
 /// Locate a Crystal Launcher 1.2.x data folder inside `root` (`Data\` for 1.2.9,
 /// `iced-launcher\` for <= 1.2.8, or `test-launcher\` fallback).
 pub fn crystal_v1_data_dir_in(root: &Path) -> Option<PathBuf> {
@@ -415,6 +417,7 @@ pub(crate) fn import_crystal_v1_from_records(
             mute_in_background,
             virtual_config,
             windower_profile,
+            windower_path: None,
             ashita_ini,
             portrait: None,
             asset_pool: None,
@@ -428,6 +431,8 @@ pub(crate) fn import_crystal_v1_from_records(
                 lsb_username: String::new(),
                 lsb_password: String::new(),
                 totp_secret: totp_opt,
+                lsb_totp_secret: None,
+                legacy_totp_secret: None,
             }
         } else {
             AccountCredentials {
@@ -437,6 +442,8 @@ pub(crate) fn import_crystal_v1_from_records(
                 lsb_username: std::mem::take(&mut rec.pol_id),
                 lsb_password: std::mem::take(&mut rec.pol_password),
                 totp_secret: None,
+                lsb_totp_secret: None,
+                legacy_totp_secret: totp_opt,
             }
         };
 
@@ -549,7 +556,7 @@ pub(crate) fn import_crystal_v1_from_records(
     };
 
     Ok(ImportBundle {
-        source_name: "Crystal Launcher 1.2.x",
+        source_name: CRYSTAL_V1_SOURCE,
         accounts,
         installations,
         groups,

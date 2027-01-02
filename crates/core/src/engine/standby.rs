@@ -2,10 +2,12 @@ use super::types::{AccountLamp, LiveSession};
 use super::Engine;
 use crate::config::{AccountProfile, Installation};
 use crate::graphics;
+use crate::logging::LogRing;
 use crate::pol::is_valid_pol_id;
 use crate::prefetch::spawn_startup_prefetch_with_extras;
 #[cfg(not(target_os = "windows"))]
 use crate::runner;
+use crate::supervisor::SupervisorError;
 use crate::updater::InstallUpdateStatus;
 use crystal_ipc::{
     GraphicsWrapper, HookLayer, HostCommand, ParkSpec, ServerTarget,
@@ -14,6 +16,38 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::launch_ops::{plan_presign_order, resolve_hook_dll_path};
+
+impl LiveSession {
+    fn report_unavailable_host(&mut self, logs: &LogRing, target: &str, detail: &str) {
+        self.lamp = AccountLamp::Error;
+        self.status_text = "Crystal host unavailable · see Logs".into();
+        let help = crate::phrase(
+            "Check the path to Crystal's pol.exe, folder permissions and security alerts. Keep protection enabled and report any alert name and error code.",
+            "Crystal の pol.exe の場所、フォルダーのアクセス権、セキュリティ通知を確認してください。保護は有効のまま、警告名とエラー番号をお知らせください。",
+        );
+        logs.error(target, format!("{detail} — {help}"));
+    }
+
+    pub(super) fn report_spawn_error(
+        &mut self,
+        logs: &LogRing,
+        action: &str,
+        name: &str,
+        err: &SupervisorError,
+    ) {
+        let detail = format!("{action} '{name}' failed: {err}");
+        if matches!(
+            err,
+            SupervisorError::Runner(crate::runner::RunnerError::HostBinaryMissing(_))
+        ) {
+            self.report_unavailable_host(logs, "supervisor", &detail);
+        } else {
+            self.lamp = AccountLamp::Error;
+            self.status_text = "Host error".into();
+            logs.error("supervisor", detail);
+        }
+    }
+}
 
 impl Engine {
     pub(super) fn sign_out_idle_session(&mut self, id: &str) {
@@ -54,6 +88,7 @@ impl Engine {
                 s.signed_in = false;
                 s.pre_signing_in = false;
                 s.attached_hook = None;
+                s.attached_windower_path = None;
                 s.reattach_port = None;
                 s.reattach_token = None;
                 s.lamp = AccountLamp::Ready;
@@ -76,9 +111,8 @@ impl Engine {
     /// closing the launcher never tears down IPC sockets before `pol.exe` receives `Shutdown`.
     pub fn shutdown_running_hosts_and_wait(&mut self) {
         let running_ids: Vec<String> = self
-            .running_account_indices()
-            .into_iter()
-            .filter_map(|idx| self.config.accounts.get(idx).map(|a| a.id.clone()))
+            .shutdown_targets()
+            .map(|(idx, _)| self.config.accounts[idx].id.clone())
             .collect();
         for id in &running_ids {
             if let Some(s) = self.sessions.get_mut(id) {
@@ -98,11 +132,12 @@ impl Engine {
     }
 
     pub(super) fn spawn_startup_prefetch_all(&self) {
-        let windower_dll = resolve_hook_dll_path(
-            self.config.settings.windower_path.as_deref(),
-            "Hook.dll",
-        )
-        .or_else(|| self.discovered.windower_hook_dll.clone());
+        let windower_dll = self.default_windower_hook();
+        let extra_windower_dlls: Vec<PathBuf> = self
+            .all_configured_extra_windower_paths()
+            .into_iter()
+            .filter_map(|p| resolve_hook_dll_path(Some(p.as_str()), "Hook.dll"))
+            .collect();
         let ashita_dll = resolve_hook_dll_path(
             self.config.settings.ashita_path.as_deref(),
             "Ashita.dll",
@@ -113,10 +148,15 @@ impl Engine {
             if !Self::install_exists_on_disk(inst) {
                 continue;
             }
-            let mut extra_files: Vec<PathBuf> = Vec::with_capacity(6);
+            let mut extra_files: Vec<PathBuf> = Vec::with_capacity(6 + extra_windower_dlls.len());
             extra_files.push(self.supervisor.host_exe().to_path_buf());
             if let Some(ref p) = windower_dll {
                 extra_files.push(p.clone());
+            }
+            for p in &extra_windower_dlls {
+                if !extra_files.contains(p) {
+                    extra_files.push(p.clone());
+                }
             }
             if let Some(ref p) = ashita_dll {
                 extra_files.push(p.clone());
@@ -176,7 +216,7 @@ impl Engine {
         }
     }
 
-    fn stop_and_wait_idle_ids(&mut self, ids: Vec<String>, only_idle_lamps: bool) {
+    fn stop_and_wait_idle_ids(&mut self, ids: Vec<String>, only_idle_lamps: bool) -> bool {
         let stop_ids: Vec<String> = ids
             .into_iter()
             .filter(|id| {
@@ -191,16 +231,14 @@ impl Engine {
             .filter(|id| self.supervisor.has_host(id))
             .cloned()
             .collect();
-        if !live_host_ids.is_empty() {
-            let _ = self.supervisor.stop_and_wait_many(
-                &live_host_ids,
-                || HostCommand::SignOut,
-                Duration::from_secs(3),
-            );
-        }
+        let stopped = self.supervisor.stop_and_wait_many(
+            &live_host_ids,
+            || HostCommand::SignOut,
+            Duration::from_secs(3),
+        );
         for id in stop_ids {
             if let Some(s) = self.sessions.get_mut(&id) {
-                let should_reset = !only_idle_lamps
+                let should_reset = (!only_idle_lamps && !s.is_game_error())
                     || s.parked
                     || s.signed_in
                     || s.pre_signing_in
@@ -212,6 +250,7 @@ impl Engine {
                     s.pre_signing_in = false;
                     s.pending_start_after_signin = false;
                     s.attached_hook = None;
+                    s.attached_windower_path = None;
                     s.deferred_sqex_otp_bucket_key = None;
                     s.waiting_sqex_auth = false;
                     s.totp_auth_in_flight = false;
@@ -225,15 +264,40 @@ impl Engine {
             self.deferred_totp_launches
                 .retain(|d| d.account_id != id || (only_idle_lamps && d.start_game));
         }
+        stopped == live_host_ids.len()
+    }
+
+    pub(super) fn release_windower_deps_hosts(&mut self) -> bool {
+        // Check every game before touching even the first idle login.
+        if self.sessions.iter().any(|(id, s)| {
+            matches!(s.lamp, AccountLamp::Working | AccountLamp::Code) || self.account_using_install(id)
+        }) {
+            return false;
+        }
+        let Some(ids) = super::discovery_import::primary_wine_installation(&self.config)
+            .and_then(|inst| self.supervisor.host_ids_in_prefix(inst))
+        else {
+            return false;
+        };
+        if !ids.iter().all(|id| self.sessions.get(id).is_some_and(|s| {
+            !s.shutdown_requested && (s.parked || s.signed_in || s.lamp == AccountLamp::SignedIn)
+        })) {
+            return false;
+        }
+        self.stop_and_wait_idle_ids(ids, true)
     }
 
     pub(super) fn stop_and_wait_idle_hosts_for_install(&mut self, inst_id: &str) {
+        self.stop_and_wait_idle_hosts_for_installs(&[inst_id.to_owned()]);
+    }
+
+    pub(super) fn stop_and_wait_idle_hosts_for_installs(&mut self, inst_ids: &[String]) -> bool {
         let matching_indices: Vec<usize> = self
             .config
             .accounts
             .iter()
             .enumerate()
-            .filter(|(_, a)| a.install_id == inst_id)
+            .filter(|(_, a)| inst_ids.contains(&a.install_id))
             .map(|(i, _)| i)
             .collect();
         self.pending_presigns
@@ -242,7 +306,18 @@ impl Engine {
             .into_iter()
             .filter_map(|idx| self.config.accounts.get(idx).map(|a| a.id.clone()))
             .collect();
-        self.stop_and_wait_idle_ids(ids, true);
+        self.stop_and_wait_idle_ids(ids, true)
+    }
+
+    pub(super) fn wrapper_in_use(&self, wrapper: GraphicsWrapper, include_retained: bool) -> bool {
+        self.sessions.iter().any(|(id, s)| {
+            s.host_wrapper == wrapper
+                && (s.is_live_game()
+                    || s.pending_start_after_signin
+                    || s.external_live
+                    || (s.is_game_error() && self.supervisor.has_host(id))
+                    || (include_retained && s.signed_in && s.attached_hook.is_some()))
+        })
     }
 
     pub(super) fn stop_and_wait_idle_hosts_for_wrapper(
@@ -250,14 +325,10 @@ impl Engine {
         wrapper: GraphicsWrapper,
         label: &str,
     ) -> bool {
-        if self
-            .sessions
-            .values()
-            .any(|s| s.is_live_game() && s.host_wrapper == wrapper)
-        {
+        if self.wrapper_in_use(wrapper, false) {
             self.logs.warn(
                 "graphics",
-                format!("Close running FFXI windows using {label} before removing it"),
+                format!("Close running FFXI windows using {label} before changing it"),
             );
             return false;
         }
@@ -267,7 +338,10 @@ impl Engine {
             .filter(|(_, s)| !s.is_live_game() && s.host_wrapper == wrapper)
             .map(|(id, _)| id.clone())
             .collect();
-        self.stop_and_wait_idle_ids(idle_ids, false);
+        if !self.stop_and_wait_idle_ids(idle_ids, false) {
+            self.logs.warn("graphics", format!("Still waiting for {label} to close. Try again shortly."));
+            return false;
+        }
         true
     }
 
@@ -337,20 +411,18 @@ impl Engine {
     pub(super) fn resolve_wrapper_host(
         &self,
         inst: &Installation,
-    ) -> Result<Option<PathBuf>, String> {
+    ) -> std::io::Result<Option<PathBuf>> {
         match inst.wrapper {
             GraphicsWrapper::DgVoodoo2 => graphics::sync_wrapper_host(
                 &graphics::dgvoodoo_dir(&self.data_dir),
                 self.supervisor.host_exe(),
             )
-            .map(Some)
-            .map_err(|err| err.to_string()),
+            .map(Some),
             GraphicsWrapper::XIris => graphics::sync_xiris_host(
                 &graphics::xiris_dir(&self.data_dir),
                 self.supervisor.host_exe(),
             )
-            .map(Some)
-            .map_err(|err| err.to_string()),
+            .map(Some),
             GraphicsWrapper::Native | GraphicsWrapper::DxvkD3d8 => Ok(None),
         }
     }
@@ -361,12 +433,20 @@ impl Engine {
         inst: &Installation,
         verb: &str,
     ) -> Option<Option<PathBuf>> {
+        if inst.wrapper == GraphicsWrapper::DgVoodoo2 && self.dg_job.as_ref().is_some_and(|j| j.active) {
+            self.logs.warn("graphics", "Wait for dgVoodoo2 setup to finish before launching.");
+            return None;
+        }
+        if inst.wrapper == GraphicsWrapper::XIris && self.xiris_job.as_ref().is_some_and(|j| j.active) {
+            self.logs.warn("graphics", "Wait for the XIris graphics update to finish before launching.");
+            return None;
+        }
         match self.resolve_wrapper_host(inst) {
             Ok(host) => {
                 if inst.wrapper == GraphicsWrapper::XIris {
                     self.sync_xiris_fps_limits_if_installed(
+                        Some(&inst.id),
                         self.config.settings.eco_policy.foreground_fps_cap,
-                        acc.eco.target_fps(),
                     );
                 }
                 Some(host)
@@ -378,12 +458,22 @@ impl Engine {
                     "dgVoodoo2"
                 };
                 let session = self.sessions.entry(acc.id.clone()).or_default();
+                let detail = format!("Cannot {verb} '{}' with {name}: {err}", acc.name);
+                let issue = err
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<graphics::WrapperHostIssue>());
+                session.status_text = match issue {
+                    Some(graphics::WrapperHostIssue::MissingRenderer(name)) => {
+                        format!("Install {name} in Settings -> Graphics")
+                    }
+                    Some(_) => {
+                        session.report_unavailable_host(&self.logs, "graphics", &detail);
+                        return None;
+                    }
+                    None => "Graphics setup failed · see Logs".into(),
+                };
                 session.lamp = AccountLamp::Error;
-                session.status_text = format!("Install {name} in Settings -> Graphics");
-                self.logs.error(
-                    "graphics",
-                    format!("Cannot {verb} '{}' with {name}: {err}", acc.name),
-                );
+                self.logs.error("graphics", detail);
                 None
             }
         }
@@ -394,7 +484,7 @@ impl Engine {
         acc.effective_pre_sign_in(global)
             && !acc.target.is_private()
             && is_valid_pol_id(&acc.pol_id)
-            && self.vault.has_credentials(&acc.id)
+            && self.vault.status(&acc.id).has_login(false)
     }
 
     /// Select up to `min(eligible_checked_count, 8)` (or 1 fallback unchecked account when none
@@ -402,6 +492,9 @@ impl Engine {
     /// Standby parking on `inst_id`.
     pub(super) fn warm_standby_candidates(&self, inst_id: &str) -> Vec<AccountProfile> {
         const MAX_WARM_STANDBY_SLOTS: usize = 8;
+        if self.game_files_busy(inst_id) {
+            return Vec::new();
+        }
         let is_eligible = |a: &&AccountProfile| -> bool {
             a.install_id == inst_id
                 && !a.target.is_private()
@@ -498,8 +591,8 @@ impl Engine {
             Ok(host) => {
                 if inst.wrapper == GraphicsWrapper::XIris {
                     self.sync_xiris_fps_limits_if_installed(
+                        Some(&inst.id),
                         self.config.settings.eco_policy.foreground_fps_cap,
-                        None,
                     );
                 }
                 host
@@ -528,7 +621,6 @@ impl Engine {
             let sess = self.sessions.entry(acc.id.clone()).or_default();
             sess.parked = true;
             sess.host_wrapper = inst.wrapper;
-            sess.host_low_va_compat = false;
             sess.shutdown_requested = false;
             if let Err(err) = self
                 .supervisor
@@ -553,7 +645,7 @@ impl Engine {
     }
 
     pub(super) fn queue_auto_presign_for_install(&mut self, inst_id: &str) {
-        if !self.supervisor.host_exe_exists() {
+        if !self.supervisor.host_exe_exists() || self.game_files_busy(inst_id) {
             return;
         }
         let Some(inst) = self

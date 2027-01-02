@@ -13,12 +13,17 @@ use std::sync::Arc;
 
 
 
-fn format_xiris_addon_note(refreshed: &[&str]) -> String {
-    if refreshed.is_empty() {
-        String::new()
-    } else {
-        format!(" (auto-updated /xiris addon for {})", refreshed.join(" & "))
+fn format_xiris_addon_note(outcome: &graphics::XIrisInstallOutcome) -> String {
+    let mut note = String::new();
+    if !outcome.refreshed_addons.is_empty() {
+        let targets = outcome.refreshed_addons.join(" & ");
+        note.push_str(&format!(" (auto-updated /xiris addon for {targets})"));
     }
+    for warning in &outcome.addon_warnings {
+        note.push_str(" · ");
+        note.push_str(warning);
+    }
+    note
 }
 
 impl Engine {
@@ -80,7 +85,9 @@ impl Engine {
     }
 
     pub(super) fn install_dgvoodoo_action(&mut self) {
-        if self.dg_job.as_ref().is_some_and(|j| j.active) {
+        if self.dg_job.as_ref().is_some_and(|j| j.active)
+            || !self.stop_and_wait_idle_hosts_for_wrapper(GraphicsWrapper::DgVoodoo2, "dgVoodoo2")
+        {
             return;
         }
         let data_dir = self.data_dir.clone();
@@ -212,7 +219,7 @@ impl Engine {
                 self.refresh_fs_probe_cache();
                 self.save_config();
                 self.logs
-                    .info("graphics", "Removed managed dgVoodoo2 wrapper folder");
+                    .info("graphics", "Removed managed dgVoodoo2 files");
             }
             Err(err) => self
                 .logs
@@ -298,7 +305,7 @@ impl Engine {
                 );
                 match res {
                     Ok(outcome) => {
-                        let addon_note = format_xiris_addon_note(&outcome.refreshed_addons);
+                        let addon_note = format_xiris_addon_note(&outcome);
                         let _ = tx.send((
                             DgVoodooProgress {
                                 active: false,
@@ -310,7 +317,7 @@ impl Engine {
                                 percent: 100,
                                 error: None,
                             },
-                            Some(outcome.version),
+                            Some(super::XIrisJobResult::Release(outcome.version)),
                         ));
                     }
                     Err(err) => {
@@ -367,7 +374,7 @@ impl Engine {
                     ashita_dir.as_deref(),
                 ) {
                     Ok(outcome) => {
-                        let addon_note = format_xiris_addon_note(&outcome.refreshed_addons);
+                        let addon_note = format_xiris_addon_note(&outcome);
                         let _ = tx.send((
                             DgVoodooProgress {
                                 active: false,
@@ -399,7 +406,9 @@ impl Engine {
     }
 
     pub(super) fn remove_xiris_action(&mut self) {
-        if !self.stop_and_wait_idle_hosts_for_wrapper(GraphicsWrapper::XIris, "XIris") {
+        if self.xiris_job.as_ref().is_some_and(|job| job.active)
+            || !self.stop_and_wait_idle_hosts_for_wrapper(GraphicsWrapper::XIris, "XIris")
+        {
             return;
         }
         match graphics::remove_xiris(&self.data_dir) {
@@ -417,18 +426,40 @@ impl Engine {
     }
 
     pub(super) fn install_xiris_addons_action(&mut self) {
-        let windower_dir = self.resolved_hook_dir(HookLayer::Windower4);
-        let ashita_dir = self.resolved_hook_dir(HookLayer::Ashita4);
+        if self.xiris_job.as_ref().is_some_and(|job| job.active) {
+            return;
+        }
+        // A conflict in one tool must neither enable its custom addon nor block the other tool.
+        let mut configured = false;
+        for layer in [HookLayer::Windower4, HookLayer::Ashita4] {
+            if let Some(dir) = self.resolved_hook_dir(layer) {
+                configured = true;
+                self.install_xiris_addon_for(layer, &dir);
+            }
+        }
+        if !configured {
+            self.logs.warn("graphics", "Configure Windower 4 or Ashita v4 first to install the XIris settings addon.");
+        }
+    }
+
+    fn install_xiris_addon_for(&mut self, layer: HookLayer, dir: &Path) {
+        let windower_dir = (layer == HookLayer::Windower4).then_some(dir);
+        let ashita_dir = (layer == HookLayer::Ashita4).then_some(dir);
         match graphics::install_xiris_addons(
             &self.data_dir,
-            windower_dir.as_deref(),
-            ashita_dir.as_deref(),
+            windower_dir,
+            ashita_dir,
         ) {
             Ok(targets) => {
-                if let Some(ref wdir) = windower_dir {
-                    let skip_autoload = self.config.settings.windower_prefer_init_txt
-                        || hook_manager::windower_init_loads_item(wdir, HookItemKind::Addon, "xiris");
-                    if !skip_autoload
+                if let Some(wdir) = windower_dir {
+                    let in_init =
+                        hook_manager::windower_init_loads_item(wdir, HookItemKind::Addon, "xiris");
+                    if !in_init && self.config.settings.windower_prefer_init_txt {
+                        self.logs.info(
+                            "graphics",
+                            "Prefer init.txt is on. Crystal left Windower autoload unchanged for XIris.",
+                        );
+                    } else if !in_init
                         && let Err(err) = hook_manager::toggle_windower_autoload(
                             wdir,
                             HookItemKind::Addon,
@@ -445,22 +476,25 @@ impl Engine {
                         .and_then(|d| find_case_insensitive_file(&d, "LuaCore.dll"))
                         .is_some();
                     if !has_luacore {
-                        self.ensure_windower_luacore_async(wdir.clone());
+                        self.ensure_windower_luacore_async(wdir.to_path_buf());
                     }
                 }
-                if let Some(ref adir) = ashita_dir {
+                if let Some(adir) = ashita_dir {
                     let ini_hint = self.ashita_boot_ini_hint();
                     let (_, active_ini, _, _, _) =
                         hook_manager::scan_ashita_inventory(adir, ini_hint.as_deref());
-                    if !active_ini.is_empty()
-                        && let Err(err) = hook_manager::toggle_ashita_item(
-                            adir,
-                            &active_ini,
-                            HookItemKind::Addon,
-                            "xiris",
-                            true,
-                        )
-                    {
+                    if active_ini.is_empty() {
+                        self.logs.warn(
+                            "graphics",
+                            "No active Ashita boot configuration found. Crystal left XIris autoload unchanged.",
+                        );
+                    } else if let Err(err) = hook_manager::toggle_ashita_item(
+                        adir,
+                        &active_ini,
+                        HookItemKind::Addon,
+                        "xiris",
+                        true,
+                    ) {
                         self.logs.warn(
                             "graphics",
                             format!(
@@ -475,11 +509,82 @@ impl Engine {
                     format!("Installed XIris settings addon for {}", targets.join(" & ")),
                 );
             }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.logs.warn("graphics", err.to_string())
+            }
             Err(err) => self.logs.error("graphics", err.to_string()),
         }
     }
 
+    pub(super) fn reshade_in_use(&self, wrapper: GraphicsWrapper) -> bool {
+        // Signed-in hosts only load ReShade at GameStart. A retained session
+        // that already entered a game can still hold the DLL.
+        self.wrapper_in_use(wrapper, true)
+    }
+
+    // Use the XIris worker slot for all file changes. Validation, hashing, extraction
+    // and disk writes stay off the UI thread. Only an import returns a new digest.
+    pub(super) fn change_xiris_reshade(
+        &mut self,
+        edit: impl FnOnce(&Path, Option<&str>) -> std::io::Result<Option<String>> + Send + 'static,
+    ) {
+        if self.xiris_job.as_ref().is_some_and(|job| job.active) {
+            return;
+        }
+        if self.reshade_in_use(GraphicsWrapper::XIris) {
+            let message = "Close XIris games and sign out of retained sessions before changing ReShade.";
+            self.logs.warn("graphics", message);
+            self.xiris_job = Some(DgVoodooProgress {
+                active: false,
+                step: String::new(),
+                percent: 0,
+                error: Some(message.into()),
+            });
+            return;
+        }
+        let data = self.data_dir.clone();
+        let previous = self.config.settings.xiris_reshade_sha256.clone();
+        let tx = self.xiris_job_tx.clone();
+        let worker = std::thread::Builder::new()
+            .name("crystal-xiris-reshade".into())
+            .spawn(move || {
+                let result = edit(&data, previous.as_deref());
+                let error = result.as_ref().err().map(ToString::to_string);
+                let digest = result.ok().flatten();
+                let expected = digest.as_deref().or(previous.as_deref());
+                let state = graphics::xiris_reshade_state(&data, expected);
+                let preset = graphics::ReShadePreset::inspect(&graphics::xiris_dir(&data));
+                let _ = tx.send((
+                    DgVoodooProgress {
+                        active: false,
+                        step: "Updated ReShade for XIris".into(),
+                        percent: if error.is_some() { 0 } else { 100 },
+                        error,
+                    },
+                    Some(super::XIrisJobResult::ReShade { digest, state, preset }),
+                ));
+            });
+        match worker {
+            Ok(_) => self.xiris_job = Some(DgVoodooProgress {
+                active: true,
+                step: crate::t("Updating ReShade…").into(),
+                percent: 10,
+                error: None,
+            }),
+            Err(err) => {
+                self.logs.error("graphics", err.to_string());
+                self.on_wrapper_ready(GraphicsWrapper::XIris);
+            }
+        }
+    }
+
     pub(super) fn set_reshade_preset(&mut self, path: &Path) {
+        let Some(enabled) = graphics::detect_reshade_dll_state(&self.data_dir) else {
+            self.logs
+                .warn("graphics", "Check the ReShade DLL in the dgVoodoo2 folder.");
+            self.check_reshade_files();
+            return;
+        };
         match graphics::apply_reshade_preset(&self.data_dir, path) {
             Ok(dst) => {
                 let label = path
@@ -488,8 +593,8 @@ impl Engine {
                     .unwrap_or("CrystalPreset.ini")
                     .to_string();
                 self.config.settings.reshade_preset_name = Some(label.clone());
-                self.config.settings.reshade_enabled = true;
-                let _ = graphics::set_reshade_enabled(&self.data_dir, true);
+                // Choosing an effect is independent of the player's on/off switch.
+                self.config.settings.reshade_enabled = enabled;
                 self.save_config();
                 self.refresh_fs_probe_cache();
                 self.logs.info(
@@ -502,12 +607,13 @@ impl Engine {
     }
 
     pub(super) fn toggle_reshade(&mut self) {
-        let next = !self.config.settings.reshade_enabled;
-        self.config.settings.reshade_enabled = next;
+        let next = self.cached_dg_reshade != graphics::ReShadeState::Enabled;
         if let Err(err) = graphics::set_reshade_enabled(&self.data_dir, next) {
-            self.logs
-                .warn("graphics", format!("ReShade toggle note: {err}"));
+            self.logs.error("graphics", format!("ReShade toggle failed: {err}"));
+            self.refresh_fs_probe_cache();
+            return;
         }
+        self.config.settings.reshade_enabled = next;
         self.save_config();
         self.refresh_fs_probe_cache();
         self.logs.info(
@@ -607,15 +713,43 @@ impl Engine {
         else {
             return;
         };
-        self.release_update = ReleaseUpdateState::Applying { version };
+        if self.vault.has_pending_sign_ins() {
+            self.logs.warn(
+                "vault",
+                crate::t("Retry on Home to save sign-in changes before restarting."),
+            );
+            return;
+        }
+        if self.lsb_state.is_op_busy() {
+            self.logs.warn(
+                "release",
+                crate::t("Finish editing the account, then select Install & Restart again."),
+            );
+            return;
+        }
+        let downloaded = self.release_update.clone();
         let updates_dir = release::updates_dir(&self.data_dir);
         let tx = self.release_apply_tx.clone();
-        std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name("crystal-release-apply".into())
             .spawn(move || {
-                let _ = tx.send(release::start_apply_update(&path, &sha256, &updates_dir));
+                let result = release::prepare_apply_update(&path, &sha256, &updates_dir)
+                    .map(|ready| (ready, downloaded));
+                let _ = tx.send(result);
             })
-            .ok();
+            .map(drop);
+        self.record_apply_start(version, started);
+    }
+
+    fn record_apply_start(&mut self, version: String, started: std::io::Result<()>) {
+        // On spawn failure the verified download is still ready for an explicit retry.
+        match started {
+            Ok(()) => self.release_update = ReleaseUpdateState::Applying { version },
+            Err(err) => self.logs.warn(
+                "release",
+                format!("Could not start the launcher update: {err}"),
+            ),
+        }
     }
 
     pub(super) fn open_updates_folder(&self) {
@@ -623,3 +757,22 @@ impl Engine {
     }
 }
 
+#[test]
+fn update_handoff_failed_worker_start_keeps_the_verified_download() {
+    let data = crate::util::TestDir::new("apply-spawn");
+    let mut engine = super::tests::new_seeded_for_test(&data);
+    let downloaded = ReleaseUpdateState::Downloaded {
+        version: "test".into(),
+        path: data.join("missing.zip"),
+        sha256: [0; 32],
+    };
+    engine.release_update = downloaded.clone();
+    engine.record_apply_start("test".into(), Err(std::io::Error::other("fixture")));
+    assert_eq!(engine.release_update, downloaded);
+    assert!(!engine.restart_requested());
+    engine.record_apply_start("test".into(), Ok(()));
+    assert!(matches!(
+        engine.release_update,
+        ReleaseUpdateState::Applying { .. }
+    ));
+}

@@ -222,14 +222,16 @@ pub fn render_home_page(
                 })
         })
         .when_some(snap.vault_error.as_ref(), |el, err| {
+            let pending = snap.has_pending_sign_ins();
+            let warning = fmt::vault_warning(&redact_sensitive_text(err, snap), pending);
             el.child(
-                alert_banner(theme.warn, "icons/alert.svg", fmt::keyring_locked(&redact_sensitive_text(err, snap)))
+                alert_banner(theme.warn, "icons/alert.svg", warning)
                     .mt(px(14.0))
                     .px(px(14.0))
                     .py(px(10.0))
                     .rounded(px(10.0))
                     .bg(theme.fill)
-                    .child(action_btn("home-unlock-vault", t("Unlock keyring"), false, theme, cx.listener(|this, _, _, cx| {
+                    .child(action_btn("home-unlock-vault", fmt::vault_retry_label(pending), false, theme, cx.listener(|this, _, _, cx| {
                         this.dispatch(EngineAction::UnlockVault, cx);
                     }))),
             )
@@ -355,8 +357,7 @@ pub fn render_home_page(
                                 },
                                 action_btn("byp-import-acc", if snap.accounts.is_empty() { t("+ Add account") } else { t("Import accounts") }, false, theme, cx.listener(|this, _, _, cx| {
                                     if this.engine.snapshot().accounts.is_empty() {
-                                        this.dispatch(EngineAction::AddStarterRetailAccount, cx);
-                                        this.open_selected_sheet(cx);
+                                        this.add_and_open_account(cx);
                                     } else {
                                         this.page = Page::Settings;
                                         this.settings_tab = SettingsTab::System;

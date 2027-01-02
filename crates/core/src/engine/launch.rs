@@ -1,10 +1,10 @@
-use super::types::{AccountLamp, LiveSession, PendingPresign, PrelaunchUpdateGate};
+use super::types::{
+    AccountLamp, LiveSession, PendingColdLaunch, PendingPresign, PrelaunchUpdateGate,
+};
 use super::Engine;
 use crate::companion;
 use crate::config::{AccountProfile, Installation};
-use crate::discovery::{
-    has_live_ffxi_window_for_account, LinuxCompositor, WindowControlMode,
-};
+use crate::discovery::{LinuxCompositor, WindowControlMode};
 use crate::pol::is_valid_pol_id;
 use crate::prefetch::cancel_startup_prefetch;
 use crate::supervisor::SupervisorError;
@@ -15,7 +15,45 @@ use std::time::{Duration, Instant};
 
 use super::launch_ops::{prepare_wire_spec, resolve_hook_dll_path};
 
+pub(super) fn windower_hook_path_changed(prev: Option<&str>, desired: Option<&str>) -> bool {
+    match (prev, desired) {
+        (Some(prev_p), Some(cur_p)) => !super::hook_updates::windower_path_eq(prev_p, cur_p),
+        (None, None) => false,
+        _ => true,
+    }
+}
+
 impl Engine {
+    #[cfg(not(target_os = "windows"))]
+    pub(super) const COLD_PREFIX_ANCHOR_WAIT_CAP: Duration = Duration::from_secs(15);
+
+    /// On Linux, hold sibling launches briefly (capped at 15 s) while a cold Wine/Proton
+    /// container on the same prefix is still booting (before its `Hello` handshake arrives), so
+    /// sibling accounts launch cleanly via `HostCommand::SpawnSibling` instead of colliding on
+    /// `umu-run` / `pressure-vessel` startup. Always `false` on native Windows (zero stagger).
+    pub(super) fn should_wait_for_cold_prefix_anchor(
+        &self,
+        account_id: &str,
+        inst: &Installation,
+        waiting_since: Option<Instant>,
+        now: Instant,
+    ) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = (account_id, inst, waiting_since, now);
+            false
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            !self.supervisor.has_host(account_id)
+                && waiting_since.is_none_or(|t| {
+                    now.saturating_duration_since(t) < Self::COLD_PREFIX_ANCHOR_WAIT_CAP
+                })
+                && self.supervisor.has_connecting_host_in_prefix(inst)
+                && !self.supervisor.has_connected_anchor_in_prefix(inst)
+        }
+    }
+
     pub(super) fn build_launch_spec(
         &mut self,
         idx: usize,
@@ -40,21 +78,53 @@ impl Engine {
             .find(|i| i.id == acc.install_id)
             .cloned()
         else {
+            let session = self.sessions.entry(acc.id.clone()).or_default();
+            session.lamp = AccountLamp::Error;
+            session.status_text = "Choose a game folder in Downloads".into();
+            let help = crate::phrase(
+                "Open Downloads to find or install the game.",
+                "「ダウンロード」でゲームの場所を指定するか、インストールしてください。",
+            );
             self.logs.error(
                 "engine",
-                format!("Installation '{}' missing for '{}'", acc.install_id, acc.name),
+                format!("Installation '{}' missing for '{}'. {help}", acc.install_id, acc.name),
             );
             return None;
         };
 
         let hook_dll_path = match acc.hook {
             HookLayer::Vanilla => None,
-            HookLayer::Windower4 => resolve_hook_dll_path(
-                self.config.settings.windower_path.as_deref(),
-                "Hook.dll",
-            )
-            .or_else(|| self.discovered.windower_hook_dll.clone())
-            .map(|p| p.to_string_lossy().into_owned()),
+            HookLayer::Windower4 => {
+                let default_hook = self.default_windower_hook();
+                let resolved = if let Some(raw) = acc
+                    .windower_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match resolve_hook_dll_path(Some(raw), "Hook.dll") {
+                        Some(found) => Some(found),
+                        None => {
+                            let fallback = if default_hook.is_some() {
+                                "falling back to default Windower"
+                            } else {
+                                "no default Windower found; launching Vanilla"
+                            };
+                            self.logs.warn(
+                                "tools",
+                                format!(
+                                    "Custom Windower path '{raw}' for '{}' was not found on disk — {fallback}",
+                                    acc.name
+                                ),
+                            );
+                            default_hook
+                        }
+                    }
+                } else {
+                    default_hook
+                };
+                resolved.map(|p| p.to_string_lossy().into_owned())
+            }
             HookLayer::Ashita4 => resolve_hook_dll_path(
                 self.config.settings.ashita_path.as_deref(),
                 "Ashita.dll",
@@ -132,7 +202,7 @@ impl Engine {
             );
             return;
         }
-        if !is_valid_pol_id(&acc.pol_id) || !self.vault.has_credentials(&acc.id) {
+        if !is_valid_pol_id(&acc.pol_id) || !self.vault.status(&acc.id).has_login(false) {
             self.logs.warn(
                 "engine",
                 format!(
@@ -170,22 +240,7 @@ impl Engine {
         if already_busy {
             return;
         }
-        if !self.supervisor.has_host(&acc.id)
-            && has_live_ffxi_window_for_account(self.linux_compositor, &acc.name)
-        {
-            let sess = self.sessions.entry(acc.id.clone()).or_default();
-            sess.lamp = AccountLamp::Game;
-            sess.status_text = "In game (detected)".into();
-            sess.external_live = true;
-            sess.started_at = Some(Instant::now());
-            sess.started_clock = Some(chrono::Local::now().format("%H:%M").to_string());
-            self.logs.info(
-                "engine",
-                format!(
-                    "Skipped pre-sign-in for '{}': live FFXI window already detected",
-                    acc.name
-                ),
-            );
+        if self.detect_external_game(&acc) {
             return;
         }
         if let Some(inst) = self
@@ -194,7 +249,7 @@ impl Engine {
             .iter()
             .find(|i| i.id == acc.install_id)
         {
-            if self.install_needs_prelaunch_update(inst) {
+            if self.game_files_busy(&inst.id) || self.install_needs_prelaunch_update(inst) {
                 self.logs.info(
                     "updater",
                     format!(
@@ -236,13 +291,9 @@ impl Engine {
             return;
         };
 
-        let desired_low_va_compat = self.config.settings.low_va_compat;
         let reuse_parked = self.supervisor.has_host(&acc.id)
             && self.sessions.get(&acc.id).is_some_and(|s| {
-                !s.reattached
-                    && s.parked
-                    && s.host_wrapper == inst.wrapper
-                    && s.host_low_va_compat == desired_low_va_compat
+                !s.reattached && s.parked && s.host_wrapper == inst.wrapper
             })
             && acc.hook != HookLayer::Ashita4;
 
@@ -262,6 +313,7 @@ impl Engine {
         let failed_spawn = res.is_err();
         let session = self.sessions.entry(acc.id.clone()).or_default();
         session.shutdown_requested = false;
+        session.sign_out_after_game = false;
         session.parked = false;
         session.reattached = false;
         session.pending_start_after_signin = false;
@@ -270,8 +322,8 @@ impl Engine {
             Ok(used_ashita_cli) => {
                 session.bootstrapped_with_ashita = used_ashita_cli;
                 session.attached_hook = None;
+                session.attached_windower_path = None;
                 session.host_wrapper = inst.wrapper;
-                session.host_low_va_compat = desired_low_va_compat;
                 session.pre_signing_in = true;
                 session.deferred_sqex_otp_bucket_key = prestaged_bucket_key;
                 session.totp_auth_in_flight = spec_had_initial_otp;
@@ -287,10 +339,7 @@ impl Engine {
                 session.pre_signing_in = false;
                 session.deferred_sqex_otp_bucket_key = None;
                 session.totp_auth_in_flight = false;
-                session.lamp = AccountLamp::Error;
-                session.status_text = "Host error".into();
-                self.logs
-                    .error("supervisor", format!("Pre-sign-in '{}' failed: {err}", acc.name));
+                session.report_spawn_error(&self.logs, "Pre-sign-in", &acc.name, &err);
             }
         }
         if failed_spawn && spec_had_initial_otp {
@@ -359,6 +408,22 @@ impl Engine {
     }
 
     pub(super) fn launch_index(&mut self, idx: usize) {
+        self.launch_index_inner(idx, true);
+    }
+
+    fn block_busy_install_launch(&mut self, acc: &AccountProfile) -> bool {
+        if !self.game_files_busy(&acc.install_id) {
+            return false;
+        }
+        let message = "Wait for game files to finish updating.";
+        self.logs.warn("updater", message);
+        let session = self.sessions.entry(acc.id.clone()).or_default();
+        session.lamp = AccountLamp::Error;
+        session.status_text = message.into();
+        true
+    }
+
+    pub(super) fn launch_index_inner(&mut self, idx: usize, allow_cold_anchor_defer: bool) {
         let Some(acc_probe) = self.config.accounts.get(idx).cloned() else {
             return;
         };
@@ -369,6 +434,12 @@ impl Engine {
         {
             return;
         }
+        // A delayed Play can reach this path after a new installer job began.
+        if self.block_busy_install_launch(&acc_probe) {
+            return;
+        }
+        self.pending_cold_launches
+            .retain(|p| p.account_id != acc_probe.id);
         if self.is_hook_write_busy(acc_probe.hook) {
             if !self.pending_hook_update_launches.contains(&idx) {
                 self.pending_hook_update_launches.push(idx);
@@ -445,15 +516,26 @@ impl Engine {
         let desired_windower_profile = (acc_probe.hook == HookLayer::Windower4)
             .then(|| acc_probe.windower_profile.clone())
             .flatten();
+        let desired_windower_path = (acc_probe.hook == HookLayer::Windower4)
+            .then(|| {
+                self.effective_windower_hook_for(&acc_probe)
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .flatten();
         let attached_hook_mismatch = has_host
             && self
                 .sessions
                 .get(&acc_probe.id)
-                .and_then(|s| s.attached_hook.as_ref())
-                .is_some_and(|(prev_hook, prev_profile)| {
-                    *prev_hook != acc_probe.hook
-                        || (acc_probe.hook == HookLayer::Windower4
-                            && *prev_profile != desired_windower_profile)
+                .is_some_and(|s| {
+                    s.attached_hook.as_ref().is_some_and(|(prev_hook, prev_profile)| {
+                        *prev_hook != acc_probe.hook
+                            || (acc_probe.hook == HookLayer::Windower4
+                                && (*prev_profile != desired_windower_profile
+                                    || windower_hook_path_changed(
+                                        s.attached_windower_path.as_deref(),
+                                        desired_windower_path.as_deref(),
+                                    )))
+                    })
                 });
         let desired_wrapper = self
             .config
@@ -464,17 +546,9 @@ impl Engine {
             .unwrap_or_default();
         let prev_wrapper = self.sessions.get(&acc_probe.id).map(|s| s.host_wrapper);
         let wrapper_mismatch = has_host && prev_wrapper != Some(desired_wrapper);
-        let desired_low_va_compat = self.config.settings.low_va_compat;
-        let prev_low_va_compat = self
-            .sessions
-            .get(&acc_probe.id)
-            .map(|s| s.host_low_va_compat);
-        let low_va_compat_mismatch =
-            has_host && prev_low_va_compat != Some(desired_low_va_compat);
         let host_mismatch = ashita_hook_mismatch
             || attached_hook_mismatch
-            || wrapper_mismatch
-            || low_va_compat_mismatch;
+            || wrapper_mismatch;
         let is_pre_signing = has_host
             && !host_mismatch
             && self
@@ -519,19 +593,6 @@ impl Engine {
                         acc_probe.name
                     ),
                 );
-            } else if low_va_compat_mismatch {
-                self.logs.info(
-                    "engine",
-                    format!(
-                        "Low-VA compatibility mode changed ({}) — restarting '{}' host cleanly",
-                        if desired_low_va_compat {
-                            "enabled"
-                        } else {
-                            "disabled"
-                        },
-                        acc_probe.name
-                    ),
-                );
             }
             self.pending_deferred_sqex_auth
                 .retain(|(id, _)| id != &acc_probe.id);
@@ -547,6 +608,7 @@ impl Engine {
                     s.signed_in = false;
                     s.parked = false;
                     s.attached_hook = None;
+                    s.attached_windower_path = None;
                     let inflight = std::mem::take(&mut s.totp_auth_in_flight);
                     (b, inflight)
                 })
@@ -565,6 +627,37 @@ impl Engine {
         };
         let has_host = has_host && !host_mismatch;
 
+        if allow_cold_anchor_defer
+            && !has_host
+            && let Some(inst) = self
+                .config
+                .installations
+                .iter()
+                .find(|i| i.id == acc_probe.install_id)
+            && self.should_wait_for_cold_prefix_anchor(
+                &acc_probe.id,
+                inst,
+                None,
+                Instant::now(),
+            )
+        {
+            if !self
+                .pending_cold_launches
+                .iter()
+                .any(|p| p.account_id == acc_probe.id)
+            {
+                self.pending_cold_launches.push(PendingColdLaunch {
+                    account_id: acc_probe.id.clone(),
+                    waiting_since: Instant::now(),
+                });
+            }
+            let sess = self.sessions.entry(acc_probe.id.clone()).or_default();
+            sess.lamp = AccountLamp::Working;
+            sess.pre_signing_in = false;
+            sess.status_text = "Starting".into();
+            return;
+        }
+
         let is_reattached = self
             .sessions
             .get(&acc_probe.id)
@@ -574,7 +667,7 @@ impl Engine {
             && self
                 .sessions
                 .get(&acc_probe.id)
-                .is_some_and(|s| s.signed_in || s.lamp == AccountLamp::SignedIn);
+                .is_some_and(|s| !s.sign_out_after_game && (s.signed_in || s.lamp == AccountLamp::SignedIn));
         let mut is_parked = has_host
             && !is_reattached
             && !already_signed_in
@@ -675,6 +768,7 @@ impl Engine {
         let failed_spawn = res.is_err();
         let session = self.sessions.entry(acc.id.clone()).or_default();
         session.shutdown_requested = false;
+        session.sign_out_after_game = false;
         session.parked = false;
         session.signed_in = false;
         session.pre_signing_in = false;
@@ -685,8 +779,8 @@ impl Engine {
             Ok(used_ashita_cli) => {
                 session.bootstrapped_with_ashita = used_ashita_cli;
                 session.attached_hook = Some((acc.hook, desired_windower_profile));
+                session.attached_windower_path = desired_windower_path;
                 session.host_wrapper = inst.wrapper;
-                session.host_low_va_compat = desired_low_va_compat;
                 session.deferred_sqex_otp_bucket_key = prestaged_bucket_key;
                 session.totp_auth_in_flight = spec_had_initial_otp;
                 session.launch_started_at = Some(Instant::now());
@@ -709,12 +803,10 @@ impl Engine {
             Err(err) => {
                 session.bootstrapped_with_ashita = false;
                 session.attached_hook = None;
+                session.attached_windower_path = None;
                 session.deferred_sqex_otp_bucket_key = None;
                 session.totp_auth_in_flight = false;
-                session.lamp = AccountLamp::Error;
-                session.status_text = "Host error".into();
-                self.logs
-                    .error("supervisor", format!("Launch '{}' failed: {err}", acc.name));
+                session.report_spawn_error(&self.logs, "Launch", &acc.name, &err);
             }
         }
         if failed_spawn && spec_had_initial_otp {
@@ -731,11 +823,23 @@ impl Engine {
             let Some(acc) = self.config.accounts.get(idx).cloned() else {
                 continue;
             };
+            // A new Play supersedes any waiting recovery, even if a tool update
+            // defers this launch and the user then cancels it.
+            self.cancel_scheduled_relaunch(&acc.id);
             if self
                 .sessions
                 .get(&acc.id)
                 .is_some_and(LiveSession::is_live_game)
             {
+                continue;
+            }
+            // Retail Play already queues behind its own active updater.
+            let waits_for_update = !acc.target.is_private()
+                && self
+                    .update_job
+                    .as_ref()
+                    .is_some_and(|j| j.active && j.install_id == acc.install_id);
+            if !waits_for_update && self.block_busy_install_launch(&acc) {
                 continue;
             }
             if self.is_hook_write_busy(acc.hook) {
@@ -831,13 +935,30 @@ impl Engine {
         }
     }
 
+    pub(super) fn cancel_scheduled_relaunch(&mut self, id: &str) -> bool {
+        if self.pending_crash_relaunches.remove(id).is_none() {
+            return false;
+        }
+        if let Some(c) = self.crashed.iter_mut().find(|c| c.account_id == id) {
+            c.relaunch_in_secs = None;
+        }
+        true
+    }
+
+    pub(super) fn cancel_all_scheduled_relaunches(&mut self) -> bool {
+        if self.pending_crash_relaunches.is_empty() {
+            return false;
+        }
+        self.pending_crash_relaunches.clear();
+        for c in &mut self.crashed {
+            c.relaunch_in_secs = None;
+        }
+        true
+    }
+
     pub(super) fn record_maintenance_detected(&mut self, source: &str) {
         self.maintenance_detected_until = Some(Instant::now() + Duration::from_secs(10 * 60));
-        if !self.pending_crash_relaunches.is_empty() {
-            self.pending_crash_relaunches.clear();
-            for c in &mut self.crashed {
-                c.relaunch_in_secs = None;
-            }
+        if self.cancel_all_scheduled_relaunches() {
             self.logs.warn(
                 "recovery",
                 format!("Cancelled pending auto-relaunches due to maintenance ({source})"),

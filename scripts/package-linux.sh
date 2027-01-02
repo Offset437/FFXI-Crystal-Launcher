@@ -115,11 +115,28 @@ DEST="${XDG_DATA_HOME:-$HOME/.local/share}/crystal-launcher"
 BIN_DIR="$HOME/.local/bin"
 APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$DEST" "$BIN_DIR" "$APP_DIR"
+for name in crystal pol.exe crystal.png; do
+    path="$DEST/$name"
+    if [[ -L "$path" || ( -e "$path" && ! -f "$path" ) ]]; then
+        printf 'Kept %s. Check the installation folder before updating.\n' "$path" >&2
+        exit 1
+    fi
+done
 install -m 0755 "$SRC/crystal" "$DEST/crystal"
 install -m 0755 "$SRC/pol.exe" "$DEST/pol.exe"
 install -m 0644 "$SRC/crystal.png" "$DEST/crystal.png"
-ln -sfn "$DEST/crystal" "$BIN_DIR/crystal"
-cat > "$APP_DIR/crystal-launcher.desktop" <<DESKTOP
+
+# Another program can own the command. Never replace it or follow a directory link.
+if [[ ! -L "$BIN_DIR/crystal" || ! "$BIN_DIR/crystal" -ef "$DEST/crystal" ]]; then
+    if ! ln -sT -- "$DEST/crystal" "$BIN_DIR/crystal" 2>/dev/null; then
+        printf 'Could not add %s without a conflict. Run %s directly.\n' "$BIN_DIR/crystal" "$DEST/crystal" >&2
+    fi
+fi
+
+desktop="$APP_DIR/crystal-launcher.desktop"
+entry="$(mktemp "$APP_DIR/.crystal-launcher.XXXXXXXX")"
+trap 'rm -f -- "$entry"' EXIT
+cat > "$entry" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=Crystal Launcher
@@ -130,6 +147,12 @@ StartupWMClass=crystal-launcher
 Terminal=false
 Categories=Game;
 DESKTOP
+chmod 0644 "$entry"
+if ! ln -T -- "$entry" "$desktop" 2>/dev/null; then
+    if [[ -L "$desktop" || ! -f "$desktop" ]] || ! cmp -s -- "$entry" "$desktop"; then
+        printf 'Left the desktop shortcut unchanged. You can start %s directly.\n' "$DEST/crystal" >&2
+    fi
+fi
 echo "Installed Crystal Launcher into $DEST"
 EOF
 chmod 0755 "$STAGE/install.sh"

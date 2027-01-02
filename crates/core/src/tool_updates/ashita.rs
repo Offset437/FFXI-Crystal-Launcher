@@ -189,12 +189,6 @@ pub fn stamp_ashita_after_install(ashita_dir: &Path) {
     }
 }
 
-pub(super) fn parse_iso_date_to_epoch(date: &str) -> Option<u64> {
-    let naive = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
-    let dt = naive.and_hms_opt(0, 0, 0)?.and_utc();
-    u64::try_from(dt.timestamp()).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,7 +251,7 @@ mod tests {
         fs::create_dir_all(src.join("libs")).unwrap();
         fs::write(src.join("libs/resources.lua"), "new-libs").unwrap();
         fs::create_dir_all(src.join("GearSwap/data")).unwrap();
-        fs::write(src.join("GearSwap/GearSwap.lua"), "new-gearswap").unwrap();
+        fs::write(src.join("GearSwap/GearSwap.lua"), "old-gearswap").unwrap();
         fs::write(src.join("GearSwap/settings.xml"), "stock-settings").unwrap();
         fs::write(src.join("GearSwap/data/example.lua"), "stock-data").unwrap();
         fs::create_dir_all(src.join("UninstalledAddon")).unwrap();
@@ -265,7 +259,10 @@ mod tests {
 
         // Local user install has GearSwap (with custom data + settings) and third-party xiris
         fs::create_dir_all(dst.join("GearSwap/data")).unwrap();
+        // Seed ownership only by matching the previously installed, unmodified stock version.
         fs::write(dst.join("GearSwap/GearSwap.lua"), "old-gearswap").unwrap();
+        merge_windower_addons_preserving_user_data(&src, &dst).unwrap();
+        fs::write(src.join("GearSwap/GearSwap.lua"), "new-gearswap").unwrap();
         fs::write(dst.join("GearSwap/settings.xml"), "user-settings").unwrap();
         fs::write(dst.join("GearSwap/data/PLD.lua"), "user-pld-lua").unwrap();
         fs::create_dir_all(dst.join("xiris")).unwrap();

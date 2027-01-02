@@ -219,6 +219,56 @@ mod tests {
     ];
 
     #[test]
+    fn keyring_warning_translates_load_and_save_errors() {
+        let cause = "Unlock the desktop keyring or use credentials for this session only.";
+        let save = format!("Failed to seal credential vault: {cause}");
+        with_test_japanese(true, || {
+            let warning = fmt::vault_warning(&save, true);
+            assert!(warning.contains("未保存") && warning.contains("キーリング"));
+            assert_eq!(warning, fmt::vault_warning(cause, true));
+            assert_eq!(fmt::vault_retry_label(true), "再試行して保存");
+            assert!(fmt::vault_warning("Storage failure", false).contains("ログをご確認"));
+        });
+        with_test_japanese(false, || {
+            assert!(fmt::vault_warning(&save, true).ends_with(cause));
+            assert_eq!(fmt::vault_retry_label(false), "Retry");
+        });
+    }
+
+    #[test]
+    fn account_editor_feedback_uses_the_active_language() {
+        for (en, ja) in [
+            ("Unsaved changes", "未保存の変更"),
+            ("Account saved", "アカウントを保存しました"),
+            ("Cleared saved credentials", "保存したログイン情報を消去しました"),
+            ("Clear pending. Retry on Home.", "消去は保留中です。ホームで再試行してください。"),
+            ("Session only. Retry on Home to save.", "未保存です。ホームで再試行して保存してください。"),
+            ("Saved login unavailable. Retry on Home.", "保存したログイン情報を読み込めません。ホームで再試行してください。"),
+            ("Discard edits", "編集を破棄"),
+            ("Discard", "破棄"),
+            ("Discard private edits?", "サーバー用の編集を破棄？"),
+            ("Discard retail edits?", "公式用の編集を破棄？"),
+            (
+                "Edits discarded. Saved login unchanged.",
+                "編集を破棄しました。保存済みのログイン情報は変更していません。",
+            ),
+            (
+                "Enter a server host to save this login.",
+                "保存するにはサーバーホストを入力してください。",
+            ),
+            (
+                "PlayOnline password must be 15 bytes or less.",
+                "プレイオンラインパスワードは15バイト以内で入力してください。",
+            ),
+            ("Saved", "保存しました"),
+            ("Action failed", "操作に失敗しました"),
+        ] {
+            with_test_japanese(true, || assert_eq!(t(en), ja));
+            with_test_japanese(false, || assert_eq!(t(en), en));
+        }
+    }
+
+    #[test]
     fn language_activation_switches_cleanly_between_en_and_ja() {
         with_test_japanese(false, || {
             UiLanguage::Japanese.activate();
@@ -255,6 +305,46 @@ mod tests {
             assert_eq!(fmt::mapped_button("Confirm", "A"), "Mapped Confirm → A");
             assert_eq!(status::translate_status_text("Next OTP in 12s"), "Next OTP in 12s");
             assert_eq!(status::translate_status_text("Shutting down…"), "Shutting down…");
+        });
+    }
+
+    #[test]
+    fn graphics_tick_and_background_controls_follow_language() {
+        use crystal_ipc::NativeFpsMode;
+
+        with_test_japanese(false, || {
+            assert_eq!(status::native_fps_label(NativeFpsMode::Off), "Off (Stock / Addon)");
+            assert_eq!(t("FFXI game tick"), "FFXI game tick");
+        });
+        with_test_japanese(true, || {
+            assert_eq!(t("Frame rate & background power"), "フレームレートと省電力設定");
+            assert_eq!(t("FFXI game tick"), "FFXI の更新頻度");
+            assert_eq!(t("Background FPS boost"), "非アクティブ時の FPS ブースト");
+            assert_eq!(t("Zone loading FPS limit"), "エリア移動中の FPS 上限");
+            assert!(t("Use one FPS controller. FastCS can uncap NPC menus through Config. Uncapped FPS can cause crashes when zoning.").contains("クラッシュ"));
+            assert_eq!(status::native_fps_label(NativeFpsMode::Off), "オフ (標準/アドオン)");
+            assert_eq!(
+                status::native_fps_label(NativeFpsMode::Fps60SafeCutscenes),
+                "60 FPS (イベント30)"
+            );
+            assert_eq!(t("Apply to all accounts"), "全アカウントに適用");
+            assert_eq!(t("Capped at ~60 FPS by FFXI Game Tick"), "FFXI の更新頻度により、上限は約 60 FPS です。");
+        });
+    }
+
+    #[test]
+    fn graphics_scope_and_pool_notes_describe_the_selected_size() {
+        with_test_japanese(false, || {
+            assert!(fmt::shared_installation("Test", 1).ends_with("(1 account)"));
+            assert!(fmt::shared_installation("Test", 2).ends_with("(2 accounts)"));
+            assert_eq!(fmt::asset_pool_on_launch("192 MiB", true), "Next launch uses the global default of 192 MiB.");
+            assert!(fmt::asset_pool_on_launch("512 MiB", false).contains("512 MiB"));
+        });
+        with_test_japanese(true, || {
+            assert!(fmt::shared_installation("Test", 2).contains("Test（2アカウント）"));
+            assert!(fmt::asset_pool_on_launch("192 MiB", true).contains("共通設定の 192 MiB"));
+            assert!(fmt::asset_pool_on_launch("192 MiB", false).contains("個別設定の 192 MiB"));
+            assert_eq!(t("Edit in Graphics"), "グラフィック設定で変更");
         });
     }
 

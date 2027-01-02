@@ -101,6 +101,7 @@ pub fn import_from_forest(data_dir: &Path) -> Result<ImportBundle, ImportError> 
             mute_in_background: false,
             virtual_config: VirtualGameConfig::default(),
             windower_profile: None,
+            windower_path: None,
             ashita_ini: None,
             portrait: None,
             asset_pool: None,
@@ -113,6 +114,8 @@ pub fn import_from_forest(data_dir: &Path) -> Result<ImportBundle, ImportError> 
             lsb_username: String::new(),
             lsb_password: String::new(),
             totp_secret: totp,
+            lsb_totp_secret: None,
+            legacy_totp_secret: None,
         };
 
         accounts.push(ImportedAccount {

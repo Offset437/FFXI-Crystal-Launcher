@@ -70,6 +70,14 @@ fn row_action_btn(
         .on_click(on_click)
 }
 
+pub(super) fn view_log_button(id: SharedString, theme: SkylineTheme, cx: &mut Context<CrystalApp>) -> Stateful<Div> {
+    row_action_btn(id, t("View log"), theme, cx.listener(|this, _, _, cx| {
+        cx.stop_propagation();
+        this.page = Page::Logs;
+        cx.notify();
+    }))
+}
+
 pub(super) struct RailRowCtx<'a> {
     pub(super) selected: bool,
     pub(super) can_reorder: bool,
@@ -130,10 +138,13 @@ pub(super) fn render_rail_row(
     );
     let (eco_text, eco_border, eco_bg, eco_hover_border) =
         eco_pill_colors(eco_pill.tone, theme, ghost_col);
-    let show_eco_pill = should_show_eco_pill(acc.needs_otp, small, is_ghost, eco_pill.tone);
+    let show_eco_pill = !acc.shutting_down
+        && should_show_eco_pill(acc.needs_otp, small, is_ghost, eco_pill.tone);
     let eco_pill_label = eco_pill.label;
 
-    let status_sub: Option<String> = if acc.lamp == AccountLamp::Game {
+    let status_sub: Option<String> = if acc.shutting_down || (acc.lamp == AccountLamp::Game && !acc.can_shutdown) {
+        None
+    } else if acc.lamp == AccountLamp::Game {
         match (acc.session_started_clock.as_ref(), acc.telemetry.audio_muted) {
             (Some(clock), true) => Some(fmt::since_clock_muted(clock)),
             (Some(clock), false) => Some(fmt::since_clock(clock)),
@@ -151,9 +162,28 @@ pub(super) fn render_rail_row(
     } else {
         None
     };
-    let status_display = redact_sensitive_text(&acc.status_text, snap);
-    let error_tooltip = (acc.lamp == AccountLamp::Error && !status_display.is_empty())
-        .then(|| status_display.clone());
+    let detail = redact_sensitive_text(&acc.status_text, snap);
+    let status_tooltip = ((acc.lamp == AccountLamp::Error || acc.shutting_down) && !detail.is_empty())
+        .then(|| detail.clone());
+    // Leave the full reason in the tooltip. The command must fit beside Force stop.
+    let status_display = if let Some((label, _)) = super::startup_advice(acc) {
+        label.to_owned()
+    } else if acc.shutting_down && acc.lamp != AccountLamp::Error {
+        match acc.telemetry.game_shutdown {
+            Some(crystal_ipc::GameShutdown::Manual) => {
+                crystal_core::phrase("Use /shutdown", "/shutdown を実行").to_owned()
+            }
+            Some(crystal_ipc::GameShutdown::Requested) => {
+                crystal_core::phrase("Shutting down…", "終了中…").to_owned()
+            }
+            _ => detail,
+        }
+    } else {
+        detail
+    };
+    let view_log = |cx: &mut Context<CrystalApp>| {
+        view_log_button(SharedString::from(format!("log-acc-{idx}")), theme, cx)
+    };
     let has_status_sub = status_sub.is_some();
 
     let mode_tag = if theme.light { "light" } else { "dark" };
@@ -258,6 +288,9 @@ pub(super) fn render_rail_row(
                                 .whitespace_nowrap()
                                 .text_ellipsis(),
                         )
+                        .when(acc.lamp == AccountLamp::Error && acc.can_shutdown, |el| {
+                            el.child(view_log(cx).h(px(22.0)).px(px(6.0)))
+                        })
                         .when_some(acc.session_elapsed_label.clone(), |el, dur| el.child(mono_txt(11.5, theme.faint, dur)))
                         .when_some(acc.portrait.as_deref(), |el, code| el.child(portrait_badge(code, 20.0, theme)))
                         .child({
@@ -295,7 +328,7 @@ pub(super) fn render_rail_row(
                                         .whitespace_nowrap()
                                         .text_ellipsis()
                                         .font_weight(if matches!(acc.lamp, AccountLamp::Game | AccountLamp::SignedIn) { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                                        .when_some(error_tooltip, |el, err_msg| {
+                                        .when_some(status_tooltip, |el, err_msg| {
                                             el.tooltip_show_delay(Duration::from_millis(250))
                                                 .tooltip(move |_, cx| {
                                                     cx.new(|_| ErrorStatusTooltip {
@@ -455,20 +488,17 @@ pub(super) fn render_rail_row(
                                 .overflow_hidden()
                                 .child(div().absolute().top_0().bottom_0().left(px(thumb_x)).w(px(thumb_w)).rounded(px(2.0)).bg(theme.ice))
                                 .into_any_element()
-                        } else if is_live_game {
+                        } else if acc.can_shutdown {
                             let stop_label = if acc.shutting_down { t("Force stop") } else { t("Shut down") };
                             row_action_btn(SharedString::from(format!("stop-acc-{idx}")), stop_label, theme, cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.dispatch(EngineAction::ShutdownOne(idx), cx);
                             }))
                             .into_any_element()
+                        } else if acc.lamp == AccountLamp::Game {
+                            div().into_any_element()
                         } else if acc.lamp == AccountLamp::Error {
-                            row_action_btn(SharedString::from(format!("log-acc-{idx}")), t("View log"), theme, cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.page = Page::Logs;
-                                cx.notify();
-                            }))
-                            .into_any_element()
+                            view_log(cx).into_any_element()
                         } else {
                             row_action_btn(SharedString::from(format!("play-acc-{idx}")), t("Play now"), theme, cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();

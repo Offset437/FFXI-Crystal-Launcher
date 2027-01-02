@@ -9,6 +9,7 @@
 
 pub use crate::hotkeys_win_focus::{
     focus_window_by_pid_windows, focus_window_by_title_windows, foreground_pid_windows,
+    has_visible_window_for_pid_windows,
 };
 
 #[cfg(windows)]

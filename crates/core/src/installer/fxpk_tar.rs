@@ -9,7 +9,7 @@ use super::tar::{DiskTarSink, StreamingTarParser, TarSink, MAX_TAR_TOTAL_BYTES};
 use super::win_accel::{ArchiveSha256, FxpkLzmsDecoder};
 use super::{
     find_setup_exe, pe_has_authenticode_cert_table, InstallJobProgress, InstallStage,
-    InstallerError, MAX_INSTALLER_PART_BYTES,
+    InstallerError, ProgressBytes, MAX_INSTALLER_PART_BYTES,
 };
 use crate::util::{
     format_bytes, reject_if_symlink, reject_symlinks_in_tree, rename_with_retry, write_atomic,
@@ -289,40 +289,30 @@ pub(super) fn extract_fxpk_official_installer(
 
     let expected_uncomp = manifest.map(|m| m.total_uncompressed_size).unwrap_or(0);
     let expected_sha256 = manifest.map(|m| m.archive_sha256.as_str());
-    let total_comp_bytes: u64 = parts
-        .iter()
-        .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-        .sum();
-    let display_total = if expected_uncomp > 0 {
-        expected_uncomp
-    } else {
-        total_comp_bytes.max(1)
-    };
-
-    let emit_extract = |percent: u8, step: String, detail: String, bytes_done: u64| {
+    // The decoder reports expanded TAR bytes, never the lengths of the .pNN parts.
+    let emit_extract = |bytes: ProgressBytes, step: String, detail: String| {
         InstallJobProgress::emit(
             tx,
             InstallJobProgress {
                 region,
                 stage: InstallStage::Extracting,
                 active: true,
-                percent,
+                percent: bytes.percent(0, 100).min(99),
                 step,
                 detail,
                 parts_done: 0,
                 parts_total: parts.len(),
-                bytes_done,
-                bytes_total: display_total,
+                bytes_done: bytes.done,
+                bytes_total: bytes.total,
                 rescan_installs: false,
                 part_percents: Vec::new(),
             },
         );
     };
     emit_extract(
-        1,
+        ProgressBytes::new(0, expected_uncomp),
         "Extracting official FXPK/LZMS archive…".into(),
         format!("Target folder: {}", target_root.display()),
-        0,
     );
 
     let start = Instant::now();
@@ -337,19 +327,18 @@ pub(super) fn extract_fxpk_official_installer(
                 return;
             }
             last_emit = Instant::now();
-            let pct = ((uncomp_done.saturating_mul(100)) / display_total.max(1)).clamp(1, 99) as u8;
+            let bytes = ProgressBytes::new(uncomp_done, expected_uncomp);
             let dt = start.elapsed().as_secs_f64();
             let speed = if dt >= 0.25 {
                 let bps = ((uncomp_done as f64) / dt).round() as u64;
-                format!(" · {}/s", format_bytes(bps))
+                format!("{}/s", format_bytes(bps))
             } else {
                 String::new()
             };
             emit_extract(
-                pct,
+                bytes,
                 format!("Extracting official archive ({files_done} files)…"),
-                format!("{} / {}{speed}", format_bytes(uncomp_done), format_bytes(display_total)),
-                uncomp_done,
+                speed,
             );
         },
     );

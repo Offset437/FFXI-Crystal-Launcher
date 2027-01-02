@@ -16,7 +16,7 @@ use super::transport::{
 use super::{
     fallback_official_parts, is_allowed_square_enix_url, is_valid_official_part_filename,
     official_download_page_url, parse_official_installer_urls, resolve_installer_dir,
-    InstallJobProgress, InstallStage, InstallerError, InstallerPart, ESTIMATED_TOTAL_BYTES,
+    InstallJobProgress, InstallStage, InstallerError, InstallerPart, ProgressBytes,
     MAX_INSTALLER_PART_BYTES, MAX_PARALLEL_STREAMS, MIN_RANGED_FILE_BYTES, RANGE_CHUNK_BYTES,
 };
 use crate::util::{format_bytes, reject_if_symlink, rename_with_retry, sha256_file_hex};
@@ -27,6 +27,23 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+pub(super) fn transfer_detail(bytes: ProgressBytes, bps: u64, streams: usize) -> String {
+    let mut detail = String::new();
+    if bps > 0 {
+        detail = format!("{}/s", format_bytes(bps));
+        if bytes.total > bytes.done {
+            detail.push_str(&format!(" · {}", format_eta((bytes.total - bytes.done) / bps)));
+        }
+    }
+    if streams > 1 {
+        if !detail.is_empty() {
+            detail.push_str(" · ");
+        }
+        detail.push_str(&format!("{streams} streams"));
+    }
+    detail
+}
 
 pub fn run_download_official_installer(
     region: Region,
@@ -48,9 +65,9 @@ pub fn run_download_official_installer(
             step: format!("Checking official Square Enix {} installer manifest…", region.label()),
             detail: manifest_url.into(),
             parts_done: 0,
-            parts_total: 5,
+            parts_total: 0,
             bytes_done: 0,
-            bytes_total: ESTIMATED_TOTAL_BYTES,
+            bytes_total: 0,
             part_percents: Vec::new(),
             rescan_installs: false,
         },
@@ -95,11 +112,7 @@ pub fn run_download_official_installer(
             _ => all_known = false,
         }
     }
-    let total_bytes = if all_known && probed_total > 0 {
-        probed_total
-    } else {
-        probed_total.max(ESTIMATED_TOTAL_BYTES)
-    };
+    let total_bytes = if all_known { probed_total } else { 0 };
     let parts_total = parts.len();
 
     enum PartProgressSource {
@@ -298,9 +311,7 @@ pub fn run_download_official_installer(
             part_sources.push(PartProgressSource::Whole {
                 staging: staging_path.clone(),
                 final_path: final_path.clone(),
-                expected: part
-                    .size_bytes
-                    .unwrap_or(ESTIMATED_TOTAL_BYTES / parts_total.max(1) as u64),
+                expected: part.size_bytes.unwrap_or(0),
             });
             queue.push_back(DownloadTask::WholePart {
                 url: part.url.clone(),
@@ -470,22 +481,7 @@ pub fn run_download_official_installer(
 
             let p_done = parts_done.load(Ordering::Relaxed);
             let streams = active_streams.load(Ordering::Relaxed);
-            let pct = ((cur_bytes.saturating_mul(100)) / total_bytes.max(1)).min(99) as u8;
-            let speed_part = if bps > 0 {
-                let rem = total_bytes.saturating_sub(cur_bytes);
-                format!(
-                    " · {}/s · {}",
-                    format_bytes(bps),
-                    format_eta(rem / bps.max(1))
-                )
-            } else {
-                String::new()
-            };
-            let stream_part = if streams > 1 {
-                format!(" · {streams} streams")
-            } else {
-                String::new()
-            };
+            let bytes = ProgressBytes::new(cur_bytes, total_bytes);
             let cur_name = active_label
                 .lock()
                 .map(|g| g.clone())
@@ -516,7 +512,7 @@ pub fn run_download_official_installer(
                             100
                         } else {
                             let len = std::fs::metadata(staging).map(|m| m.len()).unwrap_or(0);
-                            ((len.saturating_mul(100)) / (*expected).max(1)).min(99) as u8
+                            ProgressBytes::new(len, *expected).percent(0, 100).min(99)
                         }
                     }
                 })
@@ -528,17 +524,13 @@ pub fn run_download_official_installer(
                     region,
                     stage: InstallStage::Downloading,
                     active: true,
-                    percent: pct,
+                    percent: bytes.percent(0, 100).min(99),
                     step: format!("Downloading ({p_done}/{parts_total} complete) — {cur_name}"),
-                    detail: format!(
-                        "{} / {}{speed_part}{stream_part}",
-                        format_bytes(cur_bytes),
-                        format_bytes(total_bytes)
-                    ),
+                    detail: transfer_detail(bytes, bps, streams),
                     parts_done: p_done,
                     parts_total,
                     bytes_done: cur_bytes,
-                    bytes_total: total_bytes,
+                    bytes_total: bytes.total,
                     rescan_installs: false,
                     part_percents,
                 },

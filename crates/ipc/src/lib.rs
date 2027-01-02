@@ -1,6 +1,8 @@
+pub mod build_info;
 pub mod events;
 pub mod private_types;
 pub mod types;
+pub mod windower_xml;
 pub mod wire;
 
 pub use types::*;
@@ -117,7 +119,6 @@ mod tests {
             eco: EcoMode::default_ghost(),
             eco_policy: EcoPolicy::default(),
             asset_pool: AssetPoolSize::Gb1,
-            low_va_compat: false,
             native_fps: NativeFpsMode::Fps60SafeCutscenes,
             anisotropic_filtering: AnisoMode::X16,
             ultrawide_aspect: true,
@@ -290,6 +291,7 @@ mod tests {
                 audio_muted: true,
                 asset_pool_mib: 1024,
                 asset_pool_verified: true,
+                game_shutdown: Some(GameShutdown::Requested),
             }),
             HostEvent::Log {
                 level: LogLevel::Info,
@@ -425,6 +427,19 @@ mod tests {
         assert!(auth.se_password.is_empty());
         assert!(auth.initial_otp.is_none());
         assert!(!auth.defer_sqex_auth);
+    }
+
+    #[test]
+    fn ordinary_telemetry_has_no_shutdown_field_and_reads_pre_beta7_frames() {
+        let sample = Telemetry { frame_count: 123, ..Default::default() };
+        let legacy = serde_json::to_value(&sample).unwrap();
+        assert!(legacy.get("game_shutdown").is_none());
+        assert_eq!(serde_json::from_value::<Telemetry>(legacy).unwrap(), sample);
+        for state in [GameShutdown::Requested, GameShutdown::Manual, GameShutdown::Cancelled] {
+            let current = Telemetry { game_shutdown: Some(state), ..sample.clone() };
+            let bytes = serde_json::to_vec(&current).unwrap();
+            assert_eq!(serde_json::from_slice::<Telemetry>(&bytes).unwrap(), current);
+        }
     }
 
     #[test]

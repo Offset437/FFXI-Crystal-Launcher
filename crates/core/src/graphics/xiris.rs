@@ -2,9 +2,8 @@
 //! Linux/Proton D3D12 shim synchronization, and Windower 4 / Ashita v4 addon sync.
 
 use crate::http::{fetch_https, RequestOpts};
-use crate::util::{
-    is_real_dir, is_real_file, join_case_insensitive, reject_if_symlink, write_private_atomic,
-};
+use crate::util::{is_real_dir, is_real_file, join_case_insensitive, reject_if_symlink};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -18,13 +17,13 @@ const XIRIS_API_LATEST_URL: &str =
 const XIRIS_ALLOWED_DOWNLOAD_PREFIX: &str =
     "https://github.com/KraturLabs/XIris/releases/download/";
 const XIRIS_ALLOWED_HTML_PREFIX: &str = "https://github.com/KraturLabs/XIris/";
-const XIRIS_FALLBACK_TAG: &str = "v1.0.14";
-const XIRIS_FALLBACK_ASSET: &str = "XIris-1.0.14.zip";
+const XIRIS_FALLBACK_TAG: &str = "v1.0.21";
+const XIRIS_FALLBACK_ASSET: &str = "XIris-1.0.21.zip";
 const XIRIS_FALLBACK_URL: &str =
-    "https://github.com/KraturLabs/XIris/releases/download/v1.0.14/XIris-1.0.14.zip";
+    "https://github.com/KraturLabs/XIris/releases/download/v1.0.21/XIris-1.0.21.zip";
 const XIRIS_FALLBACK_SHA256: &str =
-    "25aea6fd07586b2f68edc671896ecedc57aa16703a9b01d244c649b7824ef0da";
-const XIRIS_FALLBACK_BYTES: u64 = 120_109_832;
+    "897cfb0b9121150659a3ed78e160222b43eecea6a041be2a20c66fa5cb63b6e4";
+const XIRIS_FALLBACK_BYTES: u64 = 121_411_570;
 const MAX_XIRIS_RELEASE_JSON_BYTES: u64 = 512 * 1024;
 pub(super) const MAX_XIRIS_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -66,6 +65,7 @@ pub struct XIrisInstallOutcome {
     pub dir: PathBuf,
     pub version: String,
     pub refreshed_addons: Vec<&'static str>,
+    pub addon_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -82,6 +82,72 @@ pub(super) struct XIrisManifest {
     pub(super) sha256: Option<String>,
     #[serde(default)]
     pub(super) files: Vec<String>,
+    /// Only templates matching their installed digest may be refreshed or pruned.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) addon_sha256: BTreeMap<String, String>,
+    /// Only confirmed copies of Crystal's Linux shims and legacy helper files.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) linux_sha256: BTreeMap<String, String>,
+}
+
+pub(super) fn is_xiris_template(lower: &str) -> bool {
+    lower.starts_with("addons/xiris/") || lower.starts_with("windower/xiris/")
+}
+
+/// Verified fingerprints from the beta 6 fallback XIris-1.0.14.zip.
+/// Older manifests recorded paths but no individual addon digests.
+pub(super) fn xiris_legacy_template_hash(lower: &str) -> Option<&'static str> {
+    match lower {
+        "addons/xiris/xiris.lua" => Some("929bf7c048a46b11cfecd76594991945c0893f0fd3aeb44779d3b2f5c192bc2e"),
+        "windower/xiris/xiris.lua" => Some("9881dd2b16571807f222fefa7cf80925618f3361e6eaebd449b10ea67de4e3a9"),
+        _ => None,
+    }
+}
+
+/// A copied release tag or a matching local file is not proof of a stock template.
+/// Recognize both the previous fallback and the current v1.0.21 download.
+pub(super) fn known_xiris_template(lower: &str, digest: &str) -> bool {
+    xiris_legacy_template_hash(lower) == Some(digest)
+        || matches!((lower, digest),
+            ("addons/xiris/xiris.lua", "44165a5109cf00727932620d04c27282e64fb32658da36499309d5796ea741a9")
+            | ("windower/xiris/xiris.lua", "4617ec9d739469e6f12ea9377de042b29b37118ca7750bdd5585685be37eb8ab"))
+}
+
+pub(super) fn template_matches(
+    manifest: Option<&XIrisManifest>,
+    lower: &str,
+    digest: &str,
+) -> bool {
+    if let Some(manifest) = manifest
+        && let Some(installed) = manifest.addon_sha256.get(lower)
+    {
+        return installed == digest && (manifest.sha256.is_some() || known_xiris_template(lower, digest));
+    }
+    known_xiris_template(lower, digest)
+}
+
+pub(super) fn xiris_addon_template_valid(dir: &Path, rel: &str) -> bool {
+    let file = dir.join(rel);
+    if !is_real_file(&file) {
+        return false;
+    }
+    let Ok(digest) = crate::util::sha256_file_hex(&file) else {
+        return false;
+    };
+    let lower = rel.to_ascii_lowercase();
+    let path = dir.join("xiris-manifest.json");
+    if !is_real_file(&path) {
+        return fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            && known_xiris_template(&lower, &digest);
+    }
+    let Some(manifest) = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<XIrisManifest>(&bytes).ok())
+    else {
+        return false;
+    };
+    manifest.files.iter().any(|name| name.eq_ignore_ascii_case(rel))
+        && template_matches(Some(&manifest), &lower, &digest)
 }
 
 /// Stable isolated directory holding managed `XIris` binaries beside a synchronized `pol.exe`.
@@ -475,6 +541,7 @@ pub(super) fn collect_xiris_candidate_files(root: &Path, out: &mut Vec<PathBuf>)
         &[],
         &["xiris"],
         &["xiris", "lang"],
+        &["xiris", "cache"],
         &["addons", "xiris"],
         &["windower", "xiris"],
         &["licenses"],
@@ -559,7 +626,10 @@ pub(super) fn is_allowed_xiris_staged_file(norm_rel: &str) -> bool {
             return false;
         }
         match dir_part {
-            "xiris" => is_allowed_xiris_helper_binary(file_part),
+            "xiris" => is_allowed_xiris_helper_binary(file_part)
+                || file_part == "material-labels.bin"
+                || (file_part.starts_with("material-labels-") && file_part.ends_with(".bin")),
+            "xiris/cache" => file_part == "shader-cache.bin",
             "xiris/lang" => file_part.ends_with(".txt"),
             "addons/xiris" | "windower/xiris" => {
                 file_part.ends_with(".lua")
@@ -598,23 +668,18 @@ pub(super) fn is_allowed_xiris_staged_file(norm_rel: &str) -> bool {
     }
 }
 
-/// Synchronize Crystal's explicit foreground FPS cap (`[native] fps_limit`) and/or background
-/// Eco FPS target (`[native] fps_background`) into `<xiris_dir>/xiris.ini`.
+/// Synchronize Crystal's explicit foreground FPS cap (`[native] fps_limit`) into
+/// `<xiris_dir>/xiris.ini`.
 ///
-/// - Only writes numeric values when Crystal has an explicit cap (`Some(n)` with `n > 0`).
-/// - Never clobbers user-configured `xiris.ini` values when Crystal caps are `None` (`Off`/`Full`).
+/// - Only writes a numeric value when Crystal has an explicit cap (`Some(n)` with `n > 0`).
+/// - Never clobbers user-configured `xiris.ini` values (including `fps_background`) when Crystal's
+///   foreground cap is `None` (`Off`). Per-box Eco / 0-GPU / Ghost modes run natively per host.
 /// - Preserves all other INI sections, keys, comments, and line endings; writes atomically.
 /// - Returns `Ok(true)` if `xiris.ini` was created or modified, `Ok(false)` if untouched.
-pub fn sync_xiris_fps_limits(
-    xiris_dir: &Path,
-    fg_cap: Option<u16>,
-    bg_fps: Option<u8>,
-) -> Result<bool, String> {
-    let fg = fg_cap.filter(|&v| v > 0);
-    let bg = bg_fps.filter(|&v| v > 0);
-    if fg.is_none() && bg.is_none() {
+pub fn sync_xiris_fps_limits(xiris_dir: &Path, fg_cap: Option<u16>) -> Result<bool, String> {
+    let Some(fg) = fg_cap.filter(|&v| v > 0) else {
         return Ok(false);
-    }
+    };
     if !is_real_dir(xiris_dir) {
         return Err("XIris folder was not found.".into());
     }
@@ -654,7 +719,6 @@ pub fn sync_xiris_fps_limits(
     let mut saw_native = false;
     let mut native_end_idx = lines.len();
     let mut updated_fg = false;
-    let mut updated_bg = false;
 
     for (idx, line) in lines.iter_mut().enumerate() {
         let trimmed = line.trim();
@@ -684,15 +748,8 @@ pub fn sync_xiris_fps_limits(
         };
         let key = head.trim();
         let replacement = if key.eq_ignore_ascii_case("fps_limit") {
-            fg.map(|v| {
-                updated_fg = true;
-                v.to_string()
-            })
-        } else if key.eq_ignore_ascii_case("fps_background") {
-            bg.map(|v| {
-                updated_bg = true;
-                v.to_string()
-            })
+            updated_fg = true;
+            Some(fg.to_string())
         } else {
             None
         };
@@ -723,15 +780,8 @@ pub fn sync_xiris_fps_limits(
     }
 
     let mut to_insert: Vec<String> = Vec::new();
-    if let Some(v) = fg
-        && !updated_fg
-    {
-        to_insert.push(format!("fps_limit = {v}{nl}"));
-    }
-    if let Some(v) = bg
-        && !updated_bg
-    {
-        to_insert.push(format!("fps_background = {v}{nl}"));
+    if !updated_fg {
+        to_insert.push(format!("fps_limit = {fg}{nl}"));
     }
 
     if !to_insert.is_empty() {
@@ -771,8 +821,14 @@ pub fn sync_xiris_fps_limits(
     if existing.as_deref() == Some(updated.as_str()) {
         return Ok(false);
     }
-    write_private_atomic(&ini_path, updated.as_bytes())
-        .map_err(|e| format!("Save xiris.ini failed: {e}"))?;
+    if let Some(previous) = existing {
+        super::replace_graphics_file(&ini_path, updated.as_bytes(), || {
+            Ok(super::read_text_ini(&ini_path)? == previous)
+        })
+    } else {
+        super::publish_graphics_file(&ini_path, updated.as_bytes())
+    }
+    .map_err(|e| format!("Save xiris.ini failed: {e}"))?;
     Ok(true)
 }
 

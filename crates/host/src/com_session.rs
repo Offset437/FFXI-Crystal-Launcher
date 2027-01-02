@@ -14,33 +14,12 @@ use crate::os_hooks::{install_module_hooks, install_os_hooks};
 use crate::polcore_bridge::win32::PolCoreSession;
 use crate::private::{PrivateLaunchPlan, POLCORE_DIRECT_GAME_PARAM};
 use crate::regvirt::init_virtual_registry;
-use crate::windower_mmf::win32::WindowerMmfGuard;
+use crate::windower_mmf::win32::{check_wine_session, WindowerMmfGuard};
 use crystal_ipc::{LogLevel, Region, RuntimeStage, VirtualGameConfig};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
-
-fn maybe_arm_low_va_compat_guard<FLog>(low_va_compat: bool, emit_log: &mut FLog)
-where
-    FLog: FnMut(LogLevel, &str, String),
-{
-    if !low_va_compat {
-        return;
-    }
-    let stats = crate::asset_pool_split::win32::arm_low_va_compat_guard();
-    if !stats.already_armed {
-        emit_log(
-            LogLevel::Info,
-            "pool",
-            format!(
-                "Armed < 2 GiB VA compatibility guard (reserved {} MiB across {} regions in 0x7FFF0000..0xFFFF0000, 0 RAM commit; all pointers < 0x80000000)",
-                stats.reserved_bytes / (1024 * 1024),
-                stats.regions,
-            ),
-        );
-    }
-}
 
 fn sign_out_and_finish(
     pol_session: &mut PolCoreSession,
@@ -134,7 +113,6 @@ where
             }
         };
 
-        maybe_arm_low_va_compat_guard(spec.low_va_compat, &mut callbacks.emit_log);
         // Keep crash minidumps explicitly disarmed until PlayOnline login finishes and credentials are zeroized.
         crate::crash::configure_minidumps(false, None);
 
@@ -173,6 +151,12 @@ where
                 "External bootloader accounts are not supported by pol.exe — edit this account and migrate it to native LandSandBoat"
                     .into(),
             );
+        }
+        // Check before a retail login. Pre-Sign-In can select a different
+        // hook when Play is clicked, so check that fresh spec separately.
+        let mut start_game_now = spec.start_game_immediately || spec.target.is_private();
+        if start_game_now {
+            check_wine_session(&spec)?;
         }
         let private_plan = PrivateLaunchPlan::from_target(&spec.target);
         let private_session_spec = spec.private_session.take();
@@ -295,7 +279,6 @@ where
 
         let mut windower_guard: Option<WindowerMmfGuard> = None;
         let mut hooks_attached = false;
-        let mut start_game_now = spec.start_game_immediately || spec.target.is_private();
 
         loop {
             if shutdown_requested.load(Ordering::Acquire) {
@@ -329,7 +312,6 @@ where
                             let _ = fresh.retail_auth.take();
                             let _ = fresh.private_session.take();
                             spec = fresh;
-                            maybe_arm_low_va_compat_guard(spec.low_va_compat, &mut callbacks.emit_log);
                             let _ = apply_spec_runtime(
                                 &spec,
                                 gfx,
@@ -364,6 +346,10 @@ where
                     return Ok(());
                 }
 
+                if !hooks_attached && let Err(err) = check_wine_session(&spec) {
+                    sign_out_and_finish(&mut pol_session, &callbacks.emit_stage);
+                    return Err(err);
+                }
                 if !spec.target.is_private() {
                     pol_session.begin_game_status_transition();
                 }
@@ -398,12 +384,13 @@ where
             }
 
             if !spec.target.is_private()
-                && !exit.is_error_exit
+                && exit.failure.is_none()
                 && !exit_queued
                 && keep_signed_in.load(Ordering::Acquire)
             {
                 match pol_session.return_from_game(shutdown_requested, &mut callbacks.emit_log) {
                     Ok(()) => {
+                        crate::crash::reset_wm_close_watchdog();
                         crate::crash::set_shutdown_teardown(false);
                         start_game_now = false;
                         continue;
@@ -422,18 +409,7 @@ where
             pol_session.logout_if_needed();
             drop(pol_session);
             drop(_private_guard);
-            if !exit_queued && exit.is_error_exit {
-                let detail = if !exit.pol_exit_msg.is_empty() && exit.pol_exit_code != 0 {
-                    format!("FFXI exited ({}): {}", exit.pol_exit_code, exit.pol_exit_msg)
-                } else if !exit.pol_exit_msg.is_empty() {
-                    format!("FFXI disconnected: {}", exit.pol_exit_msg)
-                } else {
-                    format!(
-                        "FFXI exited ({}): {}",
-                        exit.pol_exit_code,
-                        crate::polcore_bridge::describe_pol_error(exit.pol_exit_code)
-                    )
-                };
+            if !exit_queued && let Some(detail) = exit.failure {
                 return Err(detail);
             }
             return Ok(());

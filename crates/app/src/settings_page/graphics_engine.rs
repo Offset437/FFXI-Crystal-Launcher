@@ -1,7 +1,7 @@
 use super::graphics_wrapper::render_wrapper_card;
 use super::scope_bar::{
     any_install_uses_xiris, conflict_amber_row, domain_section_header, fg_cap_clamp_label,
-    is_asset_pool_overridden, resolve_xiris_bypasses, row_override_chip,
+    is_asset_pool_overridden, live_asset_pool_account, resolve_xiris_bypasses, row_override_chip,
 };
 use super::SettingsDropdown;
 use crate::theme::SkylineTheme;
@@ -104,28 +104,18 @@ fn render_memory_and_rendering_card(
         .iter()
         .filter(|a| is_asset_pool_overridden(a, global_pool))
         .count();
-    let live_badge: Option<(String, bool)> = match account_mode {
-        Some(a) if a.lamp == crystal_core::AccountLamp::Game && a.telemetry.asset_pool_mib > 0 => {
-            asset_pool_badge(a, "verified", "fallback")
-        }
-        _ => snap
-            .accounts
-            .iter()
-            .filter(|a| a.lamp == crystal_core::AccountLamp::Game && a.telemetry.asset_pool_mib > 0)
-            .max_by_key(|a| (a.telemetry.asset_pool_verified, a.telemetry.asset_pool_mib))
-            .and_then(|a| asset_pool_badge(a, "verified", "fallback")),
-    };
-    let low_va_caps_pool = snap.low_va_compat && cur_pool.target_mib() > 384;
+    let live_badge = live_asset_pool_account(&snap.accounts, account_mode)
+        .and_then(|a| asset_pool_badge(a, "verified", "fallback"));
     let pool_note = if account_mode.is_none() && override_count > 0 {
         fmt::asset_pool_override_note(override_count)
     } else {
-        t("Extended pools (512 MiB / 1 GiB) automatically keep FFXI Classes 1/4/5/6 below 2 GiB for external tool safety. Special thanks to KruelFantasy and Whitewing Honeybadger.").to_string()
+        t("Extended pools (384 MiB / 512 MiB / 1 GiB) use split-pool allocation: full 4 GiB VA with FFXI object pools (Classes 1/4/5/6) kept below 2 GiB for external tool safety. Special thanks to KruelFantasy and Whitewing Honeybadger.").to_string()
     };
 
     card(16.0, 14.0, theme)
         .child(card_heading(
             t("Memory & rendering"),
-            t("FFXI asset memory pool, 32-bit tool VA safety, anisotropic filtering, and aspect correction."),
+            t("FFXI split-pool asset memory, anisotropic filtering, and aspect correction."),
             theme,
         ))
         .child(
@@ -165,7 +155,7 @@ fn render_memory_and_rendering_card(
                                 .child(txt(
                                     12.0,
                                     theme.sub,
-                                    t("Raises FFXI's 192 MiB memory limit to help prevent crashes with HD texture packs and XIris."),
+                                    t("FFXI defaults to 192 MiB. A larger pool may reduce crashes with HD texture packs or XIris."),
                                 )),
                         )
                         .when_some(live_badge, |row, (label, ok)| {
@@ -199,25 +189,22 @@ fn render_memory_and_rendering_card(
                         cx,
                     )
                 })
-                .when(low_va_caps_pool, |col| {
+                .when(snap.settings.beta6_pool_cap, |col| {
                     col.child(conflict_amber_row(
-                        t("32-bit tool compatibility (< 2 GiB) is ON — active pool is capped at 384 MiB on launch."),
-                        None,
+                        t("The beta 6 limit applies to all accounts. Remove it to use saved pool sizes on next launch."),
+                        Some(action_btn(
+                            "remove-beta6-pool-cap",
+                            t("Remove 384 MiB limit"),
+                            false,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.dispatch(EngineAction::RemoveBeta6PoolCap, cx);
+                            }),
+                        )),
                         theme,
                     ))
                 })
-                .child(txt(11.5, theme.faint, pool_note))
-                .child(left_toggle_row(
-                    "set-low-va-compat",
-                    t("32-bit tool compatibility (< 2 GiB)"),
-                    t("Reserves VA space above 0x7FFF0000 (zero RAM cost) and caps the pool at 384 MiB for a 100% < 2 GiB guarantee with LesserEvil & Alexandria."),
-                    snap.low_va_compat,
-                    theme,
-                    cx.listener(|this, _, _, cx| {
-                        let next = !this.engine.snapshot().low_va_compat;
-                        this.dispatch(EngineAction::SetLowVaCompat(next), cx);
-                    }),
-                )),
+                .child(txt(11.5, theme.faint, pool_note)),
         )
         .child(hairline(theme))
         .child(
@@ -328,7 +315,7 @@ fn render_framerate_and_power_card(
                         .child(txt(
                             12.0,
                             theme.sub,
-                            t("Controls FFXI's internal FrameRateDivisor. Leave Off if Windower or Ashita addons manage your FPS."),
+                            t("Use one FPS controller. FastCS can uncap NPC menus through Config. Uncapped FPS can cause crashes when zoning."),
                         )),
                 )
                 .child(seg_options(
@@ -382,14 +369,13 @@ fn render_framerate_and_power_card(
                     cx,
                 ))
                 .when_some(clamp_msg, |col, msg| {
-                    col.child(conflict_amber_row(msg, None, theme))
+                    col.child(conflict_amber_row(t(msg), None, theme))
                 }),
         )
         .child(hairline(theme))
         .child(render_bg_power_section(
             snap,
             account_mode,
-            xiris_bypasses,
             &bg_fps_presets,
             theme,
             cx,
@@ -399,7 +385,6 @@ fn render_framerate_and_power_card(
 fn render_bg_power_section(
     snap: &AppSnapshot,
     account_mode: Option<&AccountView>,
-    xiris_bypasses: bool,
     bg_fps_presets: &[u8; 6],
     theme: SkylineTheme,
     cx: &mut Context<CrystalApp>,
@@ -417,24 +402,8 @@ fn render_bg_power_section(
                             .flex_1()
                             .min_w_0()
                             .child(
-                                hstack(8.0)
-                                    .flex_wrap()
-                                    .child(
-                                        txt(13.5, theme.ink, t("Background power mode"))
-                                            .font_weight(FontWeight::MEDIUM),
-                                    )
-                                    .when(xiris_bypasses, |row| {
-                                        row.child(pill_badge(
-                                            t("Bypassed on XIris"),
-                                            theme.warn,
-                                            false,
-                                        ))
-                                        .child(pill_badge(
-                                            t("Bg FPS synced to xiris.ini"),
-                                            theme.ice,
-                                            false,
-                                        ))
-                                    }),
+                                txt(13.5, theme.ink, t("Background power mode"))
+                                    .font_weight(FontWeight::MEDIUM),
                             )
                             .child(txt(
                                 12.0,
@@ -508,14 +477,7 @@ fn render_bg_power_section(
                             txt(13.5, theme.ink, t("Background power mode (Apply to all)"))
                                 .font_weight(FontWeight::MEDIUM),
                         )
-                        .child(pill_badge(summary_pill, theme.ice, false))
-                        .when(xiris_bypasses, |row| {
-                            row.child(pill_badge(
-                                t("Bypassed on XIris · Bg FPS synced to xiris.ini"),
-                                theme.warn,
-                                false,
-                            ))
-                        }),
+                        .child(pill_badge(summary_pill, theme.ice, false)),
                 )
                 .child(txt(
                     12.0,
@@ -606,16 +568,33 @@ fn summarize_global_eco(modes: impl IntoIterator<Item = EcoMode>) -> GlobalEcoSu
     }
 }
 
+/// The Clients sidebar describes the same account modes as Settings. The
+/// 0-GPU preview refresh interval is separate from a game's background FPS.
+pub(crate) fn clients_summary(
+    modes: impl ExactSizeIterator<Item = EcoMode>,
+    foreground_cap: Option<u16>,
+) -> String {
+    let count = modes.len();
+    let summary = summarize_global_eco(modes);
+    if let (GlobalEcoSummary::Uniform(EcoMode::Full), Some(fps)) = (summary, foreground_cap) {
+        return if is_japanese() { format!("上限 {fps} fps") } else { format!("{fps} fps cap") };
+    }
+    global_eco_summary_pill(summary, count)
+}
+
 fn global_eco_summary_pill(summary: GlobalEcoSummary, account_count: usize) -> String {
+    let all = phrase("All accounts", "全アカウント");
     match summary {
         GlobalEcoSummary::Empty => t("No accounts").into(),
         GlobalEcoSummary::Uniform(mode) => match mode.target_fps() {
-            Some(fps) => format!("All accounts: {} ({fps} FPS)", mode.label()),
-            None => format!("All accounts: {}", mode.label()),
+            Some(fps) => format!("{all}: {} ({fps} FPS)", status::eco_mode_label(mode)),
+            None => format!("{all}: {}", status::eco_mode_label(mode)),
         },
         GlobalEcoSummary::SameKindMixedFps(mode) => {
-            format!("All accounts: {} (mixed FPS)", mode.label())
+            let mixed = phrase("mixed FPS", "FPS は個別");
+            format!("{all}: {} ({mixed})", status::eco_mode_label(mode))
         }
+        GlobalEcoSummary::Mixed if is_japanese() => format!("{account_count} 件の設定が混在"),
         GlobalEcoSummary::Mixed => format!("Mixed across {account_count} accounts"),
     }
 }
@@ -667,6 +646,23 @@ fn render_bg_fps_chip_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[core::prelude::v1::test]
+    fn clients_summary_uses_the_selected_mode_and_its_own_fps() {
+        assert_eq!(
+            clients_summary([EcoMode::default_ghost(); 3].into_iter(), None),
+            "All accounts: Ghost (10 FPS)"
+        );
+        assert_eq!(
+            clients_summary([EcoMode::default_zero_gpu(); 2].into_iter(), Some(60)),
+            "All accounts: 0-GPU (12 FPS)"
+        );
+        assert_eq!(
+            clients_summary([EcoMode::Full, EcoMode::default_ghost()].into_iter(), None),
+            "Mixed across 2 accounts"
+        );
+        assert_eq!(clients_summary([EcoMode::Full].into_iter(), Some(60)), "60 fps cap");
+    }
 
     #[core::prelude::v1::test]
     fn global_eco_summary_distinguishes_uniform_same_kind_mixed_fps_and_mixed_modes() {

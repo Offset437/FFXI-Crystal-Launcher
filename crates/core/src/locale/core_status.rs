@@ -124,12 +124,22 @@ pub fn translate_status_text(raw: &str) -> String {
         "Disconnected" => Some("切断"),
         "Signing out" => Some("サインアウト中"),
         "Shutting down…" => Some("終了中…"),
+        "Waiting for FFXI to close…" => Some("FFXI の終了を待っています…"),
+        "Use /shutdown in FFXI" => Some("FFXI で /shutdown を実行"),
+        "Use /shutdown in FFXI or Force stop" => Some("FFXI で /shutdown または強制終了"),
+        "Exit cancelled" => Some("終了を中止"),
         "Stopped" => Some("停止"),
         "Working" => Some("処理中"),
         "Connected" => Some("接続済み"),
         "Updating…" => Some("更新中…"),
+        "Wait for game files to finish updating." => {
+            Some("ゲームファイルの更新完了をお待ちください。")
+        }
         "Checking for updates…" => Some("更新を確認中…"),
         "Host error" => Some("ホストエラー"),
+        "Crystal host unavailable · see Logs" => Some("Crystal ホストを利用できません（ログを確認）"),
+        "Graphics setup failed · see Logs" => Some("グラフィックの準備に失敗（ログを確認）"),
+        "Choose a game folder in Downloads" => Some("「ダウンロード」でゲームの場所を指定"),
         "Enter server host first" => Some("サーバーホスト未入力"),
         "Save server login first" => Some("ログイン情報未保存"),
         "Invalid login format" => Some("ログイン形式エラー"),
@@ -184,6 +194,10 @@ pub fn translate_job_step(raw: &str) -> String {
         "Verification cancelled" => Some("ファイル確認を中止しました"),
         "Verify failed" => Some("ファイル確認に失敗しました"),
         "Connecting to PlayOnline patch server…" => Some("プレイオンライン パッチサーバーへ接続中…"),
+        "Repair complete" => Some("修復が完了しました"),
+        "Repair failed" => Some("修復に失敗しました"),
+        "Repair cancelled" => Some("修復を中止しました"),
+        "Repairing PlayOnline and FFXI registration…" => Some("プレイオンラインとFFXIの登録を修復中…"),
         "Update complete" => Some("アップデートが完了しました"),
         "Update cancelled" => Some("アップデートを中止しました"),
         "Update failed" => Some("アップデートに失敗しました"),
@@ -194,6 +208,35 @@ pub fn translate_job_step(raw: &str) -> String {
         "Download cancelled" => Some("ダウンロードを中止しました"),
         "Download failed" => Some("ダウンロードに失敗しました"),
         "Starting extraction…" => Some("アーカイブの展開を開始中…"),
+        "Starting install…" => Some("インストールを開始中…"),
+        "Install cancelled" => Some("インストールを中止しました"),
+        "Install failed" => Some("インストールに失敗しました"),
+        "Setup cannot modify files in a patch-locked installation." => {
+            Some("パッチ保護されたインストール先のファイルは変更できません。")
+        }
+        "Wait for the game update or file check to finish before installing." => {
+            Some("ゲームの更新またはファイル確認が完了してからインストールしてください。")
+        }
+        "Close the game using this folder before installing." => {
+            Some("このフォルダーを使用中のゲームを終了してからインストールしてください。")
+        }
+        "Starting 1-click streaming PlayOnline & FFXI install…" => Some("プレイオンラインと FFXI のダウンロードとインストールを開始中…"),
+        "Starting fast direct PlayOnline & FFXI install…" => Some("プレイオンラインと FFXI のインストールを開始中…"),
+        "Review the Windows prompt for Crystal Launcher. Live updates require an internet connection." => {
+            Some("Windows の確認画面で Crystal Launcher と表示されていることを確認してください。更新にはインターネット接続が必要です。")
+        }
+        "Checking latest Square Enix manifests…" => Some("スクウェア・エニックスの最新のファイル一覧を確認中…"),
+        "Comparing official installer baseline against live PlayOnline & FFXI servers" => {
+            Some("公式インストーラーの内容をプレイオンラインと FFXI の最新ファイルと照合しています")
+        }
+        "Registering PlayOnline & FINAL FANTASY XI…" => Some("プレイオンラインと FFXI を登録中…"),
+        "Writing 32-bit registry, COM classes, TypeLibs, and verifying DirectPlay / DirectX" => {
+            Some("32 ビットのレジストリに COM クラスとタイプライブラリを登録し、DirectPlay と DirectX を確認しています")
+        }
+        "Installing official game files…" => Some("公式ゲームファイルをインストール中…"),
+        "Installing PlayOnline & FINAL FANTASY XI…" => Some("プレイオンラインと FFXI をインストール中…"),
+        "Streaming & installing PlayOnline & FINAL FANTASY XI…" => Some("プレイオンラインと FFXI をダウンロードしながらインストール中…"),
+        "Finishing game file extraction…" => Some("ゲームファイルの展開を仕上げています…"),
         "Extracting official FXPK/LZMS archive…" => Some("公式 FXPK/LZMS アーカイブを展開中…"),
         "Extraction complete" => Some("展開が完了しました"),
         "Extraction cancelled" => Some("展開を中止しました"),
@@ -201,10 +244,22 @@ pub fn translate_job_step(raw: &str) -> String {
         "Launching setup…" => Some("公式セットアップを起動中…"),
         "Official PlayOnline & FFXI setup running…" => Some("公式プレイオンライン & FFXI セットアップを実行中…"),
         "Official setup completed" => Some("公式セットアップが完了しました"),
+        "Install complete" => Some("インストールが完了しました"),
+        "Run an update to finish patching PlayOnline and FFXI." => {
+            Some("更新を実行して、プレイオンラインと FFXI へのパッチ適用を完了してください。")
+        }
+        "Check for PlayOnline and FFXI updates." => {
+            Some("プレイオンラインと FFXI の更新を確認してください。")
+        }
         "Setup launch failed" => Some("セットアップの起動に失敗しました"),
         "Cancelled" => Some("中止しました"),
         "Starting Windower 4 download…" => Some("Windower 4 のダウンロードを開始中…"),
         "Windower 4 download failed" => Some("Windower 4 のダウンロードに失敗しました"),
+        "Wait for the Windower dependency installer to finish." => Some("Windower の依存環境の導入が終わるまでお待ちください。"),
+        "Setup or repair in progress" => Some("セットアップまたは修復中"),
+        "Wait for setup or repair to finish before installing .NET 4.8." => Some("セットアップまたは修復の完了後に .NET 4.8 をインストールしてください。"),
+        "Close running FFXI sessions first" => Some("先に FFXI を終了してください"),
+        "Wait for FFXI and PlayOnline to close, then retry installing Linux dependencies." => Some("FFXI とプレイオンラインが終了したら、Linux の依存環境の導入を再試行してください。"),
         "Preparing Linux Windower deps (.NET 4.8)…" => Some("Linux 用 Windower 依存環境 (.NET 4.8) を準備中…"),
         "Linux Windower deps already installed" => Some("Linux 用 Windower 依存環境は導入済みです"),
         "Linux deps install cancelled" => Some("Linux 依存環境の導入を中止しました"),
@@ -261,6 +316,12 @@ pub fn translate_job_step(raw: &str) -> String {
     if let Some(ja) = exact {
         return ja.into();
     }
+    if let Some(rest) = raw.strip_prefix("Installed & patched to POL ")
+        && let Some((versions, count)) = rest.split_once(" (")
+        && let Some(n) = count.strip_suffix(" live updates applied)")
+    {
+        return format!("インストールと更新が完了しました（POL {versions}、更新 {n} 件）");
+    }
     if let Some(rest) = raw.strip_prefix("Verifying ") {
         if let Some(n) = rest.strip_suffix(" Retail FFXI & PlayOnline files in parallel") {
             return format!("公式 FFXI & プレイオンラインの {n} ファイルを並列検証中");
@@ -313,6 +374,12 @@ pub fn translate_job_step(raw: &str) -> String {
     {
         return format!("{n} 個のファイルを更新しました · {vers}");
     }
+    if let Some(rest) = raw.strip_prefix("Files verified, but registration failed: ") {
+        return format!("ファイルを確認しましたが、登録に失敗しました: {rest}");
+    }
+    if let Some(rest) = raw.strip_prefix("Repair failed: ") {
+        return format!("修復に失敗しました: {rest}");
+    }
     if let Some(rest) = raw.strip_prefix("Update failed: ") {
         return format!("アップデート失敗: {rest}");
     }
@@ -341,6 +408,19 @@ pub fn translate_job_step(raw: &str) -> String {
         && let Some((counts, name)) = rest.split_once(" complete) — ")
     {
         return format!("ダウンロード中（{counts} 完了）— {name}");
+    }
+    if let Some(path) = raw.strip_prefix("Target folder: ") {
+        return format!("展開先: {path}");
+    }
+    if let Some((count, speed)) = raw.split_once(" files installed")
+        && (speed.is_empty() || speed.starts_with(" · "))
+    {
+        return format!("{count} ファイルをインストール済み{speed}");
+    }
+    if raw.starts_with(|c: char| c.is_ascii_digit())
+        && (raw.ends_with(" streams") || raw.ends_with(" left"))
+    {
+        return raw.replace(" streams", " ストリーム").replace('~', "残り約 ").replace(" left", "");
     }
     if let Some(n) = raw
         .strip_prefix("Extracting official archive (")
@@ -389,8 +469,25 @@ pub fn translate_lsb_status(raw: &str) -> String {
         }
         "Creating account on private server…" => Some("プライベートサーバー上にアカウントを作成中…"),
         "Updating password on private server…" => Some("プライベートサーバーのパスワードを更新中…"),
+        "Server operation succeeded. Newer local changes were kept. Check the saved login." => {
+            Some(
+                "サーバー操作は成功しました。新しい編集内容を優先しました。保存したログイン情報をご確認ください。",
+            )
+        }
         "Account does not use a LandSandBoat server target." => {
             Some("このアカウントは LandSandBoat サーバー接続に設定されていません。")
+        }
+        "Server account created. Login kept for this session only." => {
+            Some("サーバーアカウントを作成しました。ログイン情報はこのセッションでのみ保持されます。")
+        }
+        "Server account created. Login kept for this session only. Pinned server TLS certificate (TOFU)." => {
+            Some("サーバーアカウントを作成しました。ログイン情報はこのセッションでのみ保持されます。サーバーの TLS 証明書をピン留めしました (TOFU)。")
+        }
+        "Server password updated. Login kept for this session only." => {
+            Some("サーバーパスワードを更新しました。ログイン情報はこのセッションでのみ保持されます。")
+        }
+        "Server password updated. Login kept for this session only. Pinned server TLS certificate (TOFU)." => {
+            Some("サーバーパスワードを更新しました。ログイン情報はこのセッションでのみ保持されます。サーバーの TLS 証明書をピン留めしました (TOFU)。")
         }
         "Server account created and credentials saved to vault." => {
             Some("サーバーアカウントを作成し、認証情報をボールトに保存しました。")
@@ -496,6 +593,13 @@ pub fn translate_hook_manager_notice(raw: &str) -> String {
     }
     if let Some(rest) = raw.strip_prefix("Catalog sync failed: ") {
         return format!("カタログ同期に失敗しました: {rest}");
+    }
+    for (kind, label) in [("Installed Plugin '", "プラグイン"), ("Installed Addon '", "アドオン")] {
+        if let Some((name, note)) = raw.strip_prefix(kind)
+            .and_then(|s| s.split_once("'. Autoload is managed in init.txt."))
+        {
+            return format!("{label}「{name}」を導入しました。自動読み込みは init.txt で管理されます。{note}");
+        }
     }
     if let Some(name) = raw
         .strip_prefix("Installed and enabled Plugin '")

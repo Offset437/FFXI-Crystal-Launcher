@@ -1,12 +1,12 @@
-use crate::config::{Installation, LauncherConfig};
+use crate::config::{AccountProfile, Installation, LauncherConfig};
 use crate::discovery::{
-    has_polcore_dll, probe_pol_dir, unique_install_id,
+    has_polcore_dll, install_region, probe_pol_dir, unique_install_id, viewer_region,
 };
 #[cfg(any(target_os = "windows", test))]
 use crate::graphics;
 #[cfg(any(target_os = "windows", test))]
 use crate::import::crystal_v1_root_dir;
-use crate::import::ImportBundle;
+use crate::import::{ImportBundle, ImportedAccount, CRYSTAL_V1_SOURCE};
 use crate::logging::LogRing;
 use crate::vault::CredentialVault;
 #[cfg(any(target_os = "windows", test))]
@@ -58,9 +58,71 @@ pub(super) struct ImportApplySummary {
     pub(super) groups_added: usize,
     pub(super) totp_count: usize,
     pub(super) needs_se_password: bool,
-    pub(super) replaced_starter: bool,
     pub(super) hotkeys_updated: bool,
     pub(super) enable_start_with_windows: bool,
+}
+
+// New imports get a decimal suffix on collision or 16 lowercase hex digits while locked.
+fn has_import_suffix(id: &str, base: &str) -> bool {
+    let Some(s) = id.strip_prefix(base).and_then(|tail| tail.strip_prefix('-')) else {
+        return false;
+    };
+    s.parse::<usize>().is_ok_and(|n| n >= 2 && n.to_string() == s)
+        || (s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+// PlayOnline supplies a POL ID. Forest supplies an SE ID but no POL ID.
+// Neither importer can identify a private-server account by its display name.
+fn retail_import_match(
+    accounts: &[AccountProfile], vault: &CredentialVault, incoming: &ImportedAccount,
+) -> Option<usize> {
+    if incoming.profile.target.is_private() {
+        return None;
+    }
+    let pol = incoming.profile.pol_id.trim();
+    let se = incoming.credentials.se_id.trim();
+    let mut best = (0, false, false);
+    let mut result = None;
+    for (idx, account) in accounts.iter().enumerate() {
+        if account.target.is_private() {
+            continue;
+        }
+        let saved = vault.get(&account.id);
+        let saved_se = saved.map_or("", |c| c.se_id.trim());
+        if (saved.is_none() && vault.access_error.is_some())
+            || (!se.is_empty() && !saved_se.is_empty() && se != saved_se)
+        {
+            continue;
+        }
+        let saved_pol = account.pol_id.trim();
+        let same_name = account.name.eq_ignore_ascii_case(&incoming.profile.name);
+        let priority = if !pol.is_empty() && !saved_pol.is_empty() {
+            if !pol.eq_ignore_ascii_case(saved_pol) {
+                continue;
+            }
+            2
+        } else if !se.is_empty() && se == saved_se && (pol.is_empty() || same_name) {
+            1
+        } else {
+            // A profile without saved credentials can still have a custom setup.
+            continue;
+        };
+        // Several slots may share a login. Only a previous import with the same
+        // identity can break a tie. Otherwise keep all slots and add a new profile.
+        let rank = (
+            priority,
+            account.id == incoming.profile.id,
+            account.name == incoming.profile.name
+                && has_import_suffix(&account.id, &incoming.profile.id),
+        );
+        if rank > best {
+            best = rank;
+            result = Some(idx);
+        } else if rank == best {
+            result = None;
+        }
+    }
+    result
 }
 
 pub(super) fn apply_bundle_to_state(
@@ -159,16 +221,6 @@ pub(super) fn apply_bundle_to_state(
         config.settings.backup_keep_count = v.clamp(1, 50);
     }
 
-    // If the workspace only contains the 3 default starter accounts, replace them.
-    let only_starter = config.accounts.len() == 3
-        && config.accounts[0].id == "main"
-        && config.accounts[1].id == "alt-1"
-        && config.accounts[2].id == "lsb-1";
-    if only_starter && !bundle.accounts.is_empty() {
-        config.accounts.clear();
-        summary.replaced_starter = true;
-    }
-
     let default_install_id = config
         .installations
         .first()
@@ -195,10 +247,12 @@ pub(super) fn apply_bundle_to_state(
             summary.needs_se_password = true;
         }
 
-        if let Some(existing) = config.accounts.iter_mut().find(|a| {
-            (!item.profile.pol_id.is_empty() && a.pol_id.eq_ignore_ascii_case(&item.profile.pol_id))
-                || a.name.eq_ignore_ascii_case(&item.profile.name)
-        }) {
+        // First-boot migration already assigned a unique ID to each 1.2.x profile.
+        // Names can span servers, and two character slots can share one POL ID.
+        if source != CRYSTAL_V1_SOURCE
+            && let Some(idx) = retail_import_match(&config.accounts, vault, &item)
+        {
+            let existing = &mut config.accounts[idx];
             if source != "PlayOnline Viewer" {
                 existing.hook = item.profile.hook;
                 existing.auto_login_slot = item.profile.auto_login_slot;
@@ -236,10 +290,14 @@ pub(super) fn apply_bundle_to_state(
             }
             summary.updated += 1;
         } else {
-            let base_id = item.profile.id.clone();
+            let mut base_id = item.profile.id.clone();
+            if vault.access_error.is_some() {
+                // As for Add Account, avoid reusing an ID we cannot check until unlock.
+                base_id = format!("{base_id}-{:016x}", rand::random::<u64>());
+            }
             let mut id = base_id.clone();
             let mut suffix = 2usize;
-            while config.accounts.iter().any(|a| a.id == id) {
+            while config.accounts.iter().any(|a| a.id == id) || vault.get(&id).is_some() {
                 id = format!("{base_id}-{suffix}");
                 suffix += 1;
             }
@@ -351,8 +409,50 @@ fn dir_has_ffxi_dlls(dir: &Path) -> bool {
             || crate::util::join_case_insensitive(dir, std::ffi::OsStr::new("FFXi.dll")).is_file())
 }
 
+/// Proton may expose a single installation at both drive_c and pfx/drive_c.
+/// Keep the saved path when the player selects another spelling of it.
+pub(super) fn same_install_dir(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => a.eq_ignore_ascii_case(b),
+    }
+}
+
+/// Retain the ID used by accounts and only rename generated labels.
+pub(super) fn set_install_region(inst: &mut Installation, region: Region) {
+    let old = inst.region.label();
+    let new = region.label();
+    if inst.name == format!("FINAL FANTASY XI ({old})") {
+        inst.name = format!("FINAL FANTASY XI ({new})");
+    } else if inst.name == format!("PlayOnline {old} (Retail)") {
+        inst.name = format!("PlayOnline {new} (Retail)");
+    }
+    inst.region = region;
+}
+
+/// Beta 6 Browse could label a real EU viewer as US, including a reused retail entry.
+/// Require evidence from the viewer itself before changing saved data automatically.
+pub(super) fn correct_browsed_eu(installs: &mut [Installation], logs: &LogRing) -> bool {
+    let mut changed = false;
+    for inst in installs {
+        if !inst.patch_locked
+            && inst.region == Region::Us
+            && viewer_region(Path::new(&inst.pol_dir)) == Some(Region::Eu)
+        {
+            set_install_region(inst, Region::Eu);
+            logs.info("discovery", format!("Corrected {} to EU using the installed viewer", inst.id));
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub(super) fn resolve_custom_game_dirs(
     selected: &Path,
+    known: &[Installation],
 ) -> Result<(PathBuf, PathBuf, Region, Option<String>), String> {
     let base = if selected.is_file() {
         selected.parent().unwrap_or(selected)
@@ -373,6 +473,8 @@ pub(super) fn resolve_custom_game_dirs(
         base.join("PlayOnline")
             .join("SquareEnix")
             .join("FINAL FANTASY XI"),
+        base.join("SquareEnixEU").join("FINAL FANTASY XI"),
+        base.join("PlayOnline/SquareEnixEU/FINAL FANTASY XI"),
         base.join("PlayOnlineUS")
             .join("SquareEnix")
             .join("FINAL FANTASY XI"),
@@ -395,6 +497,7 @@ pub(super) fn resolve_custom_game_dirs(
             for prog in ["Program Files (x86)", "Program Files"] {
                 let pf = dc.join(prog);
                 candidates.push(pf.join("PlayOnline/SquareEnix/FINAL FANTASY XI"));
+                candidates.push(pf.join("PlayOnline/SquareEnixEU/FINAL FANTASY XI"));
                 candidates.push(pf.join("PlayOnlineUS/SquareEnix/FINAL FANTASY XI"));
                 candidates.push(pf.join("PlayOnlineEU/SquareEnix/FINAL FANTASY XI"));
                 candidates.push(pf.join("PlayOnline/SQUARE/FINAL FANTASY XI"));
@@ -413,16 +516,26 @@ pub(super) fn resolve_custom_game_dirs(
     let base_str = base.to_string_lossy();
     let sibling_pol = ffxi_dir
         .parent()
-        .map(|p| p.join("PlayOnlineViewer"))
+        .map(|p| crate::util::join_case_insensitive(p, std::ffi::OsStr::new("PlayOnlineViewer")))
         .filter(|p| has_polcore_dll(&p.to_string_lossy()));
     let selected_pol = has_polcore_dll(&base_str).then(|| base.to_path_buf());
     let ffxi_str = ffxi_dir.to_string_lossy();
 
-    let mut pol_dir = selected_pol
-        .or(sibling_pol)
+    // A separately installed viewer already paired with this game takes
+    // priority over unrelated registry entries or a missing sibling.
+    let local_pol = selected_pol.or(sibling_pol);
+    let saved = if local_pol.is_none() {
+        known.iter().find(|i| {
+            !i.patch_locked
+                && same_install_dir(&i.ffxi_dir, &ffxi_str)
+                && has_polcore_dll(&i.pol_dir)
+        })
+    } else {
+        None
+    };
+    let mut pol_dir = local_pol
+        .or_else(|| saved.map(|i| PathBuf::from(&i.pol_dir)))
         .or_else(|| probe_pol_dir(Region::Us, Some(&ffxi_str)).map(PathBuf::from))
-        .or_else(|| probe_pol_dir(Region::Eu, Some(&ffxi_str)).map(PathBuf::from))
-        .or_else(|| probe_pol_dir(Region::Jp, Some(&ffxi_str)).map(PathBuf::from))
         .unwrap_or_else(|| {
             ffxi_dir
                 .parent()
@@ -435,27 +548,9 @@ pub(super) fn resolve_custom_game_dirs(
         pol_dir = sib;
     }
 
-    let pol_str_lower = pol_dir.to_string_lossy().to_ascii_lowercase();
-    let ffxi_str_lower = ffxi_str.to_ascii_lowercase();
-    let region = if crate::util::join_case_insensitive(
-        &pol_dir,
-        std::ffi::OsStr::new("polcoreEU.dll"),
-    )
-    .is_file()
-        || pol_str_lower.contains("playonlineeu")
-        || ffxi_str_lower.contains("playonlineeu")
-    {
-        Region::Eu
-    } else if ffxi_str_lower.contains("/square/playonline/")
-        || ffxi_str_lower.contains("\\square\\playonline\\")
-        || ffxi_str_lower.contains("/playonline/square/")
-        || ffxi_str_lower.contains("\\playonline\\square\\")
-        || ffxi_str_lower.contains("ffxijp")
-    {
-        Region::Jp
-    } else {
-        Region::Us
-    };
+    let region = install_region(&pol_dir, &ffxi_str)
+        .or_else(|| saved.map(|i| i.region))
+        .unwrap_or(Region::Us);
 
     #[cfg(target_os = "windows")]
     let wine_prefix = None;
@@ -578,6 +673,282 @@ mod tests {
     use crate::import::{ImportBundle, ImportedAccount, ImportedSettings};
     use crate::vault::AccountCredentials;
     use crystal_ipc::{EcoMode, HookLayer, Region, ServerTarget};
+
+    fn v1_bundle() -> ImportBundle {
+        use crate::import::{import_crystal_v1_from_records, XiacRecord};
+        let dir = crate::util::TestDir::new("v1-account-merge");
+        let records = [
+            ("Hero", "", "AAAA1111"),
+            ("Hero", "", "BBBB2222"),
+            ("Hero", "first.example", "local"),
+            ("Hero", "second.example", "local"),
+            ("Hero", "second.example", "other"),
+            ("Slot two", "", "AAAA1111"),
+        ]
+        .into_iter()
+        .map(|(name, server, user)| XiacRecord {
+            mode: u8::from(server.is_empty()),
+            region_code: 0,
+            name: name.into(),
+            server: server.into(),
+            pol_id: user.into(),
+            pol_password: format!("fixture-{server}-{user}"),
+            se_id: String::new(),
+            se_password: String::new(),
+            launcher_code: 0,
+            ashita_ini: String::new(),
+            windower_profile: String::new(),
+            totp_secret: String::new(),
+        })
+        .collect();
+        let mut bundle = import_crystal_v1_from_records(dir.path(), records).unwrap();
+        bundle.accounts[5].profile.auto_login_slot = Some(2);
+        bundle.groups.push(AccountGroup {
+            id: "party".into(),
+            name: "Party".into(),
+            account_ids: bundle.accounts.iter().map(|a| a.profile.id.clone()).collect(),
+        });
+        bundle
+    }
+
+    #[test]
+    fn v1_migration_keeps_profiles_with_shared_names_or_pol_ids_separate() {
+        let bundle = v1_bundle();
+        let mut config = LauncherConfig::default();
+        let mut vault = CredentialVault::default();
+        let summary = apply_bundle_to_state(&mut config, &mut vault, bundle.clone());
+        assert_eq!((summary.added, summary.updated), (6, 0));
+        assert_eq!(config.groups, bundle.groups);
+        for (account, original) in config.accounts.iter().zip(&bundle.accounts) {
+            assert_eq!(account.id, original.profile.id);
+            assert_eq!(account.target, original.profile.target);
+            assert_eq!(account.pol_id, original.profile.pol_id);
+            assert_eq!(account.auto_login_slot, original.profile.auto_login_slot);
+            assert_eq!(vault.get(&account.id), Some(&original.credentials));
+        }
+    }
+
+    #[test]
+    fn v1_migration_avoids_existing_login_ids_even_when_locked_until_retry() {
+        for locked in [false, true] {
+            let dir = crate::util::TestDir::new("v1-retry");
+            let bundle = v1_bundle();
+            let old_id = &bundle.accounts[0].profile.id;
+            let mut prior = CredentialVault::default();
+            let mut old = AccountCredentials::default();
+            old.pol_password = "newer fixture".into();
+            old.legacy_totp_secret = Some("inactive fixture".into());
+            prior.set(old_id, old.clone());
+            prior.save(&dir).unwrap();
+
+            let mut config = LauncherConfig::default();
+            let mut vault = CredentialVault::default();
+            if locked {
+                vault.access_error = Some("locked".into());
+            } else {
+                vault = CredentialVault::load_or_default(&dir).unwrap();
+            }
+            apply_bundle_to_state(&mut config, &mut vault, bundle.clone());
+            config.save(&dir).unwrap();
+            if locked {
+                vault.retry_save(&dir).unwrap();
+            } else {
+                vault.save(&dir).unwrap();
+            }
+
+            let reopened = CredentialVault::load_or_default(&dir).unwrap();
+            assert_eq!(reopened.get(old_id), Some(&old));
+            let reloaded = LauncherConfig::load_or_default(&dir).unwrap();
+            assert_eq!(reloaded.accounts.len(), bundle.accounts.len());
+            for (i, account) in reloaded.accounts.iter().enumerate() {
+                assert_eq!(reloaded.groups[0].account_ids[i], account.id);
+                assert_eq!(reopened.get(&account.id), Some(&bundle.accounts[i].credentials));
+            }
+        }
+    }
+
+    fn manual_bundle(forest: bool) -> ImportBundle {
+        let mut item = v1_bundle().accounts.remove(1);
+        item.credentials.se_id = "fixture".into();
+        if forest {
+            item.profile.id = "forest-fixture".into();
+            item.profile.name = "fixture".into();
+            item.profile.pol_id.clear();
+            item.credentials.pol_password.clear();
+            item.credentials.se_password = "imported".into();
+        } else {
+            item.profile.id = "pol-bbbb2222".into();
+            item.credentials.pol_password = "imported".into();
+        }
+        ImportBundle {
+            source_name: if forest { "Forest" } else { "PlayOnline Viewer" },
+            groups: vec![AccountGroup {
+                id: "import".into(),
+                name: "Imported".into(),
+                account_ids: vec![item.profile.id.clone()],
+            }],
+            accounts: vec![item],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn profile_commit_failed_import_keeps_both_original_settings_and_logins() {
+        let dir = crate::util::TestDir::new("blocked-import");
+        let mut engine = crate::engine::Engine::new(dir.to_path_buf(), "missing-pol.exe".into());
+        let mut bundle = manual_bundle(false);
+        let old_login = bundle.accounts[0].credentials.clone();
+        let id = bundle.accounts[0].profile.id.clone();
+        engine
+            .vault
+            .save_login(&dir, &id, old_login.clone())
+            .unwrap();
+        engine
+            .config
+            .accounts
+            .push(bundle.accounts[0].profile.clone());
+        engine.save_config();
+        let before = engine.config.clone();
+        bundle.accounts[0].credentials.pol_password = "changed".into();
+        let settings = dir.join("crystal.toml");
+        std::fs::rename(&settings, dir.join("prior")).unwrap();
+        std::fs::create_dir(&settings).unwrap();
+        engine.apply_import_bundle(bundle);
+        assert_eq!(
+            CredentialVault::load_or_default(&dir).unwrap().get(&id),
+            Some(&old_login)
+        );
+        assert_eq!(engine.vault.get(&id), Some(&old_login));
+        assert!(engine.config == before);
+        assert!(!engine.snapshot().has_pending_sign_ins());
+    }
+
+    #[test]
+    fn failed_import_save_keeps_new_and_updated_logins_pending_until_retry() {
+        use crate::engine::{Engine, EngineAction};
+        let dir = crate::util::TestDir::new("import-retry");
+        let mut engine = Engine::new(dir.to_path_buf(), "missing-pol.exe".into());
+        let mut bundle = manual_bundle(false);
+        let mut new_item = bundle.accounts[0].clone();
+        new_item.profile.id = "pol-cccc3333".into();
+        new_item.profile.pol_id = "CCCC3333".into();
+        bundle.accounts.push(new_item);
+        let mut old = bundle.accounts[0].credentials.clone();
+        old.pol_password = "prior".into();
+        old.lsb_username = "fictional".into();
+        old.lsb_password = "unchanged".into();
+        let mut expected = old.clone();
+        expected.pol_password = bundle.accounts[0].credentials.pol_password.clone();
+        let profile = bundle.accounts[0].profile.clone();
+        engine.vault.set(&profile.id, old);
+        engine.config.accounts.push(profile);
+        engine.vault.save(&dir).unwrap();
+        let path = dir.join("vault.bin");
+        let prior = dir.join("saved");
+        std::fs::rename(&path, &prior).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        engine.apply_import_bundle(bundle.clone());
+        let pending = engine.snapshot();
+        std::fs::rename(&path, dir.join("blocked")).unwrap();
+        std::fs::rename(&prior, &path).unwrap();
+        assert_eq!(pending.accounts.len(), 2);
+        assert!(pending.vault_error.is_some(), "Retry must be available");
+        assert!(
+            pending
+                .accounts
+                .iter()
+                .all(|a| a.credentials.pending && !a.has_saved_credentials)
+        );
+        engine.dispatch(EngineAction::UnlockVault);
+        assert!(!engine.snapshot().has_pending_sign_ins());
+        let fresh = CredentialVault::load_or_default(&dir).unwrap();
+        assert_eq!(fresh.get(&bundle.accounts[0].profile.id), Some(&expected));
+        assert_eq!(
+            fresh.get(&bundle.accounts[1].profile.id),
+            Some(&bundle.accounts[1].credentials)
+        );
+    }
+
+    #[test]
+    fn manual_import_finds_the_exact_retail_id_before_an_earlier_label() {
+        let bundle = manual_bundle(false);
+        let mut config = LauncherConfig::default();
+        let mut vault = CredentialVault::default();
+        for mut item in v1_bundle().accounts.into_iter().take(3) {
+            if item.profile.pol_id == "BBBB2222" {
+                item.profile.name = "Renamed".into();
+                item.profile.pol_id.make_ascii_lowercase();
+            }
+            vault.set(&item.profile.id, item.credentials);
+            config.accounts.push(item.profile);
+        }
+        let first = config.accounts[0].clone();
+        let original = vault.get(&first.id).cloned();
+        let id = config.accounts[1].id.clone();
+        for _ in 0..2 {
+            let result = apply_bundle_to_state(&mut config, &mut vault, bundle.clone());
+            assert_eq!((result.added, result.updated), (0, 1));
+            assert_eq!(config.accounts[0], first);
+            assert_eq!(vault.get(&first.id), original.as_ref());
+            assert_eq!(config.groups[0].account_ids, std::slice::from_ref(&id));
+            assert_eq!(vault.get(&id), Some(&bundle.accounts[0].credentials));
+        }
+    }
+
+    #[test]
+    fn manual_import_preserves_conflicts_and_ambiguous_slots_on_repeat() {
+        for forest in [false, true] {
+            let bundle = manual_bundle(forest);
+            let incoming = &bundle.accounts[0];
+            let mut conflict = incoming.clone();
+            conflict.credentials.se_id = "different".into();
+            let mut private = incoming.clone();
+            private.profile.target = v1_bundle().accounts.remove(2).profile.target;
+            let mut slot = incoming.clone();
+            slot.profile.auto_login_slot = Some(2);
+            for rows in [
+                vec![conflict.clone()],
+                vec![private],
+                vec![incoming.clone(), slot.clone()],
+                vec![conflict, incoming.clone(), slot],
+            ] {
+                let mut config = LauncherConfig::default();
+                let mut vault = CredentialVault::default();
+                for (i, row) in rows.iter().enumerate() {
+                    let mut profile = row.profile.clone();
+                    // In the last case an unrelated login already occupies the base ID.
+                    profile.id = if rows.len() == 3 && i == 0 {
+                        incoming.profile.id.clone()
+                    } else {
+                        format!("{}-slot-{i}", incoming.profile.id)
+                    };
+                    vault.set(&profile.id, row.credentials.clone());
+                    config.accounts.push(profile);
+                }
+                let before = config.accounts.clone();
+                for expected in [(1, 0), (0, 1)] {
+                    let result = apply_bundle_to_state(&mut config, &mut vault, bundle.clone());
+                    assert_eq!((result.added, result.updated), expected);
+                    assert_eq!(&config.accounts[..rows.len()], before);
+                    let imported_id = &config.accounts[rows.len()].id;
+                    assert_eq!(config.groups[0].account_ids, std::slice::from_ref(imported_id));
+                    assert_eq!(vault.get(imported_id), Some(&incoming.credentials));
+                    for (profile, row) in before.iter().zip(&rows) {
+                        assert_eq!(vault.get(&profile.id), Some(&row.credentials));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn manual_import_only_recognizes_generated_suffixes() {
+        assert!(has_import_suffix("pol-hero-2", "pol-hero"));
+        assert!(has_import_suffix("pol-hero-0123456789abcdef", "pol-hero"));
+        for other in ["-1", "-02", "-custom", "-0123456789ABCDEF", "-2-3", "2-2"] {
+            assert!(!has_import_suffix(&format!("pol-hero{other}"), "pol-hero"));
+        }
+    }
 
     #[test]
     fn merge_import_bundle_deduplicates_groups_by_id_as_well_as_name() {

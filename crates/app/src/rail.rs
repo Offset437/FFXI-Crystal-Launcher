@@ -77,6 +77,47 @@ pub(crate) fn sync_otp_draft(
     }
 }
 
+// The picked row can be offscreen. Use its visible number, never the raw
+// account name or the error contents, which can include private details.
+fn picked_error(accounts: &[AccountView]) -> Option<usize> {
+    accounts.iter().find(|a| a.checked && a.lamp == AccountLamp::Error).map(|a| a.index + 1)
+}
+
+// Keep raw paths and account strings in the redacted tooltip and log. Both
+// labels here have to fit beside View log at the minimum window width.
+fn startup_advice(account: &AccountView) -> Option<(&'static str, &'static str)> {
+    if account.lamp != AccountLamp::Error {
+        return None;
+    }
+    if account.status_text == crystal_ipc::WINDOWER_WINE_ERROR {
+        return Some((
+            "Wine",
+            phrase(
+                "Close other apps in this Wine prefix, then start FFXI first.",
+                "同じ Wine プレフィックスの他のアプリを閉じて、先に FFXI を起動してください。",
+            ),
+        ));
+    }
+    let detail = account.status_text.strip_prefix(crystal_ipc::GAME_DATA_ERROR)?;
+    Some(if detail.contains("is busy (Win32 ") {
+        (
+            phrase("File busy", "使用中"),
+            phrase(
+                "ROM/0/0.DAT is busy. Wait for updates to finish, then press Play.",
+                "ROM/0/0.DAT は使用中です。更新が終わったら「起動」を押してください。",
+            ),
+        )
+    } else {
+        (
+            phrase("File error", "読込エラー"),
+            phrase(
+                "Can’t read ROM/0/0.DAT. Check the game files and access permissions.",
+                "ROM/0/0.DAT を読み取れません。ゲームファイルとアクセス権を確認してください。",
+            ),
+        )
+    })
+}
+
 /// Persistent left Account Rail (356 px wide, 300 px small).
 /// Pure function of `&AppSnapshot` — dispatches only `EngineAction` intents.
 pub fn render_account_rail(
@@ -98,6 +139,10 @@ pub fn render_account_rail(
     let play_enabled = picked_count > 0 && !snap.all_picked_running && active_update_pct.is_none();
 
     let any_picked_in_game = snap.accounts.iter().any(|a| a.checked && a.lamp == AccountLamp::Game);
+    // A checked game can require manual shutdown. Never redirect its button
+    // to unchecked clients, even if the eligible selection becomes empty.
+    let stop_picked_only = any_picked_in_game || snap.shutdown_picked.count > 0;
+    let targets = if stop_picked_only { snap.shutdown_picked } else { snap.shutdown_all };
     let play_label = if let Some(pct) = active_update_pct {
         fmt::updating_pct(pct)
     } else if snap.all_picked_running {
@@ -118,6 +163,11 @@ pub fn render_account_rail(
         }
     };
 
+    let failed = if active_update.is_none() && running_count == 0 && !needs_update && snap.signing_in_count == 0 {
+        picked_error(&snap.accounts)
+    } else {
+        None
+    };
     let status_line = if let Some(uj) = active_update {
         format!("{} · {}%", uj.step, uj.percent)
     } else if total_count == 0 {
@@ -142,6 +192,8 @@ pub fn render_account_rail(
         } else {
             fmt::signing_in_accounts(snap.signing_in_count)
         }
+    } else if let Some(number) = failed {
+        format!("{} {number} · {}", t("Account"), phrase("Error", "エラー"))
     } else if snap.signed_in_count > 0 {
         fmt::signed_in_instant_play(snap.signed_in_count)
     } else {
@@ -187,6 +239,11 @@ pub fn render_account_rail(
     let pol_import_detected = snap.playonline_import_detected;
     let legacy_import_detected = snap.forest_detected;
     let first_crash = snap.crashed.first().cloned();
+    let startup_notice = if first_crash.is_none() && active_update.is_none() {
+        snap.accounts.iter().filter(|a| a.checked).find_map(startup_advice)
+    } else {
+        None
+    };
     let win_state = WindowerLaunchState::from_snapshot(snap);
 
     vstack(0.0)
@@ -292,8 +349,7 @@ pub fn render_account_rail(
                         .child(icon_btn("add-account-top", "icons/plus.svg", (16.0, 16.0), (28.0, 28.0), theme.sub, theme, cx.listener(|this, _, _, cx| {
                             this.clear_transient_inputs();
                             this.rail_menu = RailMenu::None;
-                            this.dispatch(EngineAction::AddStarterRetailAccount, cx);
-                            this.open_selected_sheet(cx);
+                            this.add_and_open_account(cx);
                         })))
                         .child(icon_btn("rail-more-btn", "icons/more.svg", (16.0, 16.0), (28.0, 28.0), theme.sub, theme, cx.listener(|this, _, _, cx| {
                             let next = if this.rail_menu == RailMenu::More { RailMenu::None } else { RailMenu::More };
@@ -334,8 +390,7 @@ pub fn render_account_rail(
                         .cursor_pointer().justify_center()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.rail_menu = RailMenu::None;
-                            this.dispatch(EngineAction::AddStarterRetailAccount, cx);
-                            this.open_selected_sheet(cx);
+                            this.add_and_open_account(cx);
                         }))
                         .child(icon("icons/plus.svg", 14.0, 14.0, theme.ice_ink))
                         .child(bold_txt(13.5, theme.ice_ink, t("Add account"))),
@@ -397,8 +452,7 @@ pub fn render_account_rail(
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.rail_menu = RailMenu::None;
-                            this.dispatch(EngineAction::AddStarterRetailAccount, cx);
-                            this.open_selected_sheet(cx);
+                            this.add_and_open_account(cx);
                         }))
                         .child(icon("icons/plus.svg", 16.0, 16.0, theme.sub))
                         .child(t("Add account")),
@@ -415,6 +469,15 @@ pub fn render_account_rail(
                 .px(if small { px(16.0) } else { px(20.0) })
                 .pt(if small { px(10.0) } else { px(14.0) })
                 .pb(if small { px(12.0) } else { px(16.0) })
+                .when_some(startup_notice, |el, (_, message)| {
+                    el.child(
+                        txt(12.0, theme.warn, message)
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(8.0))
+                            .bg(theme.warn.opacity(0.10)),
+                    )
+                })
                 .when_some(first_crash, |el, crash| {
                     let (id_re, id_dis, scheduled) = (crash.account_id.clone(), crash.account_id.clone(), crash.relaunch_in_secs);
                     let safe_crash_name = if snap.settings.privacy_mode {
@@ -485,7 +548,7 @@ pub fn render_account_rail(
                                         .h(px(8.0))
                                         .flex_shrink_0()
                                         .rounded(px(4.0))
-                                        .bg(if active_update_pct.is_some() { theme.ice } else if needs_update { theme.warn } else { theme.ok })
+                                        .bg(if failed.is_some() { theme.danger } else if active_update_pct.is_some() { theme.ice } else if needs_update { theme.warn } else { theme.ok })
                                         .into_any_element()
                                 })
                                 .child(
@@ -497,9 +560,10 @@ pub fn render_account_rail(
                                         .text_ellipsis(),
                                 ),
                         )
-                        .when(running_count > 0, |el| {
-                            let stop_picked_only = snap.picked_running_count > 0 && snap.picked_running_count < running_count;
-                            let stop_count = if stop_picked_only { snap.picked_running_count } else { running_count };
+                        .when(failed.is_some() && targets.count == 0, |el| {
+                            el.child(row::view_log_button("rail-error-log".into(), theme, cx).h(px(22.0)))
+                        })
+                        .when(targets.count > 0 || running_count >= 2, |el| {
                             el.child(
                                 hstack(6.0)
                                     .flex_shrink_0()
@@ -520,7 +584,7 @@ pub fn render_account_rail(
                                                 .on_click(cx.listener(|this, _, _, cx| this.dispatch(EngineAction::AutoTileRunning, cx))),
                                         )
                                     })
-                                    .child(
+                                    .when(targets.count > 0, |row| row.child(
                                         hstack(5.0)
                                             .id("rail-shutdown-btn")
                                             .h(px(26.0))
@@ -538,8 +602,12 @@ pub fn render_account_rail(
                                                 this.dispatch(if stop_picked_only { EngineAction::ShutdownPicked } else { EngineAction::ShutdownRunning }, cx);
                                             }))
                                             .child(icon("icons/power.svg", 13.0, 13.0, theme.sub))
-                                            .child(fmt::shut_down_count(stop_count)),
-                                    ),
+                                            .child(if targets.all_pending {
+                                                fmt::force_stop_count(targets.count)
+                                            } else {
+                                                fmt::shut_down_count(targets.count)
+                                            }),
+                                    )),
                             )
                         }),
                 )
@@ -662,7 +730,7 @@ pub fn render_account_rail(
                                             .hover(|s| s.bg(theme.fill2).text_color(theme.ink)).active(|s| s.opacity(0.82))
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| win_state.dispatch(this, false, cx)))
-                                            .child(if win_state.is_busy() { t("Running") } else if win_state.needs_dotnet { t("Needs .NET") } else { t("Open") })
+                                            .child(if win_state.is_busy() { t("Running") } else if win_state.needs_dotnet { t("Windower.exe needs .NET") } else { t("Open") })
                                             .child(icon(
                                                 if win_state.needs_dotnet { "icons/alert.svg" } else { "icons/external-link.svg" },
                                                 10.5,
@@ -697,6 +765,10 @@ mod tests {
             install_id: "retail-us".into(),
             hook: HookLayer::Windower4,
             windower_profile: None,
+            windower_path: None,
+            windower_path_index: None,
+            windower_profiles: Vec::new(),
+            windower_hook_available: true,
             ashita_ini: None,
             portrait: None,
             eco: EcoMode::Full,
@@ -723,6 +795,7 @@ mod tests {
             last_played: None,
             session_elapsed_label: None,
             session_started_clock: None,
+            credentials: Default::default(),
             has_saved_credentials: true,
             has_totp: false,
             lsb_cert_fingerprint: None,
@@ -732,11 +805,50 @@ mod tests {
                 AccountLamp::Ready
             },
             status_text: "Ready".into(),
+            launched_with: None,
+            can_shutdown: false,
             shutting_down: false,
             pre_signing_in: false,
             needs_otp,
             telemetry: Telemetry::default(),
         }
+    }
+
+    #[core::prelude::v1::test]
+    fn startup_notice_clears_on_retry_and_omits_raw_error_details() {
+        let mut account = sample_rail_account(0, "test", false);
+        account.lamp = AccountLamp::Error;
+        account.status_text = "unrelated error".into();
+        assert!(startup_advice(&account).is_none());
+        let prefix = crystal_ipc::GAME_DATA_ERROR;
+        account.status_text = format!("{prefix} ROM/0/0.DAT is busy (Win32 32). private-detail");
+        let busy = startup_advice(&account).unwrap();
+        assert!(busy.1.contains("ROM/0/0.DAT"));
+        assert!(!busy.1.contains("private-detail"));
+        account.status_text = format!("{prefix} ROM/0/0.DAT is too short.");
+        assert_ne!(startup_advice(&account).unwrap().0, busy.0);
+        account.status_text = crystal_ipc::WINDOWER_WINE_ERROR.into();
+        let (label, tip) = startup_advice(&account).unwrap();
+        assert_eq!(label, "Wine");
+        assert!(tip.contains("FFXI") && tip.contains("Wine"));
+        account.lamp = AccountLamp::Working;
+        assert!(startup_advice(&account).is_none());
+    }
+
+    #[core::prelude::v1::test]
+    fn picked_error_follows_the_checked_row_and_clears_on_retry() {
+        let mut accounts: Vec<_> = (0..13).map(|i| sample_rail_account(i, "id", false)).collect();
+        for a in &mut accounts {
+            a.checked = a.index == 10;
+        }
+        accounts[0].lamp = AccountLamp::Error;
+        assert_eq!(picked_error(&accounts), None);
+        accounts[10].lamp = AccountLamp::Error;
+        assert_eq!(picked_error(&accounts), Some(11));
+        accounts[10].lamp = AccountLamp::Working;
+        assert_eq!(picked_error(&accounts), None);
+        accounts[0].checked = true;
+        assert_eq!(picked_error(&accounts), Some(1));
     }
 
     #[core::prelude::v1::test]

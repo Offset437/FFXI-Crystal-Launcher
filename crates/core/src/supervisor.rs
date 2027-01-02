@@ -9,7 +9,7 @@ use crate::logging::LogRing;
 use crate::lsb_proxy::LsbLobbyProxy;
 use crate::runner::{self, RunnerError};
 use crystal_ipc::{
-    encode_token_hex, GraphicsWrapper, HostCommand, HostEvent, LaunchSpec, ParkSpec, RuntimeStage,
+    encode_token_hex, GraphicsWrapper, HostCommand, HostEvent, LaunchSpec, LogLevel, ParkSpec, RuntimeStage,
     WireError,
 };
 use drive::{accept_and_drive, SessionDriveCtx};
@@ -40,6 +40,17 @@ pub enum SupervisorError {
     Wire(#[from] WireError),
     #[error("account '{0}' is not running")]
     NotRunning(String),
+}
+
+// The terminal IPC result is published before the child is reaped. A native
+// failure during final shutdown must still be visible in the diagnostic log.
+fn host_exit_log(account: &str, session: i32, windows_process: Option<i32>) -> (LogLevel, String) {
+    if let Some(code) = windows_process.filter(|&v| v != session) {
+        return (LogLevel::Warn, format!(
+            "Host '{account}' session ended with code {session}, Windows process exited with code {code} (0x{code:08X})"
+        ));
+    }
+    (LogLevel::Info, format!("Host '{account}' exited with code {session}"))
 }
 
 #[derive(Debug, Clone)]
@@ -213,7 +224,8 @@ impl Supervisor {
     }
 
     /// Gracefully stop multiple hosts in parallel against one shared `timeout` deadline so
-    /// shutting down N accounts never freezes the UI for `N * timeout`.
+    /// shutting down N accounts never freezes the UI for `N * timeout`. Only count
+    /// acknowledged exits. A queued stop is insufficient before replacing a renderer.
     pub fn stop_and_wait_many(
         &self,
         account_ids: &[String],
@@ -231,7 +243,7 @@ impl Supervisor {
                 }
             }
         }
-        let count = hosts.len();
+        let mut count = hosts.len();
         if count == 0 {
             return 0;
         }
@@ -285,14 +297,12 @@ impl Supervisor {
         for mut host in pending_force {
             drop(host.cmd_tx);
             let remaining = final_deadline.saturating_duration_since(Instant::now());
-            if !remaining.is_zero()
-                && let Ok(guard) = host.exited.0.lock()
-                && !*guard
-            {
-                let _ = host
-                    .exited
-                    .1
-                    .wait_timeout_while(guard, remaining, |done| !*done);
+            let (lock, cvar) = &*host.exited;
+            if !lock.lock().is_ok_and(|guard| {
+                *guard || cvar.wait_timeout_while(guard, remaining, |done| !*done)
+                    .is_ok_and(|(done, _)| *done)
+            }) {
+                count -= 1;
             }
             drop(host.lsb_proxy.take());
         }
@@ -661,32 +671,23 @@ impl Supervisor {
             {
                 guard.remove(&account_id);
             }
-            let raw_wait_code = reap_child_without_blocking_siblings(
-                child_opt,
-                #[cfg(not(target_os = "windows"))]
-                has_prefix_sibling,
-            );
-            signal_host_exited(&exited);
-            let exit_code = if let Some(code) = reported_code {
-                code
-            } else if let Some(code) = raw_wait_code
-                && code != 0
-            {
-                code
-            } else if clean_exit_seen {
-                0
-            } else {
-                -1
-            };
-            if !detached.load(Ordering::Acquire) {
-                let _ = evt_tx.send(SessionEvent {
-                    account_id: account_id.clone(),
-                    event: HostEvent::Stage(RuntimeStage::Exited { code: exit_code }),
-                });
-                logs.info(
-                    "supervisor",
-                    format!("Host '{account_id}' exited with code {exit_code}"),
+            let mut windows_process = None;
+            let exit_code = ctx.finish(clean_exit_seen, reported_code, || {
+                let status = reap_child_without_blocking_siblings(
+                    child_opt,
+                    #[cfg(not(target_os = "windows"))]
+                    has_prefix_sibling,
                 );
+                // Ashita CLI and Linux compatibility tools are wrapper processes.
+                if cfg!(windows) && !used_ashita_cli {
+                    windows_process = status;
+                }
+                signal_host_exited(&exited);
+                status
+            });
+            if !detached.load(Ordering::Acquire) {
+                let (level, text) = host_exit_log(&account_id, exit_code, windows_process);
+                logs.push(level, "supervisor", text);
             }
         });
 
@@ -736,6 +737,20 @@ impl Supervisor {
         self.hosts.lock().map(|g| g.len()).unwrap_or(0)
     }
 
+    /// Use the prefix each host actually started in, even if an idle profile was edited.
+    /// An unknown prefix cannot be assumed to be unrelated.
+    pub(crate) fn host_ids_in_prefix(&self, install: &Installation) -> Option<Vec<String>> {
+        let target = canonical_prefix_key(install)?;
+        let hosts = self.lock_hosts().ok()?;
+        let mut ids = Vec::new();
+        for (id, host) in hosts.iter() {
+            if host.prefix_key.as_ref()? == &target {
+                ids.push(id.clone());
+            }
+        }
+        Some(ids)
+    }
+
     pub fn has_active_host_in_prefix(&self, install: &Installation) -> bool {
         let target = canonical_prefix_key(install);
         let Ok(guard) = self.hosts.lock() else {
@@ -757,11 +772,10 @@ impl Supervisor {
             .any(|h| h.matches_anchor(&target, install.wrapper, false))
     }
 
-    /// True only when a non-detached host matching this prefix and graphics wrapper is still
-    /// booting (has not completed its `Hello` handshake yet). Prevents `wait_for_cold_anchor`
-    /// from starving indefinitely behind a connected host that lacks sibling-spawn support or
-    /// runs under a different wrapper.
-    pub fn has_connecting_anchor_in_prefix(&self, install: &Installation) -> bool {
+    /// True when any non-detached host on this prefix is still booting (has not completed its
+    /// `Hello` handshake yet). On Linux, prevents a second simultaneous launch from racing a
+    /// colliding cold `umu-run` container/wineserver startup against the first host.
+    pub fn has_connecting_host_in_prefix(&self, install: &Installation) -> bool {
         let target = canonical_prefix_key(install);
         let Ok(guard) = self.hosts.lock() else {
             return false;
@@ -771,10 +785,7 @@ impl Supervisor {
                 Some(key) => h.prefix_key.as_ref() == Some(key),
                 None => true,
             };
-            prefix_ok
-                && h.wrapper == install.wrapper
-                && !h.connected.load(Ordering::Acquire)
-                && !h.detached.load(Ordering::Acquire)
+            prefix_ok && !h.connected.load(Ordering::Acquire) && !h.detached.load(Ordering::Acquire)
         })
     }
 }

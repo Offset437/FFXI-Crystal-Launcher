@@ -1,6 +1,5 @@
 //! Windower 4 native HTTPS update checker and parallel updater (core, plugins, resources, Lua).
 
-use super::ashita::parse_iso_date_to_epoch;
 use super::{
     curl_https_get_with_headers, fetch_github_commit, find_case_insensitive_dir,
     find_case_insensitive_file, is_safe_manifest_token, parse_windower_manifest,
@@ -12,8 +11,8 @@ use super::{
 };
 use crate::installer::{download_file_resumable, extract_zip_archive};
 use crate::util::{
-    copy_tree_with, inspect_pe32_file, rename_with_retry, write_private_atomic, TreeCopyAction,
-    TreeCopyOpts,
+    addons::{marker_present, merge_windower_libraries, protected_merge, LibraryIssue, Previous}, inspect_pe32_file, is_real_dir,
+    join_case_insensitive, reject_if_symlink, rename_with_retry, write_private_atomic, ScratchDir,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -49,12 +48,10 @@ pub fn check_windower_updates(windower_dir: &Path) -> Result<WindowerUpdatePlan,
     .and_then(|(h, _)| h.get("content-length").and_then(|v| v.parse::<u64>().ok()))
     .unwrap_or(0);
 
-    // Query Windower/Lua `live` commit (best-effort; never fail core/resource check on GitHub rate limit).
-    let (lua_commit_sha, lua_tree_sha, lua_commit_date) = match fetch_github_commit(WINDOWER_LUA_COMMIT_API)
-    {
-        Ok((sha, tree, date, _)) => (sha, tree, date),
-        Err(_) => (String::new(), String::new(), String::new()),
-    };
+    // Query Windower/Lua `stable` commit (best-effort; never fail core/resource check on GitHub rate limit).
+    let (lua_commit_sha, lua_tree_sha) = fetch_github_commit(WINDOWER_LUA_COMMIT_API)
+        .map(|(sha, tree, _, _)| (sha, tree))
+        .unwrap_or_default();
 
     let stamp = read_windower_stamp(windower_dir);
 
@@ -156,35 +153,25 @@ pub fn check_windower_updates(windower_dir: &Path) -> Result<WindowerUpdatePlan,
         .unwrap_or_else(|| windower_dir.join("addons"));
     let addons_libs_dir =
         find_case_insensitive_dir(&addons_dir, "libs").unwrap_or_else(|| addons_dir.join("libs"));
-    let update_lua_addons = if !addons_libs_dir.is_dir() {
-        true
-    } else if lua_commit_sha.is_empty() {
-        false
-    } else if let Some(ref st) = stamp
-        && !st.lua_commit_sha.is_empty()
-    {
-        st.lua_commit_sha != lua_commit_sha
+    // A recent directory timestamp can come from copying an old installation. Check
+    // untracked installs once against actual stock content before stamping the branch.
+    let update_lua_addons = !addons_libs_dir.is_dir()
+        || (!lua_commit_sha.is_empty()
+            && stamp.as_ref().is_none_or(|st| st.lua_commit_sha != lua_commit_sha));
+
+    let library_note = if update_lua_addons {
+        None
     } else {
-        // First-run check without stamp: if Windower already updated `addons/libs` after the
-        // remote `live` commit date (or `updates/addons.json` matches tree), treat as current.
-        let addons_json_path = find_case_insensitive_file(&updates_dir, "addons.json")
-            .unwrap_or_else(|| updates_dir.join("addons.json"));
-        let local_addons_tree = fs::read_to_string(&addons_json_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|v| v.get("sha").and_then(|s| s.as_str()).map(str::to_string));
-        if local_addons_tree.as_deref() == Some(lua_tree_sha.as_str()) && !lua_tree_sha.is_empty() {
-            false
-        } else if let Some(commit_ts) = parse_iso_date_to_epoch(&lua_commit_date) {
-            let libs_mtime = fs::metadata(&addons_libs_dir)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            libs_mtime < commit_ts
-        } else {
-            false
+        match crate::util::addons::windower_library_issue(&addons_libs_dir) {
+            Ok(None) => None,
+            Ok(Some(LibraryIssue::Legacy(key))) => Some(format!(
+                "addons/libs/{key} matches the older Windower live branch. Kept it unchanged. Review it if you did not pin this version."
+            )),
+            Ok(Some(LibraryIssue::Missing(key))) => Some(format!(
+                "Missing addons/libs/{}. Install an addon to restore missing stock libraries.",
+                key.replace(char::is_control, "?")
+            )),
+            Err(_) => Some("Could not verify addons/libs. Check the folder and its metadata.".into()),
         }
     };
 
@@ -202,6 +189,7 @@ pub fn check_windower_updates(windower_dir: &Path) -> Result<WindowerUpdatePlan,
         res_last_modified,
         res_items_size,
         update_lua_addons,
+        library_note,
         lua_commit_sha,
         lua_tree_sha,
         raw_manifest_xml,
@@ -223,14 +211,24 @@ pub fn check_windower_updates(windower_dir: &Path) -> Result<WindowerUpdatePlan,
 
 /// Apply all pending Windower 4 updates natively (core PE binaries, plugins, parallel `res/*.lua`,
 /// and non-destructive `addons/libs` + installed addons preserving `data/` and `settings.xml`).
-pub fn apply_windower_updates<F>(
+pub fn apply_windower_updates(
     plan: &WindowerUpdatePlan,
     cancel: Arc<AtomicBool>,
-    mut on_progress: F,
-) -> Result<String, String>
-where
-    F: FnMut(u8, String),
-{
+    on_progress: impl FnMut(u8, String),
+) -> Result<String, String> {
+    apply_windower_updates_report(plan, cancel, on_progress).map(|report| report.summary)
+}
+
+pub(crate) struct WindowerUpdateReport {
+    pub summary: String,
+    pub review_addons: bool,
+}
+
+pub(crate) fn apply_windower_updates_report(
+    plan: &WindowerUpdatePlan,
+    cancel: Arc<AtomicBool>,
+    mut on_progress: impl FnMut(u8, String),
+) -> Result<WindowerUpdateReport, String> {
     let root = &plan.windower_dir;
     fs::create_dir_all(root).map_err(|e| format!("Create Windower dir failed: {e}"))?;
     let mut updated_notes: Vec<String> = Vec::new();
@@ -370,52 +368,23 @@ where
         on_progress(75, "Windower resources updated".into());
     }
 
-    // 5. Lua addons & libs (`addons/libs/*` + installed official addons, preserving `data/` & `settings.xml`)
+    let mut retry_lua = false;
+    let mut protected_addons = None;
+    let mut review_addons = plan.library_note.is_some();
+    if let Some(note) = &plan.library_note {
+        updated_notes.push(note.clone());
+    }
     if plan.update_lua_addons {
-        if cancel.load(Ordering::Acquire) {
-            return Err("Cancelled".into());
-        }
-        on_progress(80, "Downloading Windower Lua addons & libs…".into());
-        // Keep `.zip` suffix so Windows PowerShell `Expand-Archive` fallback accepts the archive.
-        let staging_zip = root.join(".crystal-windower-lua.part.zip");
-        let staging_dir = root.join(".crystal-windower-lua-staging");
-        let _ = fs::remove_file(&staging_zip);
-        let _ = fs::remove_file(root.join(".crystal-windower-lua.zip.part"));
-        let _ = fs::remove_dir_all(&staging_dir);
-
-        if let Err(err) =
-            download_file_resumable(WINDOWER_LUA_ARCHIVE_URL, &staging_zip, None, &cancel, |_, _| {})
-        {
-            let _ = fs::remove_file(&staging_zip);
-            if matches!(err, crate::installer::InstallerError::Cancelled)
-                || cancel.load(Ordering::Acquire)
-            {
-                return Err("Cancelled".into());
-            }
-            return Err(format!("Failed to download Windower Lua archive: {err}"));
-        }
-
-        on_progress(90, "Updating Windower addons & libs (preserving user data/)…".into());
-        fs::create_dir_all(&staging_dir).map_err(|e| format!("Create staging dir failed: {e}"))?;
-        if let Err(err) = extract_zip_archive(&staging_zip, &staging_dir) {
-            let _ = fs::remove_file(&staging_zip);
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(format!("Failed to extract Windower Lua archive: {err}"));
-        }
-
-        let addons_dst =
-            find_case_insensitive_dir(root, "addons").unwrap_or_else(|| root.join("addons"));
-        let merge_res = find_lua_archive_addons_dir(&staging_dir)
-            .ok_or_else(|| "Downloaded Windower Lua archive is missing addons/ folder".to_string())
-            .and_then(|src_addons| {
-                merge_windower_addons_preserving_user_data(&src_addons, &addons_dst)
-                    .map_err(|e| format!("Failed to merge Windower addons: {e}"))
-            });
-
-        let _ = fs::remove_file(&staging_zip);
-        let _ = fs::remove_dir_all(&staging_dir);
-        let synced = merge_res?;
-        updated_notes.push(format!("libs + {synced} addon(s)"));
+        on_progress(80, "Checking Windower Lua addons and libraries against stable…".into());
+        let result = apply_windower_lua(root, &plan.lua_commit_sha, None, &cancel)?;
+        retry_lua = result.retry_legacy;
+        review_addons = retry_lua || result.libs_incomplete.is_some() || result.preserved_path("libs").is_some();
+        updated_notes.push(result.summary());
+        protected_addons = Some(result.preserved.iter()
+            .filter_map(|path| path.split('/').next())
+            .filter(|name| !name.eq_ignore_ascii_case("libs"))
+            .map(str::to_ascii_lowercase)
+            .collect());
     }
 
     // Persist manifests & Crystal state stamp atomically, preserving prior valid Lua/resource
@@ -427,15 +396,26 @@ where
         .unwrap_or_else(|| updates_dir.join("manifest.xml"));
     let _ = write_private_atomic(&manifest_dst, plan.raw_manifest_xml.as_bytes());
     let prev = read_windower_stamp(root).unwrap_or_default();
-    let _ = write_windower_stamp(root, &WindowerStamp::merged_from_plan(prev, plan));
+    // A failed comparison must not erase evidence of a beta 5/6 rollback.
+    let rollback_revision = (retry_lua && prev.lua_commit_sha == LEGACY_LUA_COMMIT)
+        .then(|| (prev.lua_commit_sha.clone(), prev.lua_tree_sha.clone()));
+    let mut stamp = WindowerStamp::merged_from_plan(prev, plan);
+    if let Some(names) = protected_addons {
+        stamp.protected_addons = names;
+    }
+    if retry_lua {
+        // The stable archive was applied only where independent ownership checks passed.
+        (stamp.lua_commit_sha, stamp.lua_tree_sha) = rollback_revision.unwrap_or_default();
+    }
+    let _ = write_windower_stamp(root, &stamp);
 
     let summary = if updated_notes.is_empty() {
         "Windower 4 is already up to date".into()
     } else {
-        format!("Updated Windower 4: {}", updated_notes.join(", "))
+        format!("Windower 4 update: {}", updated_notes.join(", "))
     };
     on_progress(100, summary.clone());
-    Ok(summary)
+    Ok(WindowerUpdateReport { summary, review_addons })
 }
 
 pub(crate) fn download_pe_atomic(url: &str, dst: &Path, cancel: &Arc<AtomicBool>) -> Result<(), String> {
@@ -470,87 +450,526 @@ pub(crate) fn download_pe_atomic(url: &str, dst: &Path, cancel: &Arc<AtomicBool>
     })
 }
 
-pub(crate) fn find_lua_archive_addons_dir(staging_dir: &Path) -> Option<PathBuf> {
-    if staging_dir.join("addons").is_dir() {
-        return Some(staging_dir.join("addons"));
+// Final live revision distributed by beta 6. Fetch only when an untracked addon differs
+// from stable. Never use an installed stamp or the working copy itself as proof of stock.
+const LEGACY_LUA_COMMIT: &str = "5a35aeffa01aa47ea2a7898a7015fccb586728a0";
+
+fn download_lua_archive(stage: &Path, commit: &str, cancel: &AtomicBool) -> Result<PathBuf, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("Cancelled".into());
     }
-    for entry in fs::read_dir(staging_dir).ok()?.flatten() {
-        let p = entry.path().join("addons");
-        if p.is_dir() {
-            return Some(p);
+    let (url, revision) = if commit.is_empty() {
+        (WINDOWER_LUA_ARCHIVE_URL.to_string(), "stable")
+    } else if commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        (format!("https://github.com/Windower/Lua/archive/{commit}.zip"), commit)
+    } else {
+        return Err("Invalid Windower Lua commit.".into());
+    };
+    let zip = stage.join(format!("{revision}.zip"));
+    download_file_resumable(&url, &zip, None, cancel, |_, _| {}).map_err(|e| {
+        if cancel.load(Ordering::Acquire) {
+            "Cancelled".to_owned()
+        } else {
+            format!("Download Windower Lua archive failed: {e}")
         }
+    })?;
+    let unpacked = stage.join(revision);
+    fs::create_dir(&unpacked).map_err(|e| format!("Create Windower staging folder failed: {e}"))?;
+    extract_zip_archive(&zip, &unpacked)
+        .map_err(|e| format!("Extract Windower Lua archive failed: {e}"))?;
+    let addons = unpacked.join(format!("Lua-{revision}")).join("addons");
+    if !is_real_dir(&addons.join("libs")) {
+        return Err("Unexpected Windower Lua archive revision or missing addons/libs.".into());
     }
-    None
+    Ok(addons)
 }
 
-/// Update `addons/libs/*` and ONLY already-installed official Windower addons, strictly skipping
-/// user `data/` directories, `settings.xml` files, and custom third-party addons (such as `xiris`).
+pub(crate) fn apply_windower_lua(
+    root: &Path,
+    commit: &str,
+    requested: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<LuaReport, String> {
+    if !is_real_dir(root) {
+        return Err("Windower 4 folder was not found.".into());
+    }
+    let stage = ScratchDir::new_in(root, ".crystal-windower-lua")
+        .map_err(|e| format!("Create Windower staging folder failed: {e}"))?;
+    let src = download_lua_archive(stage.path(), commit, cancel)?;
+    let dst = join_case_insensitive(root, "addons".as_ref());
+    let report = merge_lua(&src, &dst, requested, cancel, || {
+        download_lua_archive(stage.path(), LEGACY_LUA_COMMIT, cancel)
+            .map(Some).map_err(io::Error::other)
+    }).map_err(|err| {
+        if cancel.load(Ordering::Acquire) {
+            "Cancelled".to_owned()
+        } else {
+            format!("Windower Lua update failed: {err}")
+        }
+    })?;
+    if let Some(name) = requested
+        && let Some(path) = report.preserved_path(name)
+    {
+        return Err(format!("Kept local addon '{name}' unchanged. Review addons/{path} before updating."));
+    }
+    Ok(report)
+}
+
+#[derive(Default)]
+pub(crate) struct LuaReport {
+    updated: usize,
+    libs_updated: bool,
+    libs_incomplete: Option<String>,
+    retry_legacy: bool,
+    preserved: Vec<String>,
+}
+
+impl LuaReport {
+    pub(crate) fn preserved_path(&self, name: &str) -> Option<&str> {
+        self.preserved.iter().map(String::as_str)
+            .find(|path| path.split('/').next().is_some_and(|dir| dir.eq_ignore_ascii_case(name)))
+    }
+
+    fn summary(&self) -> String {
+        let mut note = format!("{} Lua addon(s) updated", self.updated);
+        if self.libs_updated {
+            note.push_str(", libraries updated");
+        }
+        if !self.preserved.is_empty() {
+            note.push_str(&format!(", kept local files in {}", self.preserved.join(", ")));
+        }
+        if let Some(path) = &self.libs_incomplete {
+            note.push_str(&format!(". Some shared libraries may be missing. Review addons/{path} before loading addons"));
+        }
+        if self.retry_legacy {
+            note.push_str(". Could not verify the older archive. Crystal will retry on the next check.");
+        }
+        note
+    }
+}
+
+/// Update shared libraries and already-installed official addons. Untracked files must
+/// match the incoming stock archive before Crystal takes ownership on subsequent updates.
 pub fn merge_windower_addons_preserving_user_data(
     src_addons: &Path,
     dst_addons: &Path,
 ) -> io::Result<usize> {
-    fs::create_dir_all(dst_addons)?;
+    Ok(merge_lua(src_addons, dst_addons, None, &AtomicBool::new(false), || Ok(None))?.updated)
+}
 
-    // Always keep `addons/libs/` up to date.
-    if let Some(src_libs) = find_case_insensitive_dir(src_addons, "libs") {
-        let dst_libs = find_case_insensitive_dir(dst_addons, "libs")
-            .unwrap_or_else(|| dst_addons.join("libs"));
-        copy_tree_preserving_user_data(&src_libs, &dst_libs)?;
+fn merge_lua(
+    src: &Path,
+    dst: &Path,
+    requested: Option<&str>,
+    cancel: &AtomicBool,
+    mut legacy: impl FnMut() -> io::Result<Option<PathBuf>>,
+) -> io::Result<LuaReport> {
+    reject_if_symlink(src)?;
+    reject_if_symlink(dst)?;
+    fs::create_dir_all(dst)?;
+
+    let mut report = LuaReport::default();
+    // Wine can expose two folders with the same case-insensitive name. Never choose
+    // one arbitrarily, and never follow links when checking whether an addon is present.
+    let mut installed = BTreeMap::new();
+    for entry in fs::read_dir(dst)? {
+        let entry = entry?;
+        let key = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let dir = entry.file_type()?.is_dir().then(|| entry.path());
+        installed.entry(key).and_modify(|slot| *slot = None).or_insert(dir);
     }
-
-    // Collect case-insensitive set of existing installed addon folders.
-    let mut installed: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for entry in fs::read_dir(dst_addons)?.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            let low = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if low != "libs" {
-                installed.insert(low, p);
+    let mut candidates = BTreeMap::new();
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let key = name.to_ascii_lowercase();
+        let libs = key == "libs";
+        if !libs && requested.is_some_and(|selected| !selected.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        if candidates.insert((libs, key), (name, entry.path())).is_some() {
+            return Err(io::Error::other("Ambiguous Windower addon names in archive"));
+        }
+    }
+    if let Some(name) = requested {
+        let Some((_, source)) = candidates.get(&(false, name.to_ascii_lowercase())) else {
+            return Err(io::Error::other(format!(
+                "Addon '{name}' was not found in the stable archive."
+            )));
+        };
+        if find_case_insensitive_file(source, &format!("{name}.lua")).is_none() {
+            return Err(io::Error::other(format!(
+                "Addon '{name}' is missing its entry script in the stable archive."
+            )));
+        }
+    }
+    let previous = std::cell::OnceCell::new();
+    // Only a full update after a beta 5/6 write may reconsider tracked files.
+    // The stamp permits a comparison, never a replacement by itself.
+    let rollback = requested.is_none() && dst.parent().and_then(read_windower_stamp)
+        .is_some_and(|stamp| stamp.lua_commit_sha == LEGACY_LUA_COMMIT);
+    // Process the requested addon first so a protected direct install has no side effects.
+    for ((libs, key), (name, source)) in candidates {
+        if cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+        }
+        let dest = match installed.remove(&key) {
+            Some(Some(dir)) => dir,
+            Some(None) => {
+                if libs {
+                    report.libs_incomplete = Some(name.clone());
+                }
+                report.preserved.push(name);
+                if requested.is_some() && !libs {
+                    break;
+                }
+                continue;
+            }
+            None if !libs && requested.is_none() => continue,
+            None => dst.join(&name),
+        };
+        if !libs && requested.is_none() {
+            // Uninstall leaves a data-only directory behind. Never resurrect the addon.
+            let main = join_case_insensitive(&dest, format!("{name}.lua").as_ref());
+            if fs::symlink_metadata(main).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                continue;
             }
         }
-    }
-
-    let mut synced = 0usize;
-    for entry in fs::read_dir(src_addons)?.flatten() {
-        let src_dir = entry.path();
-        if !src_dir.is_dir() {
-            continue;
-        }
-        let low = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if low == "libs" {
-            continue;
-        }
-        if let Some(dst_dir) = installed.get(&low) {
-            copy_tree_preserving_user_data(&src_dir, dst_dir)?;
-            synced += 1;
-        }
-    }
-    Ok(synced)
-}
-
-pub(crate) fn copy_tree_preserving_user_data(src: &Path, dst: &Path) -> io::Result<()> {
-    let opts = TreeCopyOpts {
-        case_insensitive_dest: true,
-        atomic_files: true,
-        reject_src_symlinks: false,
-        reject_dst_symlinks: true,
-        ..Default::default()
-    };
-    if fs::symlink_metadata(src)?.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Refusing symlink inside archive",
-        ));
-    }
-    copy_tree_with(src, dst, &opts, |rel, dst_path, is_dir| {
-        let leaf = rel.last().map(String::as_str).unwrap_or("");
-        if ((is_dir && leaf == "data") || (!is_dir && leaf == "settings.xml"))
-            && fs::symlink_metadata(dst_path).is_ok()
-        {
-            TreeCopyAction::Skip
+        let scope = format!("windower:{key}");
+        let tracked = marker_present(&dest);
+        let verified = if rollback && tracked {
+            // On failure, keep unverified files, defer the comparison and allow Play.
+            let prior = previous.get_or_init(&mut legacy);
+            report.retry_legacy = prior.is_err();
+            if cancel.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+            }
+            prior.as_ref().ok().and_then(Option::as_ref)
+                .and_then(|root| find_case_insensitive_dir(root, &name))
         } else {
-            TreeCopyAction::Copy
+            None
+        };
+        let mut result = if libs && tracked {
+            merge_windower_libraries(&source, &dest, verified.as_deref(), requested.is_some())
+        } else {
+            protected_merge(&source, &dest, &scope, verified.as_deref().map(Previous::Directory), |_| true)
+        };
+        if !tracked && result.as_ref().is_ok_and(|r| r.preserved.is_some()) && !marker_present(&dest) {
+            let prior = previous.get_or_init(&mut legacy);
+            if cancel.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+            }
+            let old = prior.as_ref().ok().and_then(Option::as_ref)
+                .and_then(|root| find_case_insensitive_dir(root, &name));
+            if libs && (old.is_some() || requested.is_some()) {
+                result = merge_windower_libraries(&source, &dest, old.as_deref(), requested.is_some());
+            } else if let Some(old) = old {
+                result = protected_merge(&source, &dest, &scope, Some(Previous::Directory(&old)), |_| true);
+            }
+            report.retry_legacy = prior.is_err();
         }
-    })
+        // Report only the relative path, never a player's full install location.
+        let relative = |path: &Path| path.strip_prefix(dst)
+            .map(|rel| rel.to_string_lossy().replace('\\', "/").replace(char::is_control, "?"))
+            .unwrap_or_else(|_| name.clone());
+        match result {
+            Ok(r) => {
+                if libs {
+                    report.libs_updated = r.copied > 0;
+                    report.libs_incomplete = r.incomplete.as_deref().map(relative);
+                } else {
+                    report.updated += usize::from(r.copied > 0);
+                }
+                let Some(path) = r.preserved else { continue };
+                report.preserved.push(relative(&path));
+            }
+            Err(e) if e.kind() != io::ErrorKind::InvalidData => return Err(e),
+            Err(_) => {
+                if libs {
+                    report.libs_incomplete = Some(name.clone());
+                }
+                report.preserved.push(name);
+            }
+        }
+        if requested.is_some() && !libs {
+            break;
+        }
+    }
+    if let (Some(name), Some(path)) = (requested, &report.libs_incomplete) {
+        return Err(io::Error::other(format!(
+            "Shared libraries for '{name}' may be missing. Review addons/{path} before enabling. Autoload was left unchanged."
+        )));
+    }
+    Ok(report)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::TestDir;
+
+    fn put(dir: &Path, name: &str, contents: &str) {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn migration_checks_stock_bytes_and_leaves_edited_and_uninstalled_addons_alone() {
+        let tmp = TestDir::new("windower-migrate");
+        let (old, src, dst) = (tmp.join("live"), tmp.join("stable"), tmp.join("addons"));
+        for path in ["GearSwap/GearSwap.lua", "GearSwap/helper.lua", "cancel/cancel.lua", "libs/packets.lua"] {
+            put(&old, path, "old");
+            put(&src, path, "stable");
+            put(&dst, path, "old");
+        }
+        put(&src, "GearSwap/new.lua", "new");
+        put(&dst, "GearSwap/helper.lua", "edited");
+        put(&dst, "libs/packets.lua", "my library");
+        put(&src, "widescan/widescan.lua", "new addon");
+        put(&dst, "widescan/data/PLD.lua", "player data");
+        put(&dst, "ThirdParty/ThirdParty.lua", "custom");
+        let cancel = AtomicBool::new(false);
+        let report = merge_lua(&src, &dst, None, &cancel, || Ok(Some(old.clone()))).unwrap();
+        assert_eq!(report.updated, 1);
+        assert!(!report.libs_updated);
+        assert_eq!(report.preserved_path("libs"), Some("libs/packets.lua"));
+        assert_eq!(report.preserved, ["GearSwap/helper.lua", "libs/packets.lua"]);
+        assert!(report.summary().contains("kept local files in GearSwap/helper.lua, libs/packets.lua"));
+        assert_eq!(fs::read(dst.join("cancel/cancel.lua")).unwrap(), b"stable");
+        assert_eq!(fs::read(dst.join("GearSwap/GearSwap.lua")).unwrap(), b"old");
+        assert_eq!(fs::read(dst.join("GearSwap/helper.lua")).unwrap(), b"edited");
+        assert!(!dst.join("GearSwap/new.lua").exists());
+        assert!(!dst.join("widescan/widescan.lua").exists());
+        assert_eq!(fs::read(dst.join("libs/packets.lua")).unwrap(), b"my library");
+        assert_eq!(fs::read(dst.join("ThirdParty/ThirdParty.lua")).unwrap(), b"custom");
+    }
+
+    #[test]
+    fn unavailable_old_archive_keeps_unknown_files_and_still_updates_tracked_stock() {
+        let tmp = TestDir::new("windower-archive-unavailable");
+        let (src, dst) = (tmp.join("stable"), tmp.join("addons"));
+        put(&src, "libs/packets.lua", "old");
+        merge_windower_addons_preserving_user_data(&src, &dst).unwrap();
+        put(&src, "libs/packets.lua", "new");
+        for addon in ["one", "two"] {
+            let script = format!("{addon}/{addon}.lua");
+            put(&dst, &script, "unknown");
+            put(&src, &script, "new");
+        }
+        let mut calls = 0;
+        let report = merge_lua(&src, &dst, None, &AtomicBool::new(false), || {
+            calls += 1;
+            Err(io::Error::other("unavailable"))
+        }).unwrap();
+        assert_eq!(calls, 1);
+        assert!(report.retry_legacy);
+        assert_eq!(report.preserved, ["one/one.lua", "two/two.lua"]);
+        assert_eq!(fs::read(dst.join("one/one.lua")).unwrap(), b"unknown");
+        assert_eq!(fs::read(dst.join("libs/packets.lua")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn direct_install_requires_the_entry_script_before_copying_helpers() {
+        let tmp = TestDir::new("windower-direct-incomplete");
+        let (src, dst) = (tmp.join("source"), tmp.join("installed"));
+        put(&src, "Sample/metadata.lua", "helper");
+        put(&src, "libs/shared.lua", "shared");
+        put(&dst, "Sample/data/user.xml", "player data");
+        let install = || {
+            merge_lua(&src, &dst, Some("sample"), &AtomicBool::new(false), || {
+                Ok(None)
+            })
+        };
+        assert!(install().is_err());
+        assert!(!dst.join("Sample/metadata.lua").exists());
+        assert!(!dst.join("libs").exists());
+        put(&src, "Sample/SAMPLE.LUA", "entry");
+        assert_eq!(install().unwrap().updated, 1);
+        assert_eq!(
+            fs::read(dst.join("Sample/data/user.xml")).unwrap(),
+            b"player data"
+        );
+    }
+
+    #[test]
+    fn direct_install_skips_edited_target_before_touching_shared_libraries() {
+        let tmp = TestDir::new("windower-direct");
+        let (src, dst) = (tmp.join("src"), tmp.join("addons"));
+        put(&src, "Cancel/Cancel.lua", "stock");
+        put(&src, "libs/packets.lua", "stock");
+        put(&dst, "cancel/CANCEL.LUA", "custom");
+        let cancel = AtomicBool::new(false);
+        let install = || merge_lua(&src, &dst, Some("CANCEL"), &cancel, || Ok(None)).unwrap();
+        assert_eq!(install().preserved, ["cancel/CANCEL.LUA"]);
+        assert!(!dst.join("libs").exists());
+        assert_eq!(fs::read(dst.join("cancel/CANCEL.LUA")).unwrap(), b"custom");
+        fs::remove_file(dst.join("cancel/CANCEL.LUA")).unwrap();
+        put(&dst, "libs/packets.lua", "my library");
+        let report = install();
+        assert_eq!(report.updated, 1);
+        assert_eq!(report.preserved_path("libs"), Some("libs/packets.lua"));
+        assert_eq!(fs::read(dst.join("cancel/Cancel.lua")).unwrap(), b"stock");
+        assert_eq!(fs::read(dst.join("libs/packets.lua")).unwrap(), b"my library");
+    }
+
+    #[test]
+    fn beta_six_rollback_requires_a_live_stamp_and_verified_stock() {
+        let tmp = TestDir::new("windower-rollback");
+        let (old, src, root) = (tmp.join("live"), tmp.join("stable"), tmp.join("windower"));
+        let dst = root.join("addons");
+        let cancel = AtomicBool::new(false);
+        let files = [
+            "cancel/cancel.lua", "GearSwap/GearSwap.lua", "GearSwap/helper.lua",
+            "Trial/Trial.lua", "Trial/removed.lua", "libs/resources.lua",
+            "libs/packets/fields.lua", "libs/texts.lua",
+        ];
+        for file in files {
+            put(&old, file, "live");
+            put(&src, file, "stable");
+            put(&dst, file, "stable");
+        }
+        let no_lookup = || panic!("unexpected live archive lookup");
+        merge_lua(&src, &dst, None, &cancel, no_lookup).unwrap();
+        for file in files {
+            put(&dst, file, "live");
+        }
+        put(&dst, "GearSwap/helper.lua", "edited");
+        put(&dst, "libs/packets/fields.lua", "edited");
+        put(&dst, "libs/local.lua", "mine");
+        put(&dst, "Custom/Custom.lua", "mine");
+        fs::remove_file(dst.join("libs/texts.lua")).unwrap();
+        fs::remove_file(dst.join("Trial/removed.lua")).unwrap();
+
+        // A matching old file without a downgrade stamp can be a deliberate pin.
+        let report = merge_lua(&src, &dst, None, &cancel, no_lookup).unwrap();
+        assert_eq!(report.updated, 0);
+        assert!(!report.libs_updated);
+        assert_eq!(fs::read(dst.join("libs/resources.lua")).unwrap(), b"live");
+        write_windower_stamp(&root, &WindowerStamp {
+            lua_commit_sha: LEGACY_LUA_COMMIT.into(),
+            ..Default::default()
+        }).unwrap();
+        let direct = merge_lua(&src, &dst, Some("cancel"), &cancel, no_lookup).unwrap();
+        assert!(direct.preserved_path("cancel").is_some());
+        let offline = merge_lua(&src, &dst, None, &cancel, || Err(io::Error::other("offline"))).unwrap();
+        assert!(offline.retry_legacy && !offline.libs_updated && offline.updated == 0);
+        assert_eq!(fs::read(dst.join("cancel/cancel.lua")).unwrap(), b"live");
+        assert_eq!(read_windower_stamp(&root).unwrap().lua_commit_sha, LEGACY_LUA_COMMIT);
+
+        let mut calls = 0;
+        let report = merge_lua(&src, &dst, None, &cancel, || {
+            calls += 1;
+            Ok(Some(old.clone()))
+        }).unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(report.updated, 1);
+        assert!(report.libs_updated);
+        assert_eq!(report.libs_incomplete.as_deref(), Some("libs/texts.lua"));
+        for (file, expected) in [
+            ("cancel/cancel.lua", "stable"), ("libs/resources.lua", "stable"),
+            ("GearSwap/GearSwap.lua", "live"), ("GearSwap/helper.lua", "edited"),
+            ("Trial/Trial.lua", "live"), ("libs/packets/fields.lua", "edited"),
+            ("libs/local.lua", "mine"), ("Custom/Custom.lua", "mine"),
+        ] {
+            assert_eq!(fs::read_to_string(dst.join(file)).unwrap(), expected, "{file}");
+        }
+        assert!(!dst.join("Trial/removed.lua").exists());
+        assert!(!dst.join("libs/texts.lua").exists());
+    }
+
+    #[test]
+    fn shared_stock_migrates_beside_edits_and_only_explicit_installs_repair_deletions() {
+        let tmp = TestDir::new("windower-shared");
+        let (old, src, dst) = (tmp.join("live"), tmp.join("stable"), tmp.join("addons"));
+        let cancel = AtomicBool::new(false);
+        for name in ["libs/resources.lua", "libs/packets/fields.lua", "libs/texts.lua"] {
+            put(&old, name, "live");
+            put(&src, name, "stable");
+        }
+        put(&src, "libs/new.lua", "new library");
+        put(&src, "Trial/Trial.lua", "require('resources')");
+        put(&dst, "Libs/private.lua", "mine");
+        put(&dst, "Libs/packets/FIELDS.lua", "edited");
+        put(&dst, "Libs/texts.lua", "live");
+        let sync = || merge_lua(&src, &dst, None, &cancel, || Ok(Some(old.clone()))).unwrap();
+        let report = sync();
+        assert!(report.libs_updated);
+        assert_eq!(report.preserved_path("libs"), Some("Libs/packets/FIELDS.lua"));
+        let missing = || crate::util::addons::windower_library_issue(&dst.join("Libs")).unwrap();
+        assert_eq!(missing(), Some(LibraryIssue::Missing("resources.lua".into())));
+        assert_eq!(report.libs_incomplete.as_deref(), Some("Libs/resources.lua"));
+        assert!(report.summary().contains("Review addons/Libs/resources.lua"));
+        assert_eq!(fs::read(dst.join("Libs/texts.lua")).unwrap(), b"stable");
+        assert_eq!(fs::read(dst.join("Libs/new.lua")).unwrap(), b"new library");
+        assert!(!dst.join("Libs/resources.lua").exists());
+
+        let install = || merge_lua(&src, &dst, Some("Trial"), &cancel, || panic!("already tracked")).unwrap();
+        let report = install();
+        assert!(report.libs_updated && report.libs_incomplete.is_none());
+        assert_eq!(missing(), None);
+        assert_eq!(fs::read(dst.join("Libs/resources.lua")).unwrap(), b"stable");
+        fs::remove_file(dst.join("Libs/resources.lua")).unwrap();
+        fs::remove_file(src.join("libs/resources.lua")).unwrap();
+        put(&src, "libs/texts.lua", "next");
+        put(&src, "libs/packets/fields.lua", "new stock");
+        assert!(sync().libs_incomplete.is_none());
+        assert_eq!(missing(), None, "retired libraries are no longer required");
+        put(&src, "libs/resources.lua", "reintroduced");
+        assert!(sync().libs_incomplete.is_some());
+        assert_eq!(missing(), Some(LibraryIssue::Missing("resources.lua".into())));
+        assert!(!dst.join("Libs/resources.lua").exists());
+        assert_eq!(fs::read(dst.join("Libs/texts.lua")).unwrap(), b"next");
+        assert!(install().libs_updated);
+        assert_eq!(fs::read(dst.join("Libs/resources.lua")).unwrap(), b"reintroduced");
+        assert_eq!(fs::read(dst.join("Libs/packets/FIELDS.lua")).unwrap(), b"edited");
+        assert_eq!(fs::read(dst.join("Libs/private.lua")).unwrap(), b"mine");
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn explicit_install_supplies_missing_libs_and_reports_blocked_dependencies() {
+        let tmp = TestDir::new("windower-shared-install");
+        let (src, dst) = (tmp.join("stable"), tmp.join("addons"));
+        put(&src, "Trial/Trial.lua", "require('resources')");
+        put(&src, "libs/resources.lua", "stock");
+        put(&dst, "libs/private.lua", "custom");
+        let cancel = AtomicBool::new(false);
+        let install = || merge_lua(&src, &dst, Some("Trial"), &cancel, || Err(io::Error::other("offline")));
+        let report = install().unwrap();
+        assert!(report.libs_updated && report.retry_legacy);
+        assert_eq!(fs::read(dst.join("libs/resources.lua")).unwrap(), b"stock");
+        assert!(!marker_present(&dst.join("libs")));
+        put(&src, "libs/packets/fields.lua", "dependency");
+        put(&dst, "libs/packets", "local file");
+        let err = install().err().unwrap().to_string();
+        assert!(err.contains("Review addons/libs/packets") && err.contains("Autoload was left unchanged"));
+        assert_eq!(fs::read(dst.join("libs/packets")).unwrap(), b"local file");
+        assert_eq!(fs::read(dst.join("libs/private.lua")).unwrap(), b"custom");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ambiguous_and_linked_addons_do_not_block_independent_stock_updates() {
+        let tmp = TestDir::new("windower-conflict");
+        let (src, dst) = (tmp.join("src"), tmp.join("addons"));
+        for name in ["Addon/Addon.lua", "Other/Other.lua", "Linked/Linked.lua", "libs/main.lua"] {
+            put(&src, name, "stock");
+        }
+        put(&dst, "Addon/Addon.lua", "copy 1");
+        put(&dst, "ADDON/Addon.lua", "copy 2");
+        put(&dst, "Other/Other.lua", "stock");
+        put(&dst, "Other/data/player.lua", "user");
+        put(&dst, "Other/Data/player.lua", "user");
+        std::os::unix::fs::symlink(tmp.join("outside"), dst.join("Linked")).unwrap();
+        let report = merge_lua(&src, &dst, None, &AtomicBool::new(false), || Ok(None)).unwrap();
+        assert_eq!(report.preserved, ["Addon", "Linked", "Other"]);
+        assert!(report.libs_updated);
+        assert_eq!(fs::read(dst.join("Addon/Addon.lua")).unwrap(), b"copy 1");
+        assert_eq!(fs::read(dst.join("ADDON/Addon.lua")).unwrap(), b"copy 2");
+        assert!(!tmp.join("outside").exists());
+    }
+}

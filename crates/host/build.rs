@@ -1,16 +1,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-fn parse_version_quad(ver: &str) -> (u16, u16, u16, u16) {
-    let core = ver.split(['-', '+']).next().unwrap_or("1.3.0");
-    let mut nums = core.split('.').map(|s| s.parse::<u16>().unwrap_or(0));
-    (
-        nums.next().unwrap_or(1),
-        nums.next().unwrap_or(3),
-        nums.next().unwrap_or(0),
-        nums.next().unwrap_or(0),
-    )
-}
+#[path = "../ipc/src/build_info.rs"]
+mod build_info;
 
 fn build_manifest_xml(ver_quad_dot: &str, arch: &str) -> String {
     format!(
@@ -45,6 +37,7 @@ fn build_manifest_xml(ver_quad_dot: &str, arch: &str) -> String {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=../ipc/src/build_info.rs");
     println!("cargo:rerun-if-changed=build.rs");
 
     let target = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -79,8 +72,9 @@ fn main() {
         return;
     }
 
-    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.3.0".into());
-    let (v1, v2, v3, v4) = parse_version_quad(&pkg_ver);
+    let pkg_ver = build_info::label();
+    let (v1, v2, v3, v4) = build_info::file_version();
+    let flags = if v4 == 0 { 0 } else { 2 }; // VS_FF_PRERELEASE
     let ver_quad_dot = format!("{v1}.{v2}.{v3}.{v4}");
     let manifest_arch = match target.as_str() {
         "x86" => "x86",
@@ -109,7 +103,7 @@ fn main() {
 FILEVERSION {v1},{v2},{v3},{v4}\n\
 PRODUCTVERSION {v1},{v2},{v3},{v4}\n\
 FILEFLAGSMASK 0x3fL\n\
-FILEFLAGS 0x0L\n\
+FILEFLAGS {flags}L\n\
 FILEOS 0x40004L\n\
 FILETYPE 0x1L\n\
 FILESUBTYPE 0x0L\n\

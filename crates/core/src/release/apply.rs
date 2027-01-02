@@ -159,6 +159,46 @@ pub fn start_apply_update(
     expected_sha256: &[u8; 32],
     updates_dir: &Path,
 ) -> Result<(), String> {
+    prepare_apply_update(archive, expected_sha256, updates_dir)?.restart()
+}
+
+/// The signed helper has staged the package. This is not yet a decision to quit.
+/// Reuse its unique ready marker. A crash, declined restart or late reply must
+/// never turn an unrelated future exit into an update.
+#[derive(Debug)]
+pub(crate) struct UpdateReady {
+    pub(crate) ready_path: PathBuf,
+    pub(crate) expected_pid: String,
+}
+
+impl UpdateReady {
+    pub(crate) fn defer(self) {
+        if let Some(cancel) = cancel_marker_for_ready(&self.ready_path) {
+            let _ = write_elevated_marker_safe(&cancel, b"deferred");
+        }
+    }
+
+    pub(crate) fn restart(self) -> Result<(), String> {
+        let stale = || "Launcher update handoff expired. Try again.".to_owned();
+        let cancel = cancel_marker_for_ready(&self.ready_path).ok_or_else(stale)?;
+        if cancel.try_exists().map_err(|_| stale())?
+            || fs::read_to_string(&self.ready_path).ok().as_ref() != Some(&self.expected_pid)
+        {
+            return Err(stale());
+        }
+        write_elevated_marker_safe(
+            &self.ready_path,
+            format!("{}:restart", self.expected_pid).as_bytes(),
+        )
+        .map_err(|_| stale())
+    }
+}
+
+pub(crate) fn prepare_apply_update(
+    archive: &Path,
+    expected_sha256: &[u8; 32],
+    updates_dir: &Path,
+) -> Result<UpdateReady, String> {
     verify_file_sha256(archive, expected_sha256)?;
     let target =
         std::env::current_exe().map_err(|e| format!("Cannot resolve launcher path: {e}"))?;
@@ -276,7 +316,10 @@ pub fn start_apply_update(
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             if fs::read_to_string(&ready_path).ok().as_deref() == Some(expected_pid.as_str()) {
-                return Ok(());
+                return Ok(UpdateReady {
+                    ready_path,
+                    expected_pid,
+                });
             }
             let wait_rc = unsafe { WaitForSingleObject(proc.handle, 0) };
             if wait_rc == 0 {
@@ -295,7 +338,10 @@ pub fn start_apply_update(
                         == Some(expected_pid.as_str())
                     {
                         let _ = remove_elevated_marker_safe(&cancel_path);
-                        return Ok(());
+                        return Ok(UpdateReady {
+                            ready_path,
+                            expected_pid,
+                        });
                     }
                     if unsafe { WaitForSingleObject(proc.handle, 0) } == 0 {
                         break;
@@ -341,7 +387,10 @@ pub fn start_apply_update(
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     loop {
         if fs::read_to_string(&ready_path).ok().as_deref() == Some(expected_pid.as_str()) {
-            return Ok(());
+            return Ok(UpdateReady {
+                ready_path,
+                expected_pid,
+            });
         }
         if child.try_wait().map_err(|e| e.to_string())?.is_some() {
             let msg = fs::read_to_string(&err_path)
@@ -443,6 +492,14 @@ pub fn run_apply_helper_if_requested() -> Option<i32> {
             // Only touch marker files once `apply_helper_main` has proven staging confinement so
             // arbitrary CLI invocations cannot delete or overwrite caller-supplied paths.
             if state.confined {
+                if !state.parent_released
+                    && let Some(cancel) = cancel_marker_for_ready(&ready_path)
+                    && fs::read(&cancel).is_ok_and(|data| data == b"deferred")
+                {
+                    let _ = remove_elevated_marker_safe(&ready_path);
+                    let _ = remove_elevated_marker_safe(&cancel);
+                    return Some(0);
+                }
                 let _ = write_elevated_marker_safe(&err_path, msg.as_bytes());
                 let _ = remove_elevated_marker_safe(&ready_path);
             }
@@ -560,12 +617,12 @@ pub(super) fn apply_helper_main(
         return Err("Update handoff was cancelled after parent timeout.".into());
     }
 
-    // Signal readiness so the parent launcher can quit and release its executable lock.
-    write_elevated_marker_safe(args.ready_path, std::process::id().to_string().as_bytes())
-        .map_err(|e| format!("Could not write ready marker: {e}"))?;
-    state.parent_released = true;
-
-    wait_for_parent_exit(args.parent_pid);
+    await_launcher_exit(
+        args.parent_pid,
+        args.ready_path,
+        state,
+        std::time::Duration::from_secs(30),
+    )?;
 
     // Create extraction scratch inside `install_dir` first (which inherits Admin-only write ACLs
     // under `Program Files` during UAC elevation) rather than standard-user-writable `updates_root`.
@@ -606,37 +663,83 @@ pub(super) fn apply_helper_main(
     Ok(())
 }
 
-fn wait_for_parent_exit(parent_pid: u32) {
+fn await_launcher_exit(
+    parent_pid: u32,
+    ready: &Path,
+    state: &mut ApplyHelperState,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let pid = std::process::id().to_string();
+    wait_for_parent_exit(parent_pid, timeout, || {
+        write_elevated_marker_safe(ready, pid.as_bytes())
+            .map_err(|e| format!("Could not write ready marker: {e}"))
+    })?;
+    if !restart_confirmed(ready, &pid) {
+        return Err("Update restart was cancelled.".into());
+    }
+    // Only enable recovery relaunch once the parent really exited for this update.
+    state.parent_released = true;
+    Ok(())
+}
+
+fn restart_confirmed(ready: &Path, pid: &str) -> bool {
+    cancel_marker_for_ready(ready).is_some_and(|cancel| matches!(cancel.try_exists(), Ok(false)))
+        && fs::read_to_string(ready).is_ok_and(|marker| marker == format!("{pid}:restart"))
+}
+
+fn wait_for_parent_exit(
+    parent_pid: u32,
+    timeout: std::time::Duration,
+    signal_ready: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let unavailable =
+        || "Could not confirm that Crystal Launcher closed. Update cancelled.".to_owned();
     if parent_pid == 0 {
-        return;
+        return Err(unavailable());
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
         use windows_sys::Win32::System::Threading::{
             OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
         };
-        unsafe {
-            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid);
-            if !handle.is_null() {
-                let _ = WaitForSingleObject(handle, 30_000);
-                CloseHandle(handle);
-            }
+        // Take a handle first. The parent may exit immediately after seeing ready.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid) };
+        if handle.is_null() {
+            return Err(unavailable());
         }
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        let result = signal_ready().and_then(|()| {
+            let rc = unsafe { WaitForSingleObject(handle, timeout.as_millis() as u32) };
+            if rc == WAIT_OBJECT_0 {
+                Ok(())
+            } else {
+                Err(unavailable())
+            }
+        });
+        unsafe { CloseHandle(handle) };
+        result
     }
     #[cfg(target_os = "linux")]
     {
         let proc_dir = PathBuf::from(format!("/proc/{parent_pid}"));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while proc_dir.exists() && std::time::Instant::now() < deadline {
+        let running = || proc_dir.try_exists().map_err(|_| unavailable());
+        if !running()? {
+            return Err(unavailable());
+        }
+        signal_ready()?;
+        let deadline = std::time::Instant::now() + timeout;
+        while running()? {
+            if std::time::Instant::now() >= deadline {
+                return Err(unavailable());
+            }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        std::thread::sleep(std::time::Duration::from_millis(120));
+        Ok(())
     }
     #[cfg(all(not(windows), not(target_os = "linux")))]
     {
-        std::thread::sleep(std::time::Duration::from_millis(800));
+        let _ = (timeout, signal_ready);
+        Err(unavailable())
     }
 }
 
@@ -689,6 +792,76 @@ mod apply_tests {
     use super::*;
     use crate::util::TestDir;
     use std::io::{Read, Seek, SeekFrom};
+
+    #[test]
+    fn update_handoff_observes_real_exit_of_a_test_child() {
+        use std::io::Write;
+        const CHILD: &str = "CRYSTAL_TEST_UPDATE_STDIN";
+        if std::env::var_os(CHILD).is_some() {
+            let mut byte = [0];
+            std::io::stdin().read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [1]);
+            println!("inert child released");
+            return;
+        }
+
+        let dir = TestDir::new("release-child");
+        let ready_path = dir.join("helper-ready-test");
+        let expected_pid = std::process::id().to_string();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "release::apply::apply_tests::update_handoff_observes_real_exit_of_a_test_child",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // This child runs only the above stdin branch, never the actual update command.
+        wait_for_parent_exit(child.id(), std::time::Duration::from_secs(5), || {
+            assert!(child.try_wait().unwrap().is_none());
+            write_elevated_marker_safe(&ready_path, expected_pid.as_bytes()).unwrap();
+            UpdateReady {
+                ready_path: ready_path.clone(),
+                expected_pid: expected_pid.clone(),
+            }
+            .restart()?;
+            child.stdin.take().unwrap().write_all(&[1]).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            assert!(String::from_utf8_lossy(&output.stdout).contains("inert child released"));
+            Ok(())
+        })
+        .unwrap();
+        assert!(restart_confirmed(&ready_path, &expected_pid));
+    }
+
+    #[test]
+    fn update_handoff_waits_for_exit_and_a_matching_restart() {
+        let dir = TestDir::new("release-parent");
+        let ready = dir.join("helper-ready-test");
+        let mut state = ApplyHelperState::default();
+        let pid = std::process::id();
+        // Wait only on this test process, with a zero timeout. Never launch an updater.
+        for parent in [0, pid] {
+            assert!(
+                await_launcher_exit(parent, &ready, &mut state, std::time::Duration::ZERO).is_err()
+            );
+            assert!(!state.parent_released);
+        }
+        assert!(!restart_confirmed(&ready, &pid.to_string()));
+        let marker = || UpdateReady {
+            ready_path: ready.clone(),
+            expected_pid: pid.to_string(),
+        };
+        marker().restart().unwrap();
+        assert!(restart_confirmed(&ready, &pid.to_string()));
+        assert!(!restart_confirmed(&ready, "0"));
+        marker().defer();
+        assert!(!restart_confirmed(&ready, &pid.to_string()));
+    }
 
     #[test]
     fn stages_verified_archive_from_open_handle_without_reopening_original_path() {

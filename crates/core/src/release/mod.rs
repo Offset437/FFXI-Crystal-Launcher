@@ -17,6 +17,7 @@ mod win_relaunch;
 
 use apply::verify_signed_envelope_for_archive;
 pub use apply::{run_apply_helper_if_requested, start_apply_update};
+pub(crate) use apply::{prepare_apply_update, UpdateReady};
 
 use crate::http::{stream_https_to_writer, HttpError, RequestOpts};
 use crate::locale::phrase;
@@ -217,29 +218,44 @@ pub fn clean_stale_apply_helpers(updates_dir: &Path) -> Vec<String> {
     logged_errors
 }
 
-/// Remove stale `.crystal-inuse-*` directories and legacy `.crystal-inuse-pol-*.exe` files
-/// left in `install_dir` when a previous self-update replaced `pol.exe` while FFXI boxes were
-/// still running. Active Windows processes keep their EXE locked so removal silently skips them.
+/// Remove only a self-update host left in its original slot. Preserve folders with extra files.
 pub fn clean_stale_inuse_pol_files(install_dir: &Path) {
+    if !is_real_dir(install_dir) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(install_dir) else {
         return;
     };
+    // Earlier versions used a decimal timestamp. swap.rs uses a PID and a random u32.
+    let timestamp = |s: &str| s.parse::<u64>().is_ok_and(|n| n != 0 && n.to_string() == s);
+    let valid_slot = |s: &str| match s.split_once('-') {
+        Some((pid, nonce)) => {
+            pid.parse::<u32>().is_ok_and(|n| n != 0 && n.to_string() == pid)
+                && nonce.parse::<u32>().is_ok_and(|n| n.to_string() == nonce)
+        }
+        None => timestamp(s),
+    };
+    let removable = |p: &Path| {
+        is_real_file(p) && fs::metadata(p).is_ok_and(|m| !m.permissions().readonly())
+    };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
+        let Some(slot) = name.to_str().and_then(|s| s.strip_prefix(".crystal-inuse-")) else {
             continue;
         };
-        if !name_str.starts_with(".crystal-inuse-") {
-            continue;
-        }
-        let p = entry.path();
-        if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
-            continue;
-        }
-        if is_real_dir(&p) {
-            let _ = fs::remove_dir_all(&p);
-        } else if is_real_file(&p) {
-            let _ = fs::remove_file(&p);
+        let path = entry.path();
+        if let Some(stamp) = slot.strip_prefix("pol-").and_then(|s| s.strip_suffix(".exe")) {
+            if timestamp(stamp) && removable(&path) {
+                let _ = fs::remove_file(&path);
+            }
+        } else if valid_slot(slot) && is_real_dir(&path) {
+            let Ok(mut children) = fs::read_dir(&path) else { continue };
+            let Some(Ok(host)) = children.next() else { continue };
+            if host.file_name() == "pol.exe" && children.next().is_none() && removable(&host.path())
+                && fs::remove_file(host.path()).is_ok()
+            {
+                let _ = fs::remove_dir(&path);
+            }
         }
     }
 }

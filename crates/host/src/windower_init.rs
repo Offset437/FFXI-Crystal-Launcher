@@ -16,7 +16,7 @@ const MAX_EXEC_DEPTH: usize = 8;
 const MAX_TOTAL_SCRIPT_BYTES: usize = 1024 * 1024;
 
 /// Default `scripts/init.txt` matching what `Windower.exe` generates on its first launch.
-const DEFAULT_WINDOWER_INIT_TXT: &str = concat!(
+pub(crate) const DEFAULT_WINDOWER_INIT_TXT: &str = concat!(
     "keyboard_allowmmf 1\r\n",
     "console_position 15 50\r\n",
     "console_color 255 255 0 0\r\n",
@@ -64,11 +64,9 @@ impl WindowerInitLoads {
 
 /// Strip a trailing `.dll` extension case-insensitively.
 pub fn strip_dll_suffix(name: &str) -> &str {
-    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".dll") {
-        &name[..name.len() - 4]
-    } else {
-        name
-    }
+    name.rsplit_once('.')
+        .filter(|(_, ext)| ext.eq_ignore_ascii_case("dll"))
+        .map_or(name, |(stem, _)| stem)
 }
 
 /// Locate a direct child directory under `base` case-insensitively.
@@ -393,6 +391,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn plugin_names_need_not_end_on_ascii_boundaries() {
+        assert_eq!(strip_dll_suffix("説明書.md"), "説明書.md");
+        assert_eq!(strip_dll_suffix("例.試験.DlL"), "例.試験");
+        assert_eq!(strip_dll_suffix("LuaCore"), "LuaCore");
     }
 
     #[test]

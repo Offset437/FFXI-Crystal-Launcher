@@ -279,7 +279,7 @@ pub(super) fn render_clients_pane(snap: &AppSnapshot, theme: SkylineTheme, cx: &
         (Some(240), "240"),
     ];
     let peek_rates: [(u8, &'static str); 5] = [
-        (0, t("Off (Black)")),
+        (0, t("Off")),
         (5, "0.5 fps"),
         (10, "1 fps"),
         (20, "2 fps"),
@@ -406,10 +406,10 @@ pub(super) fn render_clients_pane(snap: &AppSnapshot, theme: SkylineTheme, cx: &
                             cx,
                         )),
                 )
-                .child(flat_toggle_row("feat-uncap-cutscenes", t("Cutscene & NPC auto-uncap"), t("Temporarily lifts background FPS caps during cutscenes and NPC dialogs."), policy.uncap_cutscenes, theme, cx.listener(move |this, _, _, cx| {
+                .child(flat_toggle_row("feat-uncap-cutscenes", t("Background FPS boost"), t("Raises the background FPS limit during cutscenes and NPC menus."), policy.uncap_cutscenes, theme, cx.listener(move |this, _, _, cx| {
                     this.dispatch(EngineAction::SetEcoPolicy(EcoPolicy { uncap_cutscenes: !policy.uncap_cutscenes, ..policy }), cx);
                 })))
-                .child(flat_toggle_row("feat-zone-safe-cap", t("Safe zone-loading cap (60 FPS)"), t("Limits FPS to 60 during zone loads to prevent disconnects."), policy.zone_fps_cap.is_some(), theme, cx.listener(move |this, _, _, cx| {
+                .child(flat_toggle_row("feat-zone-safe-cap", t("Zone loading FPS limit"), t("Caps FPS when Crystal detects a zone load. The default is 60 FPS."), policy.zone_fps_cap.is_some(), theme, cx.listener(move |this, _, _, cx| {
                     let next_cap = if policy.zone_fps_cap.is_some() { None } else { Some(60) };
                     this.dispatch(EngineAction::SetEcoPolicy(EcoPolicy { zone_fps_cap: next_cap, ..policy }), cx);
                 })))
@@ -484,11 +484,11 @@ pub(super) fn render_clients_pane(snap: &AppSnapshot, theme: SkylineTheme, cx: &
                     privacy_on,
                 );
                 let hook_warning: Option<String> = match acc.hook {
-                    HookLayer::Windower4 => if !snap.windower_detected {
+                    HookLayer::Windower4 => if !acc.windower_hook_available {
                         Some(t("Windower 4 not found on disk").into())
                     } else if let Some(ref prof) = acc.windower_profile
-                        && !snap.windower_profiles.is_empty()
-                        && !snap.windower_profiles.iter().any(|p| p.eq_ignore_ascii_case(prof))
+                        && !acc.windower_profiles.is_empty()
+                        && !acc.windower_profiles.iter().any(|p| p.eq_ignore_ascii_case(prof))
                     {
                         Some(format_missing_hook_warning(true, prof, privacy_on))
                     } else { None },
@@ -514,11 +514,7 @@ pub(super) fn render_clients_pane(snap: &AppSnapshot, theme: SkylineTheme, cx: &
                             .child(
                                 hstack(8.0)
                                     .flex_wrap()
-                                    .child(bold_txt(14.5, theme.ink, acc.display_name.clone()).min_w_0().overflow_hidden())
-                                    .when(acc.overrides.xiris_bypasses_crystal_gfx, |row| {
-                                        row.child(pill_badge(t("Bypassed on XIris"), theme.warn, false))
-                                            .child(pill_badge(t("Bg FPS synced to xiris.ini"), theme.ice, false))
-                                    }),
+                                    .child(bold_txt(14.5, theme.ink, acc.display_name.clone()).min_w_0().overflow_hidden()),
                             )
                             .when_some(live_metrics, |hdr, metrics| {
                                 hdr.child(

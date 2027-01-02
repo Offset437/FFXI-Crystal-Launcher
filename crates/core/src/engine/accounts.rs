@@ -10,7 +10,11 @@ impl Engine {
     pub(super) fn unique_account_id(&self, prefix: &str) -> String {
         for n in 1usize.. {
             let candidate = format!("{prefix}-{n}");
-            if !self.config.accounts.iter().any(|a| a.id == candidate) {
+            if !self.config.accounts.iter().any(|a| a.id == candidate) && self.vault.get(&candidate).is_none() {
+                // Older versions could leave an orphaned login. A locked vault can't check for one.
+                if self.vault.access_error.is_some() {
+                    return format!("{prefix}-{:016x}", rand::random::<u64>());
+                }
                 return candidate;
             }
         }
@@ -150,9 +154,32 @@ impl Engine {
     }
 
     pub(super) fn sign_out_idle_host_for_index(&mut self, idx: usize) {
+        self.cancel_queued_launch_on_edit(idx);
         let Some(acc) = self.config.accounts.get(idx) else {
             return;
         };
+        // A pre-staged login may show Working while waiting for the next code.
+        // Retire that host before it can receive credentials for a different login.
+        let waiting = self.sessions.get(&acc.id).is_some_and(|s| {
+            s.lamp == AccountLamp::Working
+                && !s.external_live
+                && (s.waiting_sqex_auth || s.deferred_sqex_otp_bucket_key.is_some())
+        });
+        // Keep the current game untouched. If PlayOnline stays signed in at
+        // game exit, that session still belongs to the previous identity.
+        if let Some(s) = self.sessions.get_mut(&acc.id)
+            && !waiting
+            && !s.external_live
+            && (s.is_live_game() || s.is_game_error())
+            && self.supervisor.has_host(&acc.id)
+        {
+            s.sign_out_after_game = true;
+            if self.social_state.account_id() == Some(acc.id.as_str()) {
+                self.social_state = crate::pol::PolSocialState::SignedOut;
+            }
+            self.sync_live_sessions_file();
+            return;
+        }
         let is_idle_host = self.sessions.get(&acc.id).is_some_and(|s| {
             !s.is_live_game()
                 && (s.signed_in
@@ -160,145 +187,178 @@ impl Engine {
                     || s.pre_signing_in
                     || matches!(s.lamp, AccountLamp::SignedIn | AccountLamp::Code))
         });
-        let has_queued_presign = self.pending_presigns.iter().any(|p| p.idx == idx)
+        let queued = self.pending_presigns.iter().any(|p| p.idx == idx)
             || self
                 .deferred_totp_launches
                 .iter()
-                .any(|d| d.account_id == acc.id && !d.start_game);
-        if is_idle_host || has_queued_presign {
+                .any(|d| d.account_id == acc.id);
+        if waiting || is_idle_host || queued {
             self.sign_out_index(idx);
             self.sync_live_sessions_file();
         }
     }
 
-    pub(super) fn update_account_identity(
+    pub fn account_install_change_blocked(&self, idx: usize, install_id: &str) -> bool {
+        self.config.accounts.get(idx).is_some_and(|acc| {
+            !install_id.is_empty()
+                && acc.install_id != install_id
+                && self.sessions.get(&acc.id).is_some_and(|s| {
+                    s.lamp == AccountLamp::Game
+                        || s.pending_start_after_signin
+                        || s.external_live
+                        || self.account_has_attached_game(&acc.id)
+                })
+        })
+    }
+
+    /// Return false if the editor must retain its draft. Save the profile before
+    /// consuming any credentials, signing out a host or cancelling queued Play.
+    pub fn update_account_identity(
         &mut self,
         idx: usize,
         name: String,
         pol_id: String,
         install_id: String,
         target: ServerTarget,
-    ) {
-        let privacy_on = self.config.settings.privacy_mode;
-        let mut identity_changed = false;
-        if let Some(acc) = self.config.accounts.get_mut(idx) {
-            let old_pol_id = acc.pol_id.clone();
-            let old_install_id = acc.install_id.clone();
-            let old_target = acc.target.clone();
-            let masked_name = format!("Account {}", idx + 1);
-            let trimmed_name = name.trim();
-            if !trimmed_name.is_empty()
-                && trimmed_name != "••••••••"
-                && !(privacy_on && trimmed_name == masked_name)
-            {
-                acc.name = trimmed_name.to_string();
-            }
-            let trimmed_pol = pol_id.trim();
-            let preserve_pol = trimmed_pol == "••••••••"
-                || (privacy_on && trimmed_pol.is_empty() && !acc.pol_id.is_empty());
-            if !preserve_pol {
-                acc.pol_id = trimmed_pol.to_ascii_uppercase();
-            }
-            if !install_id.is_empty() {
-                acc.install_id = install_id;
-            }
-            let next_target = match (target, &acc.target) {
-                (
-                    ServerTarget::LandSandBoat {
-                        name: in_name,
-                        host: in_host,
-                        auth_port,
-                        data_port,
-                        view_port,
-                        tls,
-                        hairpin,
-                        fingerprint_sha256,
-                    },
-                    ServerTarget::LandSandBoat {
-                        name: old_name,
-                        host: old_host,
-                        fingerprint_sha256: old_fp,
-                        ..
-                    },
-                ) => {
-                    let host_trimmed = in_host.trim();
-                    let preserve_host = host_trimmed == "••••••••"
-                        || (privacy_on && host_trimmed.is_empty() && !old_host.is_empty());
-                    let final_host = if preserve_host {
-                        old_host.clone()
-                    } else {
-                        host_trimmed.to_string()
-                    };
-                    let name_trimmed = in_name.trim();
-                    let preserve_name = name_trimmed == "••••••••"
-                        || (privacy_on
-                            && (name_trimmed.is_empty() || name_trimmed == "Private Server")
-                            && !old_name.is_empty());
-                    let final_name = if preserve_name {
-                        old_name.clone()
-                    } else if name_trimmed.is_empty() {
-                        final_host.clone()
-                    } else {
-                        name_trimmed.to_string()
-                    };
-                    let final_fp = if fingerprint_sha256.is_some() {
-                        fingerprint_sha256
-                    } else if preserve_host || final_host.eq_ignore_ascii_case(old_host) {
-                        old_fp.clone()
-                    } else {
-                        None
-                    };
-                    ServerTarget::LandSandBoat {
-                        name: final_name,
-                        host: final_host,
-                        auth_port,
-                        data_port,
-                        view_port,
-                        tls,
-                        hairpin,
-                        fingerprint_sha256: final_fp,
-                    }
-                }
-                (
-                    ServerTarget::ExternalBootloader {
-                        name: in_name,
-                        exe_path: in_exe,
-                        args: in_args,
-                    },
-                    ServerTarget::ExternalBootloader {
-                        name: old_name,
-                        exe_path: old_exe,
-                        args: old_args,
-                    },
-                ) if in_exe.trim() == "••••••••" => ServerTarget::ExternalBootloader {
-                    name: if in_name.trim().is_empty() || in_name.trim() == "Private Server" {
-                        old_name.clone()
-                    } else {
-                        in_name.trim().to_string()
-                    },
-                    exe_path: old_exe.clone(),
-                    args: if in_args.is_empty() { old_args.clone() } else { in_args },
-                },
-                (other, _) => other,
-            };
-            acc.target = next_target;
-            identity_changed = acc.pol_id != old_pol_id
-                || acc.install_id != old_install_id
-                || acc.target != old_target;
-            self.logs.info(
-                "accounts",
-                format!("Updated profile '{}' ({})", acc.name, acc.target.short_name()),
-            );
-            self.game_compat = probe_game_compat_for_install(
-                &self.config.installations,
-                self.selected_install_id(),
-            );
-            self.revalidate_social_account_id();
-            self.save_config();
+    ) -> bool {
+        if self.account_install_change_blocked(idx, &install_id) {
+            self.warn_live_install_change();
+            return false;
         }
+        let privacy_on = self.config.settings.privacy_mode;
+        let Some(acc) = self.config.accounts.get_mut(idx) else {
+            return false;
+        };
+        let original = acc.clone();
+        let masked_name = format!("Account {}", idx + 1);
+        let trimmed_name = name.trim();
+        if !trimmed_name.is_empty()
+            && trimmed_name != "••••••••"
+            && !(privacy_on && trimmed_name == masked_name)
+        {
+            acc.name = trimmed_name.to_string();
+        }
+        let trimmed_pol = pol_id.trim();
+        let preserve_pol = target.is_private()
+            || trimmed_pol == "••••••••"
+            || (privacy_on && trimmed_pol.is_empty() && !acc.pol_id.is_empty());
+        if !preserve_pol {
+            acc.pol_id = trimmed_pol.to_ascii_uppercase();
+        }
+        if !install_id.is_empty() {
+            acc.install_id = install_id;
+        }
+        let next_target = match (target, &original.target) {
+            (
+                ServerTarget::LandSandBoat {
+                    name: in_name,
+                    host: in_host,
+                    auth_port,
+                    data_port,
+                    view_port,
+                    tls,
+                    hairpin,
+                    fingerprint_sha256,
+                },
+                ServerTarget::LandSandBoat {
+                    name: old_name,
+                    host: old_host,
+                    fingerprint_sha256: old_fp,
+                    ..
+                },
+            ) => {
+                let host_trimmed = in_host.trim();
+                let preserve_host = host_trimmed == "••••••••"
+                    || (privacy_on && host_trimmed.is_empty() && !old_host.is_empty());
+                let final_host = if preserve_host {
+                    old_host.clone()
+                } else {
+                    host_trimmed.to_string()
+                };
+                let name_trimmed = in_name.trim();
+                let preserve_name = name_trimmed == "••••••••"
+                    || (privacy_on
+                        && (name_trimmed.is_empty() || name_trimmed == "Private Server")
+                        && !old_name.is_empty());
+                let final_name = if preserve_name {
+                    old_name.clone()
+                } else if name_trimmed.is_empty() {
+                    final_host.clone()
+                } else {
+                    name_trimmed.to_string()
+                };
+                let final_fp = if fingerprint_sha256.is_some() {
+                    fingerprint_sha256
+                } else if preserve_host || final_host.eq_ignore_ascii_case(old_host) {
+                    old_fp.clone()
+                } else {
+                    None
+                };
+                ServerTarget::LandSandBoat {
+                    name: final_name,
+                    host: final_host,
+                    auth_port,
+                    data_port,
+                    view_port,
+                    tls,
+                    hairpin,
+                    fingerprint_sha256: final_fp,
+                }
+            }
+            (
+                ServerTarget::ExternalBootloader {
+                    name: in_name,
+                    exe_path: in_exe,
+                    args: in_args,
+                },
+                ServerTarget::ExternalBootloader {
+                    name: old_name,
+                    exe_path: old_exe,
+                    args: old_args,
+                },
+            ) if in_exe.trim() == "••••••••" => ServerTarget::ExternalBootloader {
+                name: if in_name.trim().is_empty() || in_name.trim() == "Private Server" {
+                    old_name.clone()
+                } else {
+                    in_name.trim().to_string()
+                },
+                exe_path: old_exe.clone(),
+                args: if in_args.is_empty() {
+                    old_args.clone()
+                } else {
+                    in_args
+                },
+            },
+            (other, _) => other,
+        };
+        acc.target = next_target;
+        let target_changed = acc.target != original.target;
+        let identity_changed = target_changed
+            || acc.pol_id != original.pol_id
+            || acc.install_id != original.install_id;
+        if !self.save_config() {
+            self.config.accounts[idx] = original;
+            return false;
+        }
+        let acc = &self.config.accounts[idx];
+        if target_changed {
+            self.lsb_state.keep_login_on_reply(&acc.id);
+        }
+        self.logs.info(
+            "accounts",
+            format!(
+                "Updated profile '{}' ({})",
+                acc.name,
+                acc.target.short_name()
+            ),
+        );
+        self.game_compat =
+            probe_game_compat_for_install(&self.config.installations, self.selected_install_id());
+        self.revalidate_social_account_id();
         if identity_changed {
             self.sign_out_idle_host_for_index(idx);
         }
+        true
     }
 
     pub(super) fn revalidate_social_account_id(&mut self) {
@@ -337,63 +397,52 @@ impl Engine {
         }
         // Smart merge: preserve existing vaulted secrets when a form field is left blank.
         // Explicit empty string (`Some("")`) clears TOTP, while `None` preserves it.
-        let prev = self.vault.get(&id).cloned();
-        let mut merged = prev.clone().unwrap_or_default();
-        if !creds.se_id.trim().is_empty() {
-            merged.se_id = creds.se_id.trim().to_string();
-        }
-        if !creds.se_password.is_empty() {
-            merged.se_password = std::mem::take(&mut creds.se_password);
-        }
-        if !creds.pol_password.is_empty() {
-            merged.pol_password = std::mem::take(&mut creds.pol_password);
-        }
-        if !creds.lsb_username.trim().is_empty() {
-            merged.lsb_username = creds.lsb_username.trim().to_string();
-        }
-        if !creds.lsb_password.is_empty() {
-            merged.lsb_password = std::mem::take(&mut creds.lsb_password);
-        }
-        if let Some(mut secret) = creds.totp_secret.take() {
+        let prev = self.vault.get(&id);
+        let mut merged = prev.cloned().unwrap_or_default();
+        let update = |field: &mut String, incoming: &mut String| {
+            if !incoming.trim().is_empty() && incoming.as_str() != "••••••••" {
+                crate::util::zeroize_string(field);
+                *field = std::mem::take(incoming);
+            }
+        };
+        let (incoming, saved) = match acc.target {
+            ServerTarget::LandSandBoat { .. } => {
+                update(&mut merged.lsb_username, &mut creds.lsb_username.trim().to_owned());
+                update(&mut merged.lsb_password, &mut creds.lsb_password);
+                (creds.lsb_totp_secret.take(), &mut merged.lsb_totp_secret)
+            }
+            ServerTarget::Retail { .. } => {
+                update(&mut merged.se_id, &mut creds.se_id.trim().to_owned());
+                update(&mut merged.se_password, &mut creds.se_password);
+                update(&mut merged.pol_password, &mut creds.pol_password);
+                (creds.totp_secret.take(), &mut merged.totp_secret)
+            }
+            ServerTarget::ExternalBootloader { .. } => return,
+        };
+        if let Some(mut secret) = incoming {
             let trimmed = secret.trim();
-            if trimmed.is_empty() {
-                merged.totp_secret = None;
-            } else if let Some(normalized) = normalize_totp_secret(trimmed) {
-                merged.totp_secret = Some(normalized);
+            let normalized = normalize_totp_secret(trimmed);
+            if trimmed.is_empty() || normalized.is_some() {
+                if let Some(mut previous) = saved.take() {
+                    crate::util::zeroize_string(&mut previous);
+                }
+                *saved = normalized;
             } else {
-                self.logs.warn(
-                    "vault",
-                    format!("Ignored invalid TOTP secret or otpauth URI for '{name}'"),
-                );
+                self.logs.warn("vault", format!("Ignored invalid TOTP secret or otpauth URI for '{name}'"));
             }
             crate::util::zeroize_string(&mut secret);
         }
-        let creds_changed = prev.as_ref() != Some(&merged);
-        if self.vault.access_error.is_some() {
-            self.vault.set_temporary(id, merged);
-            self.logs.warn(
-                "vault",
-                format!(
-                    "Keyring is locked — kept credentials for '{name}' in memory for this session only"
-                ),
-            );
-        } else {
-            self.vault.set(id.clone(), merged.clone());
-            match self.vault.save(&self.data_dir) {
-                Ok(()) => self.logs.info(
-                    "vault",
-                    format!("Saved OS-encrypted credentials for '{name}'"),
-                ),
-                Err(err) => {
-                    let msg = format!("Failed to seal credential vault: {err}");
-                    self.vault.access_error = Some(msg.clone());
-                    self.vault.set_temporary(id, merged);
-                    self.logs.error(
-                        "vault",
-                        format!("{msg} — kept credentials for '{name}' in session memory only"),
-                    );
-                }
-            }
+        if prev.map_or("", |c| c.lsb_username.as_str()) != merged.lsb_username
+            || prev.map_or("", |c| c.lsb_password.as_str()) != merged.lsb_password
+        {
+            self.lsb_state.keep_login_on_reply(&id);
+        }
+        let creds_changed = prev != Some(&merged);
+        match self.vault.save_login(&self.data_dir, &id, merged) {
+            Ok(()) => self.logs.info("vault", format!("Saved OS-encrypted credentials for '{name}'")),
+            Err(err) => self.logs.warn(
+                "vault", format!("Could not save login for '{name}': {err}. Kept in session memory only."),
+            ),
         }
         if creds_changed {
             self.sign_out_idle_host_for_index(idx);
@@ -625,10 +674,63 @@ impl Engine {
         self.save_config();
     }
 
+    pub fn account_has_attached_game(&self, id: &str) -> bool {
+        self.sessions
+            .get(id)
+            .is_some_and(|s| s.is_live_game() || s.is_game_error())
+            && self.supervisor.has_host(id)
+    }
+
     pub(super) fn remove_account(&mut self, idx: usize) {
         if idx < self.config.accounts.len() {
-            let removed = self.config.accounts.remove(idx);
+            let id = &self.config.accounts[idx].id;
+            // Deleting detaches the idle login. Never send SignOut to a game.
+            if self.account_has_attached_game(id) {
+                self.logs
+                    .warn("accounts", "Close the game before deleting this account.");
+                return;
+            }
+            if self.config_load_error.is_some()
+                || self.lsb_state.op_status.as_ref().is_some_and(|op| op.busy && op.account_id == *id)
+            {
+                self.logs.warn("accounts", "Cannot delete account while settings are unavailable or a server operation is running.");
+                return;
+            }
+            if self.vault.access_error.is_some() {
+                self.logs.warn(
+                    "vault",
+                    "Retry saved sign-ins before deleting this account.",
+                );
+                return;
+            }
+            // Persist the profile change before removing a login. A blocked settings
+            // write must never leave the original profile on disk without its login.
+            let mut updated = self.config.clone();
+            let removed = updated.accounts.remove(idx);
+            for group in &mut updated.groups {
+                group.account_ids.retain(|id| *id != removed.id);
+            }
+            let hk = &mut updated.settings.hotkeys;
+            let removed_hk =
+                hk.per_account.remove(id).is_some() | hk.pad_per_account.remove(id).is_some();
+            if let Err(err) = updated.save_tracked(&self.data_dir, &mut self.config_revision) {
+                self.logs.error(
+                    "accounts",
+                    format!("Account kept. Could not save settings: {err}"),
+                );
+                return;
+            }
+            if let Err(err) = self.vault.delete_account(&self.data_dir, id) {
+                self.save_config();
+                self.logs.warn("vault", format!("Account kept because its saved login could not be removed: {err}"));
+                return;
+            }
+            self.config = updated;
+            self.pending_layout_save_due = None;
             self.cancel_pending_totp_queues(idx, &removed.id);
+            let _ = self.cancel_pending_lsb_launch(&removed.id);
+            self.pending_cold_launches
+                .retain(|p| p.account_id != removed.id);
             self.pending_presigns.retain(|p| p.idx != idx);
             for p in &mut self.pending_presigns {
                 if p.idx > idx {
@@ -660,9 +762,6 @@ impl Engine {
             let _ = self.supervisor.detach_and_sign_out(&removed.id);
             self.crashed.retain(|c| c.account_id != removed.id);
             self.pending_crash_relaunches.remove(&removed.id);
-            let hk = &mut self.config.settings.hotkeys;
-            let removed_hk = hk.per_account.remove(&removed.id).is_some()
-                | hk.pad_per_account.remove(&removed.id).is_some();
             if removed_hk {
                 self.hotkeys
                     .apply(self.config.settings.global_hotkeys, &self.config.settings.hotkeys);
@@ -690,7 +789,6 @@ impl Engine {
             self.logs
                 .info("accounts", format!("Removed account '{}'", removed.name));
             self.revalidate_social_account_id();
-            self.save_config();
         }
     }
 
@@ -760,6 +858,7 @@ pub(super) fn starter_profile(
         mute_in_background: n > 1,
         virtual_config: VirtualGameConfig::default(),
         windower_profile: None,
+        windower_path: None,
         ashita_ini: None,
         portrait: None,
         asset_pool: None,

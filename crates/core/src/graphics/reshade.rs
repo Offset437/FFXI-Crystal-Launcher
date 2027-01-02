@@ -1,37 +1,113 @@
 //! ReShade toggling/preset staging and Crystal Launcher v1.2.x dgVoodoo2/ReShade migration.
 
 use super::{
-    baseline, dgvoodoo_dir, dgvoodoo_installed, write_host_exe_resilient, is_untouched_stock_conf, read_text_ini, DG_CPL_SHA256, DG_D3D8_SHA256, FALLBACK_TUNED_DG_DEFAULT_CONF,
-    MAX_COPY_DEPTH, PORTABLE_RESHADE_PRESET_PATH,
+    DG_2876, FALLBACK_TUNED_DG_DEFAULT_CONF, MAX_COPY_DEPTH,
+    PORTABLE_RESHADE_PRESET_PATH, baseline, dgvoodoo_dir, dgvoodoo_installed,
+    DG_CONF_PAST_SEEDS, MAX_INI_BYTES, is_seed, publish_graphics_file, read_text_ini, replace_graphics_file,
+    wrapper_file, write_host_exe_resilient,
 };
 use crate::util::{
-    copy_tree_with, is_real_file, sha256_hex, sanitize_ini_single_line,
-    write_private_atomic, TreeCopyAction, TreeCopyOpts,
+    TreeCopyAction, TreeCopyOpts, copy_tree_with, create_dirs_confined, is_real_file,
+    join_case_insensitive, move_new_file, reject_if_symlink, sanitize_ini_single_line, sha256_hex,
+    verify_file_sha256_hex,
 };
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub fn set_reshade_enabled(data_dir: &Path, enabled: bool) -> io::Result<()> {
-    let dir = dgvoodoo_dir(data_dir);
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    for base in ["dxgi.dll", "d3d11.dll"] {
-        let active = dir.join(base);
-        let disabled = dir.join(format!("{base}.disabled"));
-        if enabled && !active.exists() && is_real_file(&disabled) {
-            fs::rename(&disabled, &active)?;
-        } else if !enabled && is_real_file(&active) {
-            if is_real_file(&disabled) {
-                let _ = fs::remove_file(&disabled);
-            }
-            fs::rename(&active, &disabled)?;
-        }
-    }
-    Ok(())
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ReShadeState {
+    #[default]
+    Missing,
+    Enabled,
+    Disabled,
+    /// A manual, edited, ambiguous or unreadable proxy. Leave it alone.
+    External,
 }
 
+impl ReShadeState {
+    pub(super) fn from_enabled(enabled: bool) -> Self {
+        if enabled {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+// Wine searches case-insensitively. Never toggle multiple candidates together,
+// including an active DLL and a backup, or a separate D3D11 wrapper.
+pub(super) fn reshade_proxy(
+    dir: &Path,
+    allow_d3d11: bool,
+    conflict: &'static str,
+) -> io::Result<Option<(PathBuf, bool)>> {
+    let mut found = None;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let enabled = name.eq_ignore_ascii_case("dxgi.dll")
+            || (allow_d3d11 && name.eq_ignore_ascii_case("d3d11.dll"));
+        let disabled = name.eq_ignore_ascii_case("dxgi.dll.disabled")
+            || (allow_d3d11 && name.eq_ignore_ascii_case("d3d11.dll.disabled"));
+        if enabled || disabled {
+            if found.is_some() || !entry.file_type()?.is_file() {
+                return Err(io::Error::other(conflict));
+            }
+            found = Some((entry.path(), enabled));
+        }
+    }
+    Ok(found)
+}
+
+fn dg_proxy(data_dir: &Path) -> io::Result<Option<(PathBuf, bool)>> {
+    let dir = dgvoodoo_dir(data_dir);
+    reject_if_symlink(&data_dir.join("graphics"))?;
+    reject_if_symlink(&dir)?;
+    if !dir.try_exists()? {
+        return Ok(None);
+    }
+    reshade_proxy(
+        &dir,
+        true,
+        "Check the DXGI and D3D11 files in the dgVoodoo2 folder.",
+    )
+}
+
+pub(crate) fn dg_reshade_state(data_dir: &Path) -> ReShadeState {
+    match dg_proxy(data_dir) {
+        Ok(None) => ReShadeState::Missing,
+        Ok(Some((_, enabled))) => ReShadeState::from_enabled(enabled),
+        Err(_) => ReShadeState::External,
+    }
+}
+
+/// Return the state of a single unambiguous dgVoodoo2 proxy, if present.
+pub fn detect_reshade_dll_state(data_dir: &Path) -> Option<bool> {
+    dg_proxy(data_dir).ok().flatten().map(|(_, on)| on)
+}
+
+pub fn set_reshade_enabled(data_dir: &Path, enabled: bool) -> io::Result<()> {
+    let (from, active) = dg_proxy(data_dir)?
+        .ok_or_else(|| io::Error::other("ReShade DLL missing from the dgVoodoo2 folder."))?;
+    if active == enabled {
+        return Ok(());
+    }
+    move_reshade_proxy(from, enabled)
+}
+
+pub(super) fn move_reshade_proxy(from: PathBuf, enabled: bool) -> io::Result<()> {
+    if fs::symlink_metadata(&from)?.permissions().readonly() {
+        return Err(io::Error::other("The ReShade DLL is read-only."));
+    }
+    let mut to = from.clone();
+    if enabled {
+        to.set_extension("");
+    } else {
+        to.as_mut_os_string().push(".disabled");
+    }
+    move_new_file(&from, &to)
+}
 
 pub(super) fn set_reshade_preset_path(ini_text: &str, preset_value: &str) -> String {
     let safe_preset = sanitize_ini_single_line(preset_value);
@@ -66,8 +142,10 @@ pub(super) fn set_reshade_preset_path(ini_text: &str, preset_value: &str) -> Str
                 }
                 continue;
             }
-            // Drop any stray `PresetPath=` written under `[INPUT]`/`[OVERLAY]` by earlier builds.
-            continue;
+            // Drop only the stray settings written by older Crystal builds.
+            if section.eq_ignore_ascii_case("INPUT") || section.eq_ignore_ascii_case("OVERLAY") {
+                continue;
+            }
         }
         if section.eq_ignore_ascii_case("GENERAL") && !trimmed.is_empty() {
             general_last_content_idx = Some(lines.len());
@@ -88,32 +166,118 @@ pub(super) fn set_reshade_preset_path(ini_text: &str, preset_value: &str) -> Str
         }
     }
 
-    format!("{}\n", lines.join("\n"))
+    let newline = if cleaned.contains("\r\n") { "\r\n" } else { "\n" };
+    let bom = if ini_text.starts_with('\u{feff}') { "\u{feff}" } else { "" };
+    format!("{bom}{}{newline}", lines.join(newline))
+}
+
+/// Players can edit imported presets. Reuse identical copies and give distinct
+/// files their own names, keeping the chosen path portable between installations.
+fn stage_named_preset(
+    dir: &Path,
+    source: &Path,
+    preset: &str,
+) -> io::Result<(PathBuf, String)> {
+    let presets = wrapper_file(dir, "reshade-presets")?;
+    create_dirs_confined(dir, &presets)?;
+    let base = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| {
+            !s.is_empty()
+                && !s
+                    .chars()
+                    .any(|c| c.is_control() || r#":\/*?"<>|,"#.contains(c))
+        })
+        .unwrap_or("CrystalPreset");
+    for index in 1..=1000 {
+        let name = if index == 1 {
+            format!("{base}.ini")
+        } else {
+            format!("{base} ({index}).ini")
+        };
+        let path = wrapper_file(&presets, &name)?;
+        if !path.try_exists()? {
+            publish_graphics_file(&path, preset.as_bytes())?;
+        } else if !is_real_file(&path) || read_text_ini(&path).as_deref().ok() != Some(preset) {
+            continue;
+        }
+        let disk_name = path.file_name().and_then(|n| n.to_str()).unwrap_or(&name);
+        let value = format!(r".\reshade-presets\{disk_name}");
+        return Ok((path, value));
+    }
+    Err(io::Error::other("Choose a different preset name."))
 }
 
 /// Copy a ReShade `.ini` preset into the managed wrapper directory and point `ReShade.ini`
 /// (`[GENERAL] PresetPath=...`) at it.
 pub fn apply_reshade_preset(data_dir: &Path, preset_src: &Path) -> io::Result<PathBuf> {
     let dir = dgvoodoo_dir(data_dir);
-    fs::create_dir_all(&dir)?;
-    let text = read_text_ini(preset_src)?;
-    let preset_dst = dir.join("CrystalPreset.ini");
-    write_private_atomic(&preset_dst, text.as_bytes())?;
+    fs::create_dir_all(data_dir)?;
+    create_dirs_confined(data_dir, &dir)?;
+    stage_reshade_preset(&dir, preset_src, "", true)
+}
 
-    let reshade_ini = dir.join("ReShade.ini");
-    let existing = match read_text_ini(&reshade_ini) {
-        Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(err) => return Err(err),
+pub(super) fn stage_reshade_preset(
+    dir: &Path,
+    source: &Path,
+    default_ini: &str,
+    legacy_path: bool,
+) -> io::Result<PathBuf> {
+    reject_if_symlink(dir)?;
+    if !is_real_file(source) || !source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ini")) {
+        return Err(io::Error::other("Choose a ReShade .ini preset."));
+    }
+    let text = read_text_ini(source)?;
+    let ini = wrapper_file(dir, "ReShade.ini")?;
+    if ini.try_exists()? {
+        let meta = fs::symlink_metadata(&ini)?;
+        if !meta.is_file() || meta.permissions().readonly() {
+            return Err(io::Error::other("ReShade.ini is unavailable or read-only."));
+        }
+    }
+    let settings = match read_text_ini(&ini) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
     };
-    let updated = set_reshade_preset_path(&existing, PORTABLE_RESHADE_PRESET_PATH);
-    write_private_atomic(&reshade_ini, updated.as_bytes())?;
-    Ok(preset_dst)
+
+    // Keep the first dgVoodoo preset at its historical path. Subsequent, distinct
+    // imports use individual filenames so edits to that preset survive.
+    let first = legacy_path
+        .then(|| wrapper_file(dir, "CrystalPreset.ini"))
+        .transpose()?;
+    let (dst, value) = match first {
+        Some(first) if !first.try_exists()? => {
+            publish_graphics_file(&first, text.as_bytes())?;
+            (first, PORTABLE_RESHADE_PRESET_PATH.to_owned())
+        }
+        Some(first)
+            if is_real_file(&first) && read_text_ini(&first).ok().as_ref() == Some(&text) =>
+        {
+            (first, PORTABLE_RESHADE_PRESET_PATH.to_owned())
+        }
+        _ => stage_named_preset(dir, source, &text)?,
+    };
+
+    let updated = set_reshade_preset_path(settings.as_deref().unwrap_or(default_ini), &value);
+    if let Some(previous) = settings {
+        if updated != previous {
+            replace_graphics_file(&ini, updated.as_bytes(), || {
+                Ok(read_text_ini(&ini)? == previous)
+            })?;
+        } else if !is_real_file(&ini) || read_text_ini(&ini)? != previous {
+            return Err(io::Error::other("ReShade.ini changed. Choose the preset again."));
+        }
+    } else {
+        publish_graphics_file(&ini, updated.as_bytes())?;
+    }
+    Ok(dst)
 }
 
 /// Migrate cached `dgVoodoo2` 2.87.6 and ReShade files read-only from a Crystal Launcher 1.2.x
 /// root directory (`<v1_root>/Runtime/dgvoodoo/2.87.6` or `<v1_root>/Data/crystal/dgvoodoo/2.87.6`
-/// and `<v1_root>/Runtime/reshade`) into `<data_dir>/graphics/dgVoodoo2-2.87.6`.
+/// and `<v1_root>/Runtime/reshade`) into the active managed folder.
 ///
 /// Returns `true` if `dgVoodoo2` was newly migrated and is now installed.
 pub fn migrate_v1_dgvoodoo_and_reshade(
@@ -127,8 +291,9 @@ pub fn migrate_v1_dgvoodoo_and_reshade(
         data_dir,
         host_exe,
         reshade_enabled,
-        DG_D3D8_SHA256,
-        DG_CPL_SHA256,
+        DG_2876.d3d8,
+        DG_2876.cpl,
+        DG_CONF_PAST_SEEDS,
     )
 }
 
@@ -139,9 +304,11 @@ pub(super) fn migrate_v1_dgvoodoo_and_reshade_inner(
     reshade_enabled: bool,
     expected_d3d8_sha256: &str,
     expected_cpl_sha256: &str,
+    seeds: &[&str],
 ) -> bool {
     let dst = dgvoodoo_dir(data_dir);
     let already_installed = dgvoodoo_installed(&dst);
+    let prepare_dst = || fs::create_dir_all(data_dir).and_then(|()| create_dirs_confined(data_dir, &dst));
 
     if !already_installed {
         let candidates = [
@@ -170,50 +337,59 @@ pub(super) fn migrate_v1_dgvoodoo_and_reshade_inner(
             if !sha256_hex(&dll_bytes).eq_ignore_ascii_case(expected_d3d8_sha256) {
                 continue;
             }
+            if !fs::metadata(&src_conf).is_ok_and(|m| m.len() <= MAX_INI_BYTES) {
+                continue;
+            }
             let Ok(conf_bytes) = fs::read(&src_conf) else {
                 continue;
             };
             let Ok(host_bytes) = fs::read(host_exe) else {
                 continue;
             };
-            if fs::create_dir_all(&dst).is_err() {
+            if prepare_dst().is_err() {
                 continue;
             }
-            if write_private_atomic(&dst.join("D3D8.dll"), &dll_bytes).is_err() {
+            // Startup can revisit migration after removal or a partial install.
+            // Only fill missing files. Never adopt a different renderer as stock.
+            let renderer = dst.join("D3D8.dll");
+            if is_real_file(&renderer) {
+                if verify_file_sha256_hex(&renderer, expected_d3d8_sha256).is_err() {
+                    continue;
+                }
+            } else if publish_graphics_file(&renderer, &dll_bytes).is_err() {
                 continue;
             }
             let src_cpl = src.join("dgVoodooCpl.exe");
-            if is_real_file(&src_cpl)
+            let dst_cpl = dst.join("dgVoodooCpl.exe");
+            if !is_real_file(&dst_cpl) && is_real_file(&src_cpl)
                 && let Ok(cpl_bytes) = fs::read(&src_cpl)
                 && sha256_hex(&cpl_bytes).eq_ignore_ascii_case(expected_cpl_sha256)
             {
-                let _ = write_private_atomic(&dst.join("dgVoodooCpl.exe"), &cpl_bytes);
+                let _ = publish_graphics_file(&dst_cpl, &cpl_bytes);
             }
             let src_stock = src.join("dgVoodoo.conf.stock");
-            let stock_ref = if is_real_file(&src_stock) {
-                fs::read_to_string(&src_stock).ok()
+            // A changed comment or an unrelated key still belongs to the player.
+            // Never teach Reset to restore custom values.
+            let stock_ref = is_real_file(&src_stock)
+                .then(|| read_text_ini(&src_stock).ok())
+                .flatten()
+                .filter(|text| is_seed(text.as_bytes(), seeds));
+            let (conf_out, default_out) = if is_seed(&conf_bytes, seeds) {
+                let tuned = baseline(&String::from_utf8_lossy(&conf_bytes));
+                (tuned.as_bytes().to_vec(), tuned)
             } else {
-                None
+                let default = stock_ref.as_deref().map(baseline)
+                    .unwrap_or_else(|| FALLBACK_TUNED_DG_DEFAULT_CONF.to_owned());
+                (conf_bytes, default)
             };
-            let (conf_out, default_out) = {
-                let conf_text = String::from_utf8_lossy(&conf_bytes);
-                let untouched = is_untouched_stock_conf(&conf_bytes, stock_ref.as_deref());
-                let default_out = match stock_ref.as_deref() {
-                    Some(stock) => baseline(stock),
-                    None if untouched => baseline(&conf_text),
-                    None => FALLBACK_TUNED_DG_DEFAULT_CONF.to_string(),
-                };
-                let conf_out = if untouched {
-                    baseline(&conf_text).into_bytes()
-                } else {
-                    conf_bytes.clone()
-                };
-                (conf_out, default_out)
-            };
-            if write_private_atomic(&dst.join("dgVoodoo.conf"), &conf_out).is_err() {
+            let config = dst.join("dgVoodoo.conf");
+            if !is_real_file(&config) && publish_graphics_file(&config, &conf_out).is_err() {
                 continue;
             }
-            let _ = write_private_atomic(&dst.join("dgVoodoo.default.conf"), default_out.as_bytes());
+            let default = dst.join("dgVoodoo.default.conf");
+            if !is_real_file(&default) {
+                let _ = publish_graphics_file(&default, default_out.as_bytes());
+            }
             let dst_host = dst.join("pol.exe");
             if write_host_exe_resilient(&dst_host, &host_bytes).is_err() {
                 continue;
@@ -228,27 +404,39 @@ pub(super) fn migrate_v1_dgvoodoo_and_reshade_inner(
         let src_ini = v1_reshade.join("ReShade.ini");
         let src_shaders = v1_reshade.join("reshade-shaders");
         let has_any = src_dxgi.is_file() || src_ini.is_file() || src_shaders.is_dir();
-        if has_any && fs::create_dir_all(&dst).is_ok() {
+        if has_any && prepare_dst().is_ok() {
+            // Only the copy being imported inherits the v1 setting. Existing
+            // DXGI or D3D11 proxies belong to the player's current installation.
             if is_real_file(&src_dxgi)
-                && !dst.join("dxgi.dll").exists()
-                && !dst.join("dxgi.dll.disabled").exists()
+                && ["dxgi.dll", "dxgi.dll.disabled", "d3d11.dll", "d3d11.dll.disabled"]
+                    .iter()
+                    .all(|name| {
+                        fs::symlink_metadata(join_case_insensitive(&dst, name.as_ref()))
+                            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                    })
+                && let Ok(bytes) = fs::read(&src_dxgi)
             {
-                let _ = fs::copy(&src_dxgi, dst.join("dxgi.dll"));
+                let name = if reshade_enabled { "dxgi.dll" } else { "dxgi.dll.disabled" };
+                let _ = publish_graphics_file(&dst.join(name), &bytes);
             }
-            if is_real_file(&src_ini) && !dst.join("ReShade.ini").exists() {
-                let _ = fs::copy(&src_ini, dst.join("ReShade.ini"));
+            let ini = join_case_insensitive(&dst, "ReShade.ini".as_ref());
+            if is_real_file(&src_ini)
+                && fs::symlink_metadata(&ini).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                && let Ok(bytes) = fs::read(&src_ini)
+            {
+                let _ = publish_graphics_file(&ini, &bytes);
             }
-            if src_shaders.is_dir() && !dst.join("reshade-shaders").exists() {
+            let shaders = join_case_insensitive(&dst, "reshade-shaders".as_ref());
+            if crate::util::is_real_dir(&src_shaders) && fs::create_dir(&shaders).is_ok() {
                 let opts = TreeCopyOpts {
                     max_depth: MAX_COPY_DEPTH,
                     reject_src_symlinks: false,
-                    reject_dst_symlinks: false,
                     ignore_io_errors: true,
                     ..TreeCopyOpts::default()
                 };
                 let _ = copy_tree_with(
                     &src_shaders,
-                    &dst.join("reshade-shaders"),
+                    &shaders,
                     &opts,
                     |_, dst_path, is_dir| {
                         if is_dir || !dst_path.exists() {
@@ -259,7 +447,6 @@ pub(super) fn migrate_v1_dgvoodoo_and_reshade_inner(
                     },
                 );
             }
-            let _ = set_reshade_enabled(data_dir, reshade_enabled);
         }
     }
 

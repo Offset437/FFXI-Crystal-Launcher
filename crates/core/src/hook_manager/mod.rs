@@ -65,6 +65,10 @@ pub struct HookGithubTracking {
     pub new_capabilities_warning: Vec<CapabilityFlag>,
 }
 
+/// Positive observations only. A missing badge says nothing about update eligibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookItemStatus { Modified, Protected, UpdateAvailable }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookManagedItem {
     pub id: String,
@@ -84,6 +88,7 @@ pub struct HookManagedItem {
     pub has_data_dir: bool,
     pub url: Option<String>,
     pub github: Option<HookGithubTracking>,
+    pub status: Option<HookItemStatus>,
 }
 
 /// Parsed display-override fields of a Windower 4 `<profile>` for cached conflict diagnostics.
@@ -275,6 +280,87 @@ pub fn is_safe_hook_item_name(name: &str) -> bool {
     !is_reserved_windows_device_stem(name)
 }
 
+/// Both tools promise to keep player data on explicit uninstall. Resolve aliases
+/// before changing autoload, and never remove a file still required by a locked profile.
+fn uninstall_hook_item(
+    root: &Path,
+    kind: HookItemKind,
+    name: &str,
+    disable: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    use crate::util::{case_conflict, is_real_dir, reject_symlinks_in_tree};
+    use std::fs;
+
+    let (folder, filename) = match kind {
+        HookItemKind::Addon => ("addons", name.to_owned()),
+        HookItemKind::Plugin => ("plugins", format!("{name}.dll")),
+        HookItemKind::PolPlugin => ("polplugins", format!("{name}.dll")),
+    };
+    let dir = join_case_insensitive(root, folder.as_ref());
+    let target = join_case_insensitive(&dir, filename.as_ref());
+    if case_conflict(&dir).unwrap_or(true) || case_conflict(&target).unwrap_or(true) {
+        return Err(format!("Could not identify a unique {folder}/{filename}."));
+    }
+    let canon_root = canonicalize_with_tail_no_symlink(root)?;
+    let canon_dir = canonicalize_with_tail_no_symlink(&dir)?;
+    let canon_target = canonicalize_with_tail_no_symlink(&target)?;
+    if !canon_dir.starts_with(&canon_root)
+        || canon_dir == canon_root
+        || !canon_target.starts_with(&canon_dir)
+        || canon_target == canon_dir
+    {
+        return Err(format!("Refused unconfined {folder}/{filename}."));
+    }
+    if !target
+        .try_exists()
+        .map_err(|e| format!("Inspect '{name}' failed: {e}"))?
+    {
+        return disable();
+    }
+    if kind != HookItemKind::Addon {
+        if !is_real_file(&target) {
+            return Err(format!("Invalid plugin '{filename}'."));
+        }
+        disable()?;
+        return fs::remove_file(&target).map_err(|e| format!("Remove '{filename}' failed: {e}"));
+    }
+    if !is_real_dir(&target) {
+        return Err(format!("Invalid addon '{name}'."));
+    }
+    let remove = || -> std::io::Result<()> {
+        let mut kept = false;
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(&target)? {
+            let entry = entry?;
+            let item = entry.file_name();
+            if item.eq_ignore_ascii_case("data") || item.eq_ignore_ascii_case("settings.xml") {
+                kept = true;
+                continue;
+            }
+            let ty = entry.file_type()?;
+            if ty.is_dir() {
+                reject_symlinks_in_tree(&entry.path())?;
+            } else if !ty.is_file() {
+                return Err(std::io::Error::other("Unrecognized addon entry"));
+            }
+            entries.push((entry.path(), ty.is_dir()));
+        }
+        disable().map_err(std::io::Error::other)?;
+        for (path, is_dir) in entries {
+            if is_dir {
+                fs::remove_dir_all(path)?;
+            } else {
+                fs::remove_file(path)?;
+            }
+        }
+        if !kept {
+            fs::remove_dir(&target)?;
+        }
+        Ok(())
+    };
+    remove().map_err(|e| format!("Remove '{name}' failed: {e}"))
+}
+
 pub(crate) fn is_safe_http_url(raw: &str) -> bool {
     let s = raw.trim();
     if s.is_empty() || s.len() > 512 || s.bytes().any(|b| b <= 0x20 || b == 0x7f) { return false; }
@@ -333,15 +419,21 @@ pub fn parse_lua_addon_meta(src: &str) -> LuaAddonMeta {
 }
 
 pub(crate) fn read_lua_addon_meta_file(path: &Path) -> LuaAddonMeta {
-    if !is_real_file(path) { return LuaAddonMeta::default(); }
+    read_lua_addon_with_content(path).0
+}
+
+/// Reuse the bounded metadata read for a change indicator only if it reached EOF.
+fn read_lua_addon_with_content(path: &Path) -> (LuaAddonMeta, Option<Vec<u8>>) {
+    if !is_real_file(path) { return Default::default(); }
     let mut buf = Vec::with_capacity(4096);
-    let Ok(f) = File::open(path) else { return LuaAddonMeta::default(); };
-    if f.take(LUA_META_MAX_BYTES as u64).read_to_end(&mut buf).is_err() { return LuaAddonMeta::default(); }
-    match std::str::from_utf8(&buf) {
+    let Ok(f) = File::open(path) else { return Default::default(); };
+    if f.take(LUA_META_MAX_BYTES as u64).read_to_end(&mut buf).is_err() { return Default::default(); }
+    let meta = match std::str::from_utf8(&buf) {
         Ok(s) => parse_lua_addon_meta(s),
         Err(e) if e.error_len().is_none() => parse_lua_addon_meta(&String::from_utf8_lossy(&buf[..e.valid_up_to()])),
         Err(_) => parse_lua_addon_meta(&String::from_utf8_lossy(&buf)),
-    }
+    };
+    (meta, (buf.len() < LUA_META_MAX_BYTES).then_some(buf))
 }
 
 pub(super) fn match_long_bracket(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {

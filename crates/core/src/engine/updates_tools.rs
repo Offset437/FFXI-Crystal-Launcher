@@ -1,5 +1,6 @@
+use super::installer_jobs::InstallTarget;
 use super::types::{AccountLamp, PrelaunchUpdateGate};
-use super::Engine;
+use super::{Engine, RetailStatusReply};
 use crate::backups::{create_backup, list_backups};
 use crate::config::Installation;
 use crate::installer::ToolInstallProgress;
@@ -14,15 +15,29 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 
+impl RetailStatusReply {
+    pub(super) fn from_job(
+        id: String,
+        force_repair: bool,
+        result: Result<InstallUpdateStatus, UpdaterError>,
+    ) -> Self {
+        let status = match result {
+            Ok(status) if force_repair => return Self::Repaired(id, status),
+            Ok(status) => status,
+            Err(UpdaterError::Cancelled) => InstallUpdateStatus::Unknown,
+            Err(UpdaterError::Registration(_)) => InstallUpdateStatus::RegistrationFailed,
+            Err(err) => InstallUpdateStatus::Error(err.to_string()),
+        };
+        Self::Status(id, status)
+    }
+}
+
 impl Engine {
     pub(super) fn install_exists_on_disk(inst: &Installation) -> bool {
         Path::new(&inst.ffxi_dir).is_dir() && Path::new(&inst.pol_dir).is_dir()
     }
 
     pub(super) fn prelaunch_update_gate(&self, inst: &Installation) -> PrelaunchUpdateGate {
-        if inst.patch_locked || !Self::install_exists_on_disk(inst) {
-            return PrelaunchUpdateGate::Ready;
-        }
         if self
             .update_job
             .as_ref()
@@ -30,13 +45,16 @@ impl Engine {
         {
             return PrelaunchUpdateGate::NeedsUpdate;
         }
+        if inst.patch_locked || !Self::install_exists_on_disk(inst) {
+            return PrelaunchUpdateGate::Ready;
+        }
         if !has_patch_ver_files(inst) {
             return PrelaunchUpdateGate::NeedsUpdate;
         }
         match self.install_update_status.get(&inst.id) {
-            Some(InstallUpdateStatus::UpToDate { .. }) | Some(InstallUpdateStatus::Error(_)) => {
-                PrelaunchUpdateGate::Ready
-            }
+            Some(InstallUpdateStatus::UpToDate { .. }
+                | InstallUpdateStatus::RegistrationFailed
+                | InstallUpdateStatus::Error(_)) => PrelaunchUpdateGate::Ready,
             Some(InstallUpdateStatus::Checking) => PrelaunchUpdateGate::WaitForInFlightCheck,
             Some(InstallUpdateStatus::UpdateAvailable { .. }) => PrelaunchUpdateGate::NeedsUpdate,
             Some(InstallUpdateStatus::Unknown) | None => PrelaunchUpdateGate::StartCheckAndWait,
@@ -123,6 +141,13 @@ impl Engine {
         else {
             return;
         };
+        if self.setup_writing_to(&inst) {
+            self.logs.warn(
+                "updater",
+                "Wait for setup to finish before checking these files.",
+            );
+            return;
+        }
         if inst.patch_locked {
             self.logs.warn(
                 "updater",
@@ -131,6 +156,7 @@ impl Engine {
             return;
         }
         self.update_cancel.store(false, Ordering::Release);
+        self.update_target = Some(InstallTarget::client(&inst, false));
         self.update_job = Some(UpdateJobProgress {
             install_id: inst.id.clone(),
             install_name: inst.name.clone(),
@@ -187,15 +213,22 @@ impl Engine {
                 }
             })
         {
+            self.update_target = None;
             self.update_job = None;
             self.logs
                 .error("updater", format!("Failed to spawn verify thread: {err}"));
         }
     }
 
+    // A version check cannot confirm whether COM registration has been repaired.
+    fn mark_retail_checking(&mut self, id: &str) {
+        if !matches!(self.install_update_status.get(id), Some(InstallUpdateStatus::RegistrationFailed)) {
+            self.install_update_status.insert(id.into(), InstallUpdateStatus::Checking);
+        }
+    }
+
     pub(super) fn spawn_retail_update_check_for(&mut self, inst: Installation) {
-        self.install_update_status
-            .insert(inst.id.clone(), InstallUpdateStatus::Checking);
+        self.mark_retail_checking(&inst.id);
         let tx = self.update_status_tx.clone();
         std::thread::Builder::new()
             .name("crystal-polp-check".into())
@@ -204,7 +237,7 @@ impl Engine {
                     Ok(s) => s,
                     Err(err) => InstallUpdateStatus::Error(err.to_string()),
                 };
-                let _ = tx.send((inst.id, status));
+                let _ = tx.send(RetailStatusReply::Status(inst.id, status));
             })
             .ok();
     }
@@ -221,8 +254,7 @@ impl Engine {
             return;
         }
         for inst in &retail_installs {
-            self.install_update_status
-                .insert(inst.id.clone(), InstallUpdateStatus::Checking);
+            self.mark_retail_checking(&inst.id);
         }
         let tx = self.update_status_tx.clone();
         std::thread::Builder::new()
@@ -233,7 +265,7 @@ impl Engine {
                         Ok(s) => s,
                         Err(err) => InstallUpdateStatus::Error(err.to_string()),
                     };
-                    let _ = tx.send((inst.id, status));
+                    let _ = tx.send(RetailStatusReply::Status(inst.id, status));
                 }
             })
             .ok();
@@ -245,6 +277,45 @@ impl Engine {
         launch_after: Vec<usize>,
         force_repair: bool,
     ) {
+        let Some(inst) = self
+            .config
+            .installations
+            .iter()
+            .find(|i| i.id == inst_id)
+            .cloned()
+        else {
+            self.reset_session_status_prefix(&launch_after, "Updating");
+            self.logs
+                .error("updater", format!("Installation '{inst_id}' not found"));
+            return;
+        };
+        let target = InstallTarget::client(&inst, force_repair);
+        let installing_deps = target.uses_drive(self.windower_deps_drive.as_deref());
+        if installing_deps || self.active_setup().is_some_and(|setup| setup.overlaps(&target))
+        {
+            self.reset_session_status_prefix(&launch_after, "Updating");
+            self.logs.warn(
+                "updater",
+                if installing_deps {
+                    "Wait for the Windower dependency installer to finish."
+                } else {
+                    "Wait for setup to finish before updating these files."
+                },
+            );
+            return;
+        }
+        if inst.patch_locked || self.protected_files(&target) {
+            self.reset_session_status_prefix(&launch_after, "Updating");
+            self.logs.warn(
+                "updater",
+                format!(
+                    "Blocked Retail update for '{}': game or viewer files are patch-locked",
+                    inst.name
+                ),
+            );
+            return;
+        }
+
         if self.update_job.as_ref().is_some_and(|j| j.active) {
             if !launch_after.is_empty() {
                 let entry = self
@@ -268,36 +339,7 @@ impl Engine {
             return;
         }
 
-        let Some(inst) = self
-            .config
-            .installations
-            .iter()
-            .find(|i| i.id == inst_id)
-            .cloned()
-        else {
-            self.reset_session_status_prefix(&launch_after, "Updating");
-            self.logs
-                .error("updater", format!("Installation '{inst_id}' not found"));
-            return;
-        };
-        if inst.patch_locked {
-            self.reset_session_status_prefix(&launch_after, "Updating");
-            self.logs.warn(
-                "updater",
-                format!("Blocked Retail update on patch-locked install '{}'", inst.name),
-            );
-            return;
-        }
-
-        // Refuse to overwrite files while any account on this installation is currently in-game.
-        // Background pre-sign-in / warm-standby / OTP-waiting hosts are stopped cleanly below.
-        let active_on_install = self.config.accounts.iter().any(|a| {
-            a.install_id == inst.id
-                && self.sessions.get(&a.id).is_some_and(|s| {
-                    s.is_live_game() && !s.status_text.starts_with("Updating")
-                })
-        });
-        if active_on_install {
+        if !self.release_install_clients(&target) {
             self.reset_session_status_prefix(&launch_after, "Updating");
             self.logs.warn(
                 "updater",
@@ -308,9 +350,6 @@ impl Engine {
             );
             return;
         }
-
-        // Release any warm-standby or pre-signed-in idle hosts so Windows never holds a DLL lock while patching.
-        self.stop_and_wait_idle_hosts_for_install(&inst.id);
 
         let known_needs_patch = !has_patch_ver_files(&inst)
             || self
@@ -353,8 +392,8 @@ impl Engine {
             }
         }
 
-        self.install_update_status
-            .insert(inst.id.clone(), InstallUpdateStatus::Checking);
+        self.mark_retail_checking(&inst.id);
+        self.update_target = Some(target);
         self.update_cancel.store(false, Ordering::Release);
         self.update_job = Some(UpdateJobProgress {
             install_id: inst.id.clone(),
@@ -380,7 +419,6 @@ impl Engine {
         let cancel = Arc::clone(&self.update_cancel);
         let tx = self.update_tx.clone();
         let status_tx = self.update_status_tx.clone();
-        let logs = self.logs.clone();
         let label = if force_repair { "repair" } else { "auto-update" };
         self.logs.info(
             "updater",
@@ -391,41 +429,15 @@ impl Engine {
             .name("crystal-polp-updater".into())
             .spawn(move || {
                 let res = if force_repair {
-                    run_retail_polp_repair(&inst, cancel, tx.clone())
+                    run_retail_polp_repair(&inst, cancel, tx)
                 } else {
-                    run_retail_polp_update(&inst, cancel, tx.clone())
+                    run_retail_polp_update(&inst, cancel, tx)
                 };
-                match res {
-                    Ok(status) => {
-                        let _ = status_tx.send((inst.id, status));
-                    }
-                    Err(UpdaterError::Cancelled) => {
-                        let _ = tx.send(UpdateJobProgress::terminal(
-                            inst.id.clone(),
-                            inst.name.clone(),
-                            "Update cancelled",
-                            false,
-                            0,
-                            Some("Update cancelled".into()),
-                        ));
-                        let _ = status_tx.send((inst.id, InstallUpdateStatus::Unknown));
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        logs.error("updater", format!("Auto-update failed: {msg}"));
-                        let _ = tx.send(UpdateJobProgress::terminal(
-                            inst.id.clone(),
-                            inst.name.clone(),
-                            "Update failed",
-                            false,
-                            0,
-                            Some(format!("Update failed: {msg}")),
-                        ));
-                        let _ = status_tx.send((inst.id, InstallUpdateStatus::Error(msg)));
-                    }
-                }
+                // The job owns terminal progress, including errors before the first file.
+                let _ = status_tx.send(RetailStatusReply::from_job(inst.id, force_repair, res));
             })
         {
+            self.update_target = None;
             self.update_job = None;
             if let Some(queued) = self.pending_launch_after_update.remove(&inst_id_for_fallback) {
                 self.reset_session_status_prefix(&queued, "Updating");
@@ -447,6 +459,9 @@ impl Engine {
             if queued.is_empty() {
                 continue;
             }
+            // Queuing Play marks parked accounts Working. Release that temporary
+            // lamp before checking for a live game and stopping idle hosts.
+            self.reset_session_status_prefix(&queued, "Updating…");
             self.start_retail_job(next_inst_id, queued, false);
             started_any = true;
         }

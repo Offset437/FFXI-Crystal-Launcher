@@ -23,6 +23,7 @@ use crate::widgets::{
 };
 use crate::{open_url_in_browser, CrystalApp, Page};
 use crystal_core::locale::fmt;
+use crystal_core::hook_manager::HookItemStatus;
 use crystal_core::{
     is_japanese, phrase, t, AppSnapshot, EngineAction, HookItemKind, HookItemSource,
     HookManagedItem, HookManagerInventory, HookManagerTool, WindowerProfileSummary,
@@ -107,6 +108,25 @@ impl CrystalApp {
     }
 }
 
+// These bordered controls need a stronger hover than the standard icon button.
+// GPUI allows one hover style per element.
+pub(super) fn addon_icon_frame(
+    id: impl Into<ElementId>,
+    enabled: bool,
+    theme: SkylineTheme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let button = div().id(id).border_1().flex().items_center().justify_center();
+    if enabled {
+        button.cursor_pointer()
+            .hover(move |s| s.bg(theme.fill2).border_color(theme.line))
+            .active(move |s| s.bg(theme.fill2).opacity(0.82))
+            .on_click(on_click)
+    } else {
+        button.cursor_default()
+    }
+}
+
 fn toolbar_icon_btn(
     id: &'static str,
     icon_path: &'static str,
@@ -114,9 +134,11 @@ fn toolbar_icon_btn(
     theme: SkylineTheme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let btn = icon_btn(id, icon_path, (15.0, 15.0), (34.0, 34.0), if enabled { theme.ink2 } else { theme.faint }, theme, on_click)
-        .rounded(px(8.0)).border_1().border_color(theme.line).bg(theme.fill);
-    if enabled { btn.hover(move |s| s.bg(theme.fill2)) } else { btn.opacity(0.45).cursor_default() }
+    addon_icon_frame(id, enabled, theme, on_click)
+        .w(px(34.0)).h(px(34.0))
+        .rounded(px(8.0)).border_color(theme.line).bg(theme.fill)
+        .opacity(if enabled { 1.0 } else { 0.45 })
+        .child(icon(icon_path, 15.0, 15.0, if enabled { theme.ink2 } else { theme.faint }))
 }
 
 struct ItemRowCtx<'a> {
@@ -157,7 +179,8 @@ pub(super) fn render_addons_pane(
         )
         .child(
             hstack(8.0)
-                .flex_shrink_0()
+                .flex_wrap()
+                .max_w(relative(1.0))
                 .child(seg_options(
                     "addons-tool-seg",
                     34.0,
@@ -168,7 +191,7 @@ pub(super) fn render_addons_pane(
                     theme,
                     |tool, this, cx| { this.addons_ui.select_tool(tool); cx.notify(); },
                     cx,
-                ).min_w(px(288.0)))
+                ).w(px(288.0)).max_w(relative(1.0)))
                 .child(toolbar_icon_btn("addons-refresh-btn", "icons/refresh.svg", true, theme, cx.listener(|this, _, _, cx| {
                     this.addons_ui.dismissed_notice = None;
                     this.dispatch(EngineAction::RefreshHookManager { fetch_catalog: false }, cx);
@@ -471,6 +494,21 @@ fn render_not_detected_card(tool: HookManagerTool, theme: SkylineTheme, cx: &mut
         )
 }
 
+fn windower_status(item: &HookManagedItem) -> Option<&'static str> {
+    if !item.installed {
+        return None;
+    }
+    match item.status {
+        Some(HookItemStatus::Modified) => Some(t("Modified · protected")),
+        Some(HookItemStatus::Protected) => Some(t("Protected last update")),
+        Some(HookItemStatus::UpdateAvailable) => Some(t("Update available")),
+        None if item.github.as_ref().is_some_and(|g| g.update_available_sha.is_some()) => {
+            Some(t("Repository update"))
+        }
+        None => None,
+    }
+}
+
 fn render_item_row(row_idx: usize, item: &HookManagedItem, ctx: &ItemRowCtx<'_>, cx: &mut Context<CrystalApp>) -> Div {
     let (theme, tool, kind, raw_name, enabled_now) = (ctx.theme, ctx.tool, item.kind, &item.name, item.enabled);
     let clean_name = sanitize_ui_text(&item.name, 64, false);
@@ -508,6 +546,7 @@ fn render_item_row(row_idx: usize, item: &HookManagedItem, ctx: &ItemRowCtx<'_>,
     let any_busy = ctx.any_install_busy;
     let gh = item.github.as_ref();
     let gh_has_update = gh.is_some_and(|g| g.update_available_sha.is_some());
+    let status = if tool == HookManagerTool::Windower4 { windower_status(item) } else { None };
     let gh_cap_warn = gh.filter(|g| !g.new_capabilities_warning.is_empty());
     let gh_compare_url = gh.and_then(|g| g.compare_url.as_deref()).and_then(validate_safe_browser_url).map(str::to_string);
 
@@ -520,7 +559,7 @@ fn render_item_row(row_idx: usize, item: &HookManagedItem, ctx: &ItemRowCtx<'_>,
                 .flex_wrap()
                 .child(
                     vstack(3.0)
-                        .flex_1().min_w_0()
+                        .flex_1().min_w(px(164.0))
                         .child(
                             hstack(6.0)
                                 .flex_wrap()
@@ -528,7 +567,7 @@ fn render_item_row(row_idx: usize, item: &HookManagedItem, ctx: &ItemRowCtx<'_>,
                                     r.child(render_exec_rank_badge(rank, theme))
                                 })
                                 .child(pill_badge(kind_lbl, kind_tone, !is_japanese()))
-                                .child(bold_txt(13.0, theme.ink, clean_name.clone()).whitespace_nowrap())
+                                .child(bold_txt(13.0, theme.ink, clean_name.clone()).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis())
                                 .when(!ver_label.is_empty(), |r| {
                                     r.child(
                                         mono_txt(10.5, theme.faint, ver_label)
@@ -536,7 +575,14 @@ fn render_item_row(row_idx: usize, item: &HookManagedItem, ctx: &ItemRowCtx<'_>,
                                             .bg(theme.field).border_1().border_color(theme.hairline).whitespace_nowrap(),
                                     )
                                 })
-                                .when(!clean_author.is_empty(), |r| r.child(txt(11.5, theme.faint, fmt::hook_author_by(&clean_author)).whitespace_nowrap()))
+                                .when_some(status, |r, label| {
+                                    let tone = match item.status {
+                                        Some(HookItemStatus::Modified | HookItemStatus::Protected) => theme.gold,
+                                        _ => theme.ice,
+                                    };
+                                    r.child(pill_badge(label, tone, !is_japanese()))
+                                })
+                                .when(!clean_author.is_empty(), |r| r.child(txt(11.5, theme.faint, fmt::hook_author_by(&clean_author)).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()))
                                 .when(item.source == HookItemSource::Required, |r| r.child(pill_badge(t("Required"), theme.gold, !is_japanese())))
                                 .when(gh.is_some(), |r| r.child(pill_badge("GitHub", theme.ice, !is_japanese())))
                                 .when(gh.is_none() && item.source == HookItemSource::Custom, |r| r.child(pill_badge(t("Custom"), theme.sub, !is_japanese())))
@@ -558,7 +604,8 @@ fn render_item_row(row_idx: usize, item: &HookManagedItem, ctx: &ItemRowCtx<'_>,
                 )
                 .child(
                     hstack(6.0)
-                        .flex_shrink_0()
+                        .flex_wrap()
+                        .max_w(relative(1.0))
                         .when(item.has_data_dir, |r| {
                             let data_name = raw_name.clone();
                             r.child(icon_btn(SharedString::from(format!("addons-data-{row_idx}")), "icons/folder.svg", (14.0, 14.0), (28.0, 28.0), theme.sub, theme, cx.listener(move |this, _, _, cx| {
@@ -595,7 +642,15 @@ fn render_item_row(row_idx: usize, item: &HookManagedItem, ctx: &ItemRowCtx<'_>,
                                             SharedString::from(format!("addons-gh-upd-{row_idx}")),
                                             lbl,
                                             !any_busy && !needs_cap_approval,
-                                            theme,
+                                            if needs_cap_approval {
+                                                SkylineTheme {
+                                                    line: theme.warn,
+                                                    fill: theme.warn.opacity(0.18),
+                                                    fill2: theme.warn.opacity(0.28),
+                                                    ink: theme.warn,
+                                                    ..theme
+                                                }
+                                            } else { theme },
                                             cx.listener(move |this, _, _, cx| {
                                                 if any_busy { return; }
                                                 this.addons_ui.dismissed_notice = None;
@@ -611,12 +666,6 @@ fn render_item_row(row_idx: usize, item: &HookManagedItem, ctx: &ItemRowCtx<'_>,
                                             }),
                                         )
                                         .whitespace_nowrap()
-                                        .when(needs_cap_approval, |b| {
-                                            b.border_color(theme.warn)
-                                                .bg(theme.warn.opacity(0.18))
-                                                .text_color(theme.warn)
-                                                .hover(move |s| s.bg(theme.warn.opacity(0.28)).text_color(theme.warn))
-                                        })
                                         .when(any_busy, |b| b.opacity(0.55).cursor_default()),
                                     )
                                 }
@@ -714,8 +763,22 @@ mod tests {
             id: name.to_ascii_lowercase(), name: name.into(), kind, source: HookItemSource::Official,
             installed, enabled, via_init_txt: false, autoload_order: None, init_txt_order: None,
             version: String::new(), author: String::new(), description: String::new(),
-            has_data_dir: false, url: None, github: None,
+            has_data_dir: false, url: None, github: None, status: None,
         }
+    }
+
+    #[core::prelude::v1::test]
+    fn windower_status_only_labels_installed_items_with_evidence() {
+        let mut item = mk_item("Example", HookItemKind::Addon, true, false);
+        assert_eq!(windower_status(&item), None);
+        item.status = Some(HookItemStatus::Modified);
+        assert_eq!(windower_status(&item), Some(t("Modified · protected")));
+        item.status = Some(HookItemStatus::Protected);
+        assert_eq!(windower_status(&item), Some(t("Protected last update")));
+        item.status = Some(HookItemStatus::UpdateAvailable);
+        assert_eq!(windower_status(&item), Some(t("Update available")));
+        item.installed = false;
+        assert_eq!(windower_status(&item), None);
     }
 
     #[core::prelude::v1::test]

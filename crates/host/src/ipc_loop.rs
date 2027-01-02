@@ -457,6 +457,29 @@ fn sibling_spawn_event(request_id: u64, res: Result<u32, String>) -> HostEvent {
 }
 
 /// Shared graceful stop path for `HostCommand::Shutdown` and `HostCommand::SignOut`.
+/// Preserve code 0 so the launcher won't relaunch a game the user closed.
+/// Report the timeout without waiting on a stuck IPC writer.
+fn report_shutdown_timeout(
+    writer: &Arc<Mutex<Option<TcpStream>>>,
+    posted: Option<bool>,
+    progress: &crate::crash::ShutdownProgress,
+) {
+    let mut status = crate::crash::StackBuf::<256>::new();
+    status.push_str_trunc(match posted {
+        Some(true) => "WM_CLOSE posted",
+        Some(false) => "WM_CLOSE post failed",
+        None => "no game window at shutdown",
+    });
+    progress.append(&mut status);
+    try_send_stack_warn_log(
+        writer,
+        "Shutdown watchdog forced exit after 4s (code 0). ",
+        status.as_str(),
+        None,
+    );
+    try_send_exit_and_close(writer, 0);
+}
+
 /// Arms the 4 s hard-exit watchdog while keeping `crystal-ipc-rx` open to accept `ForceTerminate`.
 fn initiate_graceful_stop(
     ctx: &IpcRxContext,
@@ -464,20 +487,23 @@ fn initiate_graceful_stop(
     watchdog_armed: &mut bool,
 ) {
     crate::crash::set_shutdown_teardown(true);
+    ctx.eco.set_mode(crystal_ipc::EcoMode::Full);
     ctx.eco.set_mute_in_background(false);
     dsound_proxy::notify_audio_state_changed();
     ctx.shutdown_requested.store(true, Ordering::Release);
-    ctx.eco.wake_pacer();
     cancel_otp_mailbox(&ctx.otp_box);
     cancel_deferred_sqex(&ctx.deferred_sqex_box);
     let _ = ctx.ctrl_tx.send(control);
-    if ctx.gfx.game_hwnd.load(Ordering::Relaxed) != 0 {
-        if !ctx.gfx.is_passthrough_only() && ctx.gfx.window_hidden.load(Ordering::Acquire) {
+    let posted = if ctx.gfx.game_hwnd.load(Ordering::Acquire) != 0 {
+        if ctx.gfx.window_hidden.load(Ordering::Acquire) {
             ctx.gfx.set_window_visible(true);
         }
         send_event(&ctx.writer, &HostEvent::Stage(RuntimeStage::SigningOut));
-        let _ = ctx.gfx.post_close();
-    }
+        Some(ctx.gfx.post_close())
+    } else {
+        None
+    };
+    ctx.eco.wake_pacer();
     // Always arm a bounded hard-exit watchdog and keep the IPC RX loop alive so `ForceTerminate`
     // remains reachable even if `polcore` stalls during pre-game `SLOT_PUMP_LOGOUT`.
     if !*watchdog_armed {
@@ -487,7 +513,9 @@ fn initiate_graceful_stop(
             .name("crystal-shutdown-watchdog".into())
             .spawn(move || {
                 std::thread::sleep(Duration::from_millis(4000));
-                send_exit_and_close(&wd_writer, 0);
+                #[cfg(all(windows, target_arch = "x86"))]
+                crate::windower_exit::native::try_cleanup();
+                report_shutdown_timeout(&wd_writer, posted, &crate::crash::GAME_EXIT);
                 com::force_exit();
             });
     }
@@ -622,12 +650,7 @@ pub fn spawn_ipc_rx_thread(mut ctx: IpcRxContext) -> std::io::Result<()> {
                         }
                         HostCommand::SetEcoMode(mode) => {
                             ctx.eco.clear_summon_grace();
-                            let effective = if ctx.gfx.is_passthrough_only() {
-                                crystal_ipc::EcoMode::Full
-                            } else {
-                                *mode
-                            };
-                            ctx.eco.set_mode(effective);
+                            ctx.eco.set_mode(*mode);
                             dsound_proxy::notify_audio_state_changed();
                             ctx.gfx.sync_window_visibility();
                             emit_telemetry_if_hwnd(&ctx.writer, &ctx.gfx);
@@ -706,6 +729,20 @@ pub fn spawn_ipc_rx_thread(mut ctx: IpcRxContext) -> std::io::Result<()> {
                             ctx.gfx.resize_window_only(*width, *height);
                         }
                         HostCommand::Shutdown => {
+                            // An in-world logout normally takes 30 seconds and can be cancelled.
+                            // Keep IPC alive for Force stop and don't arm the window-close watchdog.
+                            #[cfg(all(windows, target_arch = "x86"))]
+                            if !watchdog_armed
+                                && crate::windower_exit::native::begin(&ctx.gfx)
+                            {
+                                if ctx.gfx.window_hidden.load(Ordering::Acquire) {
+                                    ctx.gfx.set_window_visible(true);
+                                }
+                                ctx.eco.wake_pacer();
+                                send_log(&ctx.writer, LogLevel::Info, "shutdown",
+                                    "Waiting for FFXI to shut down through Windower".into());
+                                continue;
+                            }
                             explicit_stop = true;
                             initiate_graceful_stop(
                                 &ctx,
@@ -714,6 +751,8 @@ pub fn spawn_ipc_rx_thread(mut ctx: IpcRxContext) -> std::io::Result<()> {
                             );
                         }
                         HostCommand::ForceTerminate => {
+                            #[cfg(all(windows, target_arch = "x86"))]
+                            crate::windower_exit::native::try_cleanup();
                             // Never initialize COM/WASAPI during emergency terminate (risks
                             // deadlocking on wedged audio/loader locks); OS/Wine tears down the
                             // process audio session immediately upon TerminateProcess.
@@ -974,6 +1013,47 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_timeout_reports_the_close_attempt_before_exiting() {
+        let progress = crate::crash::ShutdownProgress::default();
+        for (posted, expected) in [
+            (Some(true), "WM_CLOSE posted"),
+            (Some(false), "WM_CLOSE post failed"),
+            (None, "no game window"),
+        ] {
+            progress.reset();
+            if posted == Some(true) {
+                progress.close_seen.store(true, Ordering::Release);
+                progress.destroy_seen.store(true, Ordering::Release);
+            }
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut reader, _) = listener.accept().unwrap();
+            reader.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let writer = Arc::new(Mutex::new(Some(stream)));
+            let held = writer.lock().unwrap();
+            report_shutdown_timeout(&writer, posted, &progress);
+            assert!(held.is_some());
+            drop(held);
+            report_shutdown_timeout(&writer, posted, &progress);
+            let Some(HostEvent::Log { level: LogLevel::Warn, ref message, .. }) =
+                read_frame(&mut reader).unwrap()
+            else {
+                panic!("missing shutdown warning")
+            };
+            assert!(message.contains("Shutdown watchdog") && message.contains(expected));
+            assert_eq!(message.contains("WM_CLOSE=true"), posted == Some(true));
+            assert_eq!(message.contains("WM_DESTROY=true"), posted == Some(true));
+            assert!(message.contains("GameStart_returned=false"));
+            assert!(matches!(
+                read_frame(&mut reader).unwrap(),
+                Some(HostEvent::Stage(RuntimeStage::Exited { code: 0 }))
+            ));
+            assert!(read_frame::<_, HostEvent>(&mut reader).unwrap().is_none());
+            progress.returned.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
     fn try_send_exit_and_close_never_blocks_held_lock_and_flushes_exited_when_free() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local_addr");
@@ -1051,7 +1131,7 @@ mod tests {
 
         try_send_stack_warn_log(
             &writer,
-            "Shutdown-teardown fault: ",
+            crate::SHUTDOWN_FAULT_PREFIX,
             "0xC0000005 \"quoted\" \\path\nline2",
             Some("9.0"),
         );
@@ -1072,6 +1152,7 @@ mod tests {
                 ref target,
                 ref message,
             }) if target == "crash"
+                && message.starts_with("Shutdown-teardown fault suppressed (forcing exit with code 0): ")
                 && message.contains("0xC0000005 \"quoted\" \\path\nline2 [Wine 9.0]")
         ));
         assert!(matches!(

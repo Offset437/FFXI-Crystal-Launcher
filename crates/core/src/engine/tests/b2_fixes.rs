@@ -4,12 +4,39 @@ use crate::import::{ImportBundle, ImportedAccount};
 use crate::prereqs::PrereqComponent;
 
 #[test]
+fn manual_import_preserves_customized_legacy_profiles_without_saved_logins() {
+    let dir = TestDir::new("legacy-import");
+    let mut engine = new_seeded_for_test(&dir);
+    engine.config.accounts[0].name = "Custom main".into();
+    engine.config.accounts[0].pol_id.clear();
+    engine.config.accounts[2].auto_login_slot = Some(4);
+    engine.selected_account = 2;
+    let before = engine.config.accounts.clone();
+    let mut incoming = before[0].clone();
+    incoming.id = "pol-qrst1234".into();
+    incoming.pol_id = "QRST1234".into();
+    // Same display name, but no existing retail identity links the two.
+    engine.apply_import_bundle(ImportBundle {
+        source_name: "PlayOnline Viewer",
+        accounts: vec![ImportedAccount {
+            profile: incoming,
+            credentials: make_creds("another", "", "fixture", None),
+        }],
+        ..Default::default()
+    });
+    assert_eq!(engine.config.accounts.len(), 4);
+    assert_eq!(&engine.config.accounts[..3], before);
+    assert_eq!(engine.selected_account, 2);
+    assert_eq!(LauncherConfig::load_or_default(&dir).unwrap().accounts, engine.config.accounts);
+}
+
+#[test]
 fn import_while_vault_locked_preserves_vault_file_and_stages_temporary_creds() {
     let dir = TestDir::new("b2-vault-lock");
     let mut engine = new_seeded_for_test(&dir);
-    // Use a non-starter ID so `apply_bundle_to_state` exercises BOTH the existing-account merge
-    // (`merge_temporary`) and new-account add (`set_temporary`) paths instead of starter replacement.
     engine.config.accounts[0].id = "acct-main".into();
+    engine.config.accounts[1].name = "ImportedAlt".into();
+    engine.config.accounts[1].pol_id.clear();
 
     let sentinel = b"CRV2VLT1-DO-NOT-OVERWRITE";
     let vault_path = dir.join("vault.bin");
@@ -30,10 +57,11 @@ fn import_while_vault_locked_preserves_vault_file_and_stages_temporary_creds() {
     //    merges them instead of wiping them) and must NOT overwrite vault.bin.
     let mut imported_existing = engine.config.accounts[0].clone();
     imported_existing.id = "imp-existing".into();
+    imported_existing.pol_id.clear();
     let mut imported_new = engine.config.accounts[0].clone();
     imported_new.id = "imp-new".into();
     imported_new.name = "ImportedAlt".into();
-    imported_new.pol_id = "WXYZ9876".into();
+    imported_new.pol_id.clear();
 
     let bundle = ImportBundle {
         source_name: "Forest",
@@ -61,7 +89,11 @@ fn import_while_vault_locked_preserves_vault_file_and_stages_temporary_creds() {
         "apply_import_bundle must not overwrite vault.bin while access_error is set"
     );
     assert!(engine.vault.is_session_only("acct-main"));
-    assert!(engine.vault.is_session_only("imp-new"));
+    assert_eq!(engine.config.accounts.len(), 4);
+    assert!(!engine.vault.is_session_only("alt-1"));
+    let added = &engine.config.accounts[3];
+    assert_ne!(added.id, "imp-new", "the locked vault may already contain this ID");
+    assert!(engine.vault.is_session_only(&added.id));
     assert_eq!(
         engine.vault.get("acct-main").map(|c| c.se_password.as_str()),
         Some("ExistingSePass")
@@ -71,12 +103,12 @@ fn import_while_vault_locked_preserves_vault_file_and_stages_temporary_creds() {
         Some("OriginalPolPass")
     );
     assert_eq!(
-        engine.vault.get("imp-new").map(|c| c.se_password.as_str()),
+        engine.vault.get(&added.id).map(|c| c.se_password.as_str()),
         Some("NewSePass")
     );
     let temp = engine.vault.take_temporary();
     assert!(temp.contains_key("acct-main"));
-    assert!(temp.contains_key("imp-new"));
+    assert!(temp.contains_key(&added.id));
 }
 
 #[test]

@@ -33,6 +33,7 @@ pub(super) fn render_signed_out_view(
     };
     let acc_name = active_acc.map(|a| a.display_name.clone()).unwrap_or_else(|| t("No retail account").into());
     let acc_sub = match active_acc {
+        Some(a) if a.credentials.pending && a.credentials.has_login(false) => t("Session only"),
         Some(a) if a.has_totp => t("Choose the account to sign in · TOTP auto-code ready"),
         Some(a) if a.has_saved_credentials => t("Choose the account to sign in · Vault ready"),
         Some(_) => t("Save PlayOnline credentials in the account editor first"),
@@ -190,8 +191,13 @@ pub(super) fn render_account_dropdown(
                 }))
                 .child(txt(13.0, if active { theme.ice_hi } else { theme.ink }, acc.display_name.clone()).font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }))
                 .child({
-                    let cred_col = if acc.has_saved_credentials { theme.ok } else { theme.faint };
-                    let cred_lbl = if acc.has_saved_credentials { t("Vault") } else { t("No creds") };
+                    let (cred_col, cred_lbl) = if !acc.credentials.has_login(false) {
+                        (theme.faint, t("No creds"))
+                    } else if acc.credentials.pending {
+                        (theme.sub, t("Session only"))
+                    } else {
+                        (theme.ok, t("Vault"))
+                    };
                     if is_japanese() {
                         txt(11.0, cred_col, cred_lbl)
                     } else {

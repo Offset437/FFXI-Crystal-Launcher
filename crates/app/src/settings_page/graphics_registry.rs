@@ -10,10 +10,11 @@ use super::{
 use crate::theme::SkylineTheme;
 use crate::widgets::{
     action_btn, card, card_heading, dropdown_trigger, hairline, hbetween, hstack, menu_check_item,
-    mono_txt, txt, vstack,
+    left_toggle_row, mono_txt, txt, vstack,
 };
 use crate::CrystalApp;
 use crystal_core::{t, AccountView, AppSnapshot, EngineAction};
+use crystal_ipc::HookLayer;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -80,6 +81,7 @@ pub(super) fn render_registry_graphics_cards(
         None => DwordScope::Global(&snap.default_ffxi_dwords),
     };
     let acc_idx = scoped_acc.map(|a| a.index);
+    let windower = scoped_acc.filter(|a| a.hook == HookLayer::Windower4);
 
     let res_presets = [
         ("1280 × 720", 1280u32, 720u32),
@@ -120,6 +122,7 @@ pub(super) fn render_registry_graphics_cards(
     let map_presets = [(1u32, t("Uncompressed (sharper)")), (0, t("Compressed"))];
     let env_presets = [(0u32, t("Off")), (1, t("Normal")), (2, t("Smooth"))];
 
+    let mode_open = open_dd == Some(SettingsDropdown::WindowMode);
     let cur_wm = scope.read("0034", 3);
     let cur_res = (scope.read("0001", 1920), scope.read("0002", 1080));
     let cur_menu_res = match (scope.read("0037", 0), scope.read("0038", 0)) {
@@ -185,47 +188,49 @@ pub(super) fn render_registry_graphics_cards(
                                 reg_code: "0034",
                                 desc: t("How the game window sits on your desktop."),
                                 current_value: wm_label,
-                                open: open_dd == Some(SettingsDropdown::WindowMode),
+                                open: mode_open,
                                 override_meta: wm_override
                                     .map(|(i, ov)| (i, ov, &["0034"][..], "0034")),
                             },
                             theme,
-                            cx.listener(|this, _, _, cx| {
-                                toggle_dd(this, SettingsDropdown::WindowMode, cx)
+                            cx.listener(move |this, _, _, cx| {
+                                // The outside mouse-up runs before this click. Never reopen on dismissal.
+                                this.settings_copy_menu_open = false;
+                                this.settings_dropdown = (!mode_open).then_some(SettingsDropdown::WindowMode);
+                                cx.notify();
                             }),
                             cx,
-                        ))
+                        )
+                        .relative()
+                        .when(mode_open, |row| {
+                            let options = win_modes.into_iter().map(|(mode, label)| {
+                                menu_check_item(
+                                    SharedString::from(format!("set-wm-{mode}")),
+                                    label,
+                                    cur_wm == mode,
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.settings_dropdown = None;
+                                        let action = match acc_idx {
+                                            Some(idx) => {
+                                                EngineAction::SetAccountWindowMode { idx, mode }
+                                            }
+                                            None => EngineAction::SetGlobalDword {
+                                                key: "0034".into(),
+                                                value: mode,
+                                            },
+                                        };
+                                        this.dispatch(action, cx);
+                                    }),
+                                )
+                            });
+                            row.child(window_mode_menu(options, theme, cx))
+                        }))
                         .when_some(wm_conflict, |col, (msg, sync_idx)| {
                             let btn = sync_idx.map(|i| {
                                 sync_windower_btn("sync-win-mode-btn", i, theme, cx)
                             });
                             col.child(conflict_amber_row(msg, btn, theme))
-                        })
-                        .when(open_dd == Some(SettingsDropdown::WindowMode), |c| {
-                            c.child(dropdown_list_box(
-                                win_modes.into_iter().map(|(mode, label)| {
-                                    menu_check_item(
-                                        SharedString::from(format!("set-wm-{mode}")),
-                                        label,
-                                        cur_wm == mode,
-                                        theme,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.settings_dropdown = None;
-                                            let action = match acc_idx {
-                                                Some(idx) => {
-                                                    EngineAction::SetAccountWindowMode { idx, mode }
-                                                }
-                                                None => EngineAction::SetGlobalDword {
-                                                    key: "0034".into(),
-                                                    value: mode,
-                                                },
-                                            };
-                                            this.dispatch(action, cx);
-                                        }),
-                                    )
-                                }),
-                                theme,
-                            ))
                         }),
                 )
                 .child(hairline(theme))
@@ -257,6 +262,20 @@ pub(super) fn render_registry_graphics_cards(
                         })
                         .when_some(dg_conflict, |col, msg| {
                             col.child(conflict_amber_row(msg, None, theme))
+                        })
+                        .when_some(windower.filter(|a| a.overrides.windower_profile_size
+                            || (snap.settings.restore_window_size && a.window_size.is_some())), |col, a| {
+                            let idx = a.index;
+                            col.child(left_toggle_row(
+                                "windower-profile-size",
+                                "Use Windower profile size",
+                                "Try this if a saved layout blurs text. The saved size stays available.",
+                                a.overrides.windower_profile_size,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.dispatch(EngineAction::ToggleWindowerProfileSize(idx), cx)
+                                }),
+                            ))
                         })
                         .when(open_dd == Some(SettingsDropdown::Resolution), |c| {
                             c.child(dropdown_list_box(
@@ -314,6 +333,20 @@ pub(super) fn render_registry_graphics_cards(
                         ))
                         .when_some(menu_conflict, |col, msg| {
                             col.child(conflict_amber_row(msg, None, theme))
+                        })
+                        .when_some(windower.filter(|a| a.overrides.windower_match_menu_aspect
+                            || a.overrides.windower_fixed_menu.is_some()), |col, a| {
+                            let idx = a.index;
+                            col.child(left_toggle_row(
+                                "windower-menu-aspect",
+                                "Match Windower menu aspect to the window",
+                                "For stretched menus, adjust only the width at launch. The profile stays unchanged.",
+                                a.overrides.windower_match_menu_aspect,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.dispatch(EngineAction::ToggleWindowerMenuAspect(idx), cx)
+                                }),
+                            ))
                         })
                         .when(open_dd == Some(SettingsDropdown::MenuResolution), |c| {
                             c.child(dropdown_list_box(
@@ -582,6 +615,40 @@ pub(super) fn render_registry_graphics_cards(
         )
 }
 
+// Attach the four options to the trigger so they can open above it in a short window.
+fn window_mode_menu(
+    options: impl IntoIterator<Item = Stateful<Div>>,
+    theme: SkylineTheme,
+    cx: &Context<CrystalApp>,
+) -> Div {
+    let trigger = size(px(292.0), px(36.0));
+    div()
+        .absolute()
+        .right_0()
+        .w(trigger.width)
+        .h(trigger.height)
+        .child(
+            deferred(
+                anchored()
+                    .position_mode(AnchoredPositionMode::Local)
+                    .attach(Bounds::new(Point::default(), trigger), Anchor::BottomLeft)
+                    .offset(point(px(0.0), px(5.0)))
+                    .child(
+                        crate::widgets::inline_menu(theme)
+                            .w(trigger.width)
+                            .occlude()
+                            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                this.settings_dropdown = None;
+                                cx.notify();
+                            }))
+                            .shadow_lg()
+                            .children(options),
+                    ),
+            )
+            .with_priority(20),
+        )
+}
+
 struct DisplayDropdownRowSpec<'a> {
     id: &'static str,
     title: &'a str,
@@ -748,8 +815,9 @@ fn resolve_display_conflicts(
         [] => None,
         [only] => menu_scale_conflict_badge(&only.overrides, privacy_on),
         many => Some(format!(
-            "Controlled by Windower UI Scale on {} accounts — 0037/0038 ignored",
-            many.len()
+            "{} ({})",
+            t("Select an account to check Windower menu sizing"),
+            many.len(),
         )),
     };
 

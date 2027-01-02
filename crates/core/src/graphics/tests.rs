@@ -71,6 +71,76 @@ FastVideoMemoryAccess                = false\r\n";
     }
 
     #[test]
+    fn renderer_upgrade_only_replaces_exact_stock_and_preserves_relative_paths() {
+        let root = TestDir::new("dg-upgrade");
+        let dir = root.join("graphics/dgVoodoo2-2.87.6");
+        let staged = root.join("new");
+        fs::create_dir_all(dir.join("reshade-shaders")).unwrap();
+        fs::create_dir(&staged).unwrap();
+        assert_eq!(dgvoodoo_dir(&root), dir);
+        let player_files = [
+            ("dgVoodoo.conf", "; handmade\n[DirectX]\nResolution = 2x\n"),
+            ("dgVoodoo.default.conf", "; saved default\n"),
+            ("D3DImm.dll", "custom"),
+            ("ReShade.ini", "PresetPath=.\\Dawn.ini"),
+            ("Dawn.ini", "edited"),
+            ("reshade-shaders/player.fx", "player"),
+            ("dxgi.dll.disabled", "disabled"),
+        ];
+        for (name, content) in player_files {
+            fs::write(dir.join(name), content).unwrap();
+        }
+        for name in ["D3D8.dll", "dgVoodooCpl.exe", "pol.exe"] {
+            fs::write(dir.join(name), format!("old {name}")).unwrap();
+            fs::write(staged.join(name), format!("new {name}")).unwrap();
+        }
+        let upgrade = || merge_dgvoodoo_files(
+            &dir, &staged, &sha256_hex(b"old D3D8.dll"), &sha256_hex(b"old dgVoodooCpl.exe"),
+        );
+        for name in ["D3D8.dll", "dgVoodooCpl.exe"] {
+            fs::write(dir.join(name), "locally changed").unwrap();
+            assert!(upgrade().is_err());
+            assert_eq!(fs::read(dir.join(name)).unwrap(), b"locally changed");
+            fs::write(dir.join(name), format!("old {name}")).unwrap();
+            assert_eq!(fs::read(dir.join("D3D8.dll")).unwrap(), b"old D3D8.dll");
+            assert_eq!(fs::read(dir.join("dgVoodooCpl.exe")).unwrap(), b"old dgVoodooCpl.exe");
+            assert_eq!(fs::read(dir.join("pol.exe")).unwrap(), b"old pol.exe");
+        }
+        upgrade().unwrap();
+        upgrade().unwrap();
+        assert_eq!(dgvoodoo_dir(&root), dir);
+        for name in ["D3D8.dll", "dgVoodooCpl.exe", "pol.exe"] {
+            assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), format!("new {name}"));
+        }
+        for (name, content) in player_files {
+            assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), content);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wine_upgrade_stops_on_case_aliases_and_symlinks_before_updating_the_panel() {
+        let root = TestDir::new("dg-wine-alias");
+        let dir = dgvoodoo_dir(&root);
+        assert_eq!(dir, root.join("graphics/dgVoodoo2-2.63"));
+        let staged = root.join("new");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("D3D8.dll"), b"new").unwrap();
+        fs::write(staged.join("dgVoodooCpl.exe"), b"new panel").unwrap();
+        let install = || merge_dgvoodoo_files(&dir, &staged, &sha256_hex(b"old"), "");
+        fs::write(dir.join("d3d8.dll"), b"old").unwrap();
+        assert!(install().is_err());
+        assert!(!dir.join("D3D8.dll").exists());
+        fs::rename(dir.join("d3d8.dll"), root.join("outside")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), dir.join("D3D8.dll")).unwrap();
+        assert!(install().is_err());
+        assert_eq!(fs::read(root.join("outside")).unwrap(), b"old");
+        assert!(dir.join("D3D8.dll").is_symlink());
+        assert!(!dir.join("dgVoodooCpl.exe").exists());
+    }
+
+    #[test]
     fn wrapper_staging_tunes_conf_drops_d3dimm_preserves_custom_conf_and_handles_remove() {
         let root = TestDir::new("gfx");
         let data_dir = root.join("data");
@@ -101,9 +171,14 @@ FastVideoMemoryAccess                = false\r\n";
         assert!(dgvoodoo_installed(&dir));
 
         fs::write(dir.join("D3DImm.dll"), b"stale-d3dimm").unwrap();
+        let missing_host = root.join("missing-host.exe");
+        let err = sync_wrapper_host(&dir, &missing_host).unwrap_err();
+        assert!(err.to_string().contains(&missing_host.display().to_string()));
+        assert!(err.to_string().contains("Crystal's host executable"));
+
         let synced = sync_wrapper_host(&dir, &host_v2).unwrap();
         assert_eq!(fs::read(&synced).unwrap(), b"host-v2-updated");
-        assert!(!dir.join("D3DImm.dll").exists());
+        assert_eq!(fs::read(dir.join("D3DImm.dll")).unwrap(), b"stale-d3dimm");
         assert_eq!(
             fs::read_to_string(dir.join("dgVoodoo.conf")).unwrap(),
             "[DirectX]\nResolution = 2x\n"
@@ -122,7 +197,13 @@ FastVideoMemoryAccess                = false\r\n";
         fs::create_dir_all(dir.join("reshade-shaders")).unwrap();
         fs::write(dir.join("reshade-shaders/test.fx"), b"// shader").unwrap();
 
-        remove_dgvoodoo(&data_dir).unwrap();
+        assert!(remove_dgvoodoo(&data_dir).is_err());
+        assert_eq!(fs::read(dir.join("D3D8.dll")).unwrap(), b"fake-d3d8");
+        assert_eq!(fs::read(dir.join("dgVoodooCpl.exe")).unwrap(), b"fake-cpl");
+        remove_managed_dgvoodoo(
+            &data_dir, &sha256_hex(b"fake-d3d8"), &sha256_hex(b"fake-cpl"),
+            &sha256_hex(staged_conf.as_bytes()),
+        ).unwrap();
         assert!(!dgvoodoo_installed(&dir));
         assert!(!dir.join("D3D8.dll").exists());
         assert!(!dir.join("dgVoodooCpl.exe").exists());
@@ -146,7 +227,38 @@ FastVideoMemoryAccess                = false\r\n";
     }
 
     #[test]
-    fn sync_wrapper_host_auto_upgrades_untouched_stock_conf_with_backup() {
+    fn reset_and_import_back_up_exact_bytes_without_replacing_existing_copies() {
+        let data = TestDir::new("dg-conf-restore");
+        let dir = dgvoodoo_dir(&data);
+        fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("dgVoodoo.conf");
+        let previous = b"; player\x96custom\r\n[DirectX]\r\nResolution = 2x\r\n";
+        let imported = data.join("source.conf");
+        fs::write(&conf, previous).unwrap();
+        fs::write(&imported, b"my import").unwrap();
+        fs::write(dir.join("dgVoodoo.default.conf"), b"baseline").unwrap();
+        let backup = |suffix: &str| dir.join(format!("dgVoodoo.conf.crystal-backup{suffix}"));
+        fs::write(backup(""), b"keep this").unwrap();
+        apply_dgvoodoo_config(&data, Some(&imported)).unwrap();
+        assert_eq!(fs::read(backup("-1")).unwrap(), previous);
+        apply_dgvoodoo_config(&data, None).unwrap();
+        assert_eq!(fs::read(&conf).unwrap(), b"baseline");
+        assert_eq!(fs::read(backup("")).unwrap(), b"keep this");
+        assert_eq!(fs::read(backup("-2")).unwrap(), b"my import");
+        apply_dgvoodoo_config(&data, None).unwrap();
+        assert!(!backup("-3").exists());
+        let original = fs::metadata(&conf).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&conf, locked).unwrap();
+        assert!(apply_dgvoodoo_config(&data, Some(&imported)).is_err());
+        fs::set_permissions(&conf, original).unwrap();
+        assert_eq!(fs::read(&conf).unwrap(), b"baseline");
+        assert!(!backup("-3").exists());
+    }
+
+    #[test]
+    fn upgrade_recognizes_exact_seeds_only_and_keeps_a_backup() {
         let root = TestDir::new("gfx-upg");
         let data_dir = root.join("data");
         let dir = dgvoodoo_dir(&data_dir);
@@ -161,8 +273,11 @@ FastVideoMemoryAccess                = false\r\n";
         fs::write(dir.join("dgVoodoo.default.conf"), SAMPLE_STOCK_CONF).unwrap();
 
         sync_wrapper_host(&dir, &host).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("dgVoodoo.conf")).unwrap(), SAMPLE_STOCK_CONF);
+        let seed = sha256_hex(SAMPLE_STOCK_CONF.as_bytes());
+        upgrade_stock_conf(&dir, &[&seed]).unwrap();
 
-        assert!(!dir.join("D3DImm.dll").exists());
+        assert_eq!(fs::read(dir.join("D3DImm.dll")).unwrap(), b"stale-d3dimm");
         assert!(dir.join("dgVoodoo.conf.crystal-backup").is_file());
         assert_eq!(
             fs::read_to_string(dir.join("dgVoodoo.conf.crystal-backup")).unwrap(),
@@ -174,8 +289,51 @@ FastVideoMemoryAccess                = false\r\n";
         let upgraded_default = fs::read_to_string(dir.join("dgVoodoo.default.conf")).unwrap();
         assert!(upgraded_default.contains("FastVideoMemoryAccess                = true"));
 
-        sync_wrapper_host(&dir, &host).unwrap();
+        upgrade_stock_conf(&dir, &[&seed]).unwrap();
         assert!(!dir.join("dgVoodoo.conf.crystal-backup-1").exists());
+    }
+
+    #[test]
+    fn dg_reshade_toggles_one_proxy_using_its_actual_filename() {
+        let root = TestDir::new("dg-reshade-case");
+        let dir = dgvoodoo_dir(&root);
+        assert!(set_reshade_enabled(&root, true).is_err());
+        fs::create_dir_all(&dir).unwrap();
+        assert!(set_reshade_enabled(&root, true).is_err());
+        let active = dir.join("D3D11.Dll");
+        let disabled = dir.join("D3D11.Dll.disabled");
+        fs::write(&active, b"current").unwrap();
+        assert_eq!(detect_reshade_dll_state(&root), Some(true));
+        set_reshade_enabled(&root, false).unwrap();
+        assert_eq!(fs::read(&disabled).unwrap(), b"current");
+        assert_eq!(detect_reshade_dll_state(&root), Some(false));
+        set_reshade_enabled(&root, true).unwrap();
+        fs::write(dir.join("dxgi.dll"), b"custom").unwrap();
+        assert!(set_reshade_enabled(&root, false).is_err());
+        assert_eq!(fs::read(&active).unwrap(), b"current");
+        assert_eq!(fs::read(dir.join("dxgi.dll")).unwrap(), b"custom");
+    }
+
+    #[test]
+    fn dgvoodoo_reshade_never_overwrites_a_disabled_copy_or_edited_preset() {
+        let root = TestDir::new("dg-reshade-existing");
+        let dir = dgvoodoo_dir(&root);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("dxgi.dll"), b"current").unwrap();
+        fs::write(dir.join("d3d11.dll"), b"manual").unwrap();
+        fs::write(dir.join("d3d11.dll.disabled"), b"backup").unwrap();
+        assert!(set_reshade_enabled(&root, false).is_err());
+        assert_eq!(fs::read(dir.join("dxgi.dll")).unwrap(), b"current");
+        assert_eq!(fs::read(dir.join("d3d11.dll")).unwrap(), b"manual");
+        assert_eq!(fs::read(dir.join("d3d11.dll.disabled")).unwrap(), b"backup");
+        fs::write(dir.join("CrystalPreset.ini"), "Techniques=Edits").unwrap();
+        let other = root.join("Light.ini");
+        fs::write(&other, "Techniques=Light").unwrap();
+        let copy = apply_reshade_preset(&root, &other).unwrap();
+        assert_eq!(fs::read_to_string(copy).unwrap(), "Techniques=Light");
+        assert_eq!(fs::read_to_string(dir.join("CrystalPreset.ini")).unwrap(), "Techniques=Edits");
+        let ini = fs::read_to_string(dir.join("ReShade.ini")).unwrap();
+        assert!(ini.contains(r"PresetPath=.\reshade-presets\Light.ini"));
     }
 
     #[test]
@@ -265,6 +423,7 @@ FastVideoMemoryAccess                = false\r\n";
             false,
             &d3d8_hash,
             &cpl_hash,
+            &[&sha256_hex(SAMPLE_STOCK_CONF.as_bytes())],
         ));
         let dst = dgvoodoo_dir(&data_dir);
         assert!(dgvoodoo_installed(&dst));
@@ -286,6 +445,7 @@ FastVideoMemoryAccess                = false\r\n";
             false,
             &d3d8_hash,
             &cpl_hash,
+            &[&sha256_hex(SAMPLE_STOCK_CONF.as_bytes())],
         ));
 
         let data_dir2 = root.join("v2-data-custom");
@@ -300,6 +460,7 @@ FastVideoMemoryAccess                = false\r\n";
             true,
             &d3d8_hash,
             &cpl_hash,
+            &[&sha256_hex(SAMPLE_STOCK_CONF.as_bytes())],
         ));
         let dst2 = dgvoodoo_dir(&data_dir2);
         assert_eq!(
@@ -316,6 +477,140 @@ FastVideoMemoryAccess                = false\r\n";
         let reset_conf = fs::read_to_string(dst2.join("dgVoodoo.conf")).unwrap();
         assert!(reset_conf.contains("Resolution                           = unforced"));
         assert!(reset_conf.contains("VRAM                                 = 1024"));
+    }
+
+    #[test]
+    fn legacy_reshade_migration_leaves_manual_proxies_in_their_chosen_state() {
+        let root = TestDir::new("legacy-reshade-proxy");
+        let v1 = root.join("old");
+        let src = v1.join("Runtime/reshade");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("ReShade.ini"), b"prior settings").unwrap();
+        fs::create_dir_all(src.join("reshade-shaders")).unwrap();
+        fs::write(src.join("reshade-shaders/legacy.fx"), b"old").unwrap();
+        for with_proxy in [false, true] {
+            if with_proxy {
+                fs::write(src.join("dxgi.dll"), b"prior proxy").unwrap();
+            }
+            for name in ["dxgi.dll", "d3d11.dll"] {
+                for enabled in [true, false] {
+                    let data = root.join(format!("{name}-{with_proxy}-{enabled}"));
+                    let dir = dgvoodoo_dir(&data);
+                    fs::create_dir_all(&dir).unwrap();
+                    fs::write(dir.join("RESHADE.INI"), b"manual settings").unwrap();
+                    fs::create_dir(dir.join("ReShade-Shaders")).unwrap();
+                    fs::write(dir.join("ReShade-Shaders/custom.fx"), b"custom").unwrap();
+                    let active = dir.join(name);
+                    let disabled = dir.join(format!("{name}.disabled"));
+                    let (before, after) = if enabled { (active, disabled) } else { (disabled, active) };
+                    fs::write(&before, b"manual proxy").unwrap();
+                    migrate_v1_dgvoodoo_and_reshade(&v1, &data, &root.join("host"), !enabled);
+                    assert_eq!(fs::read(dir.join("RESHADE.INI")).unwrap(), b"manual settings");
+                    assert_eq!(fs::read(dir.join("ReShade-Shaders/custom.fx")).unwrap(), b"custom");
+                    assert!(!dir.join("reshade-shaders/legacy.fx").exists());
+                    #[cfg(target_os = "linux")]
+                    assert!(!dir.join("ReShade.ini").exists());
+                    assert_eq!(detect_reshade_dll_state(&data), Some(enabled));
+                    assert_eq!(fs::read(&before).unwrap(), b"manual proxy");
+                    assert!(!after.exists());
+                    if name == "d3d11.dll" {
+                        assert!(!dir.join("dxgi.dll").exists());
+                        assert!(!dir.join("dxgi.dll.disabled").exists());
+                    }
+                    set_reshade_enabled(&data, !enabled).unwrap();
+                    assert!(!before.exists());
+                    assert_eq!(fs::read(after).unwrap(), b"manual proxy");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_migration_keeps_local_files_after_removal_or_a_partial_install() {
+        let root = TestDir::new("dg-migrate-again");
+        let v1 = root.join("v1");
+        let src = v1.join("Runtime/dgvoodoo/2.87.6");
+        let data = root.join("data");
+        let host = root.join("pol.exe");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(&host, b"host").unwrap();
+        fs::write(src.join("D3D8.dll"), b"renderer").unwrap();
+        fs::write(src.join("dgVoodooCpl.exe"), b"panel").unwrap();
+        fs::write(src.join("dgVoodoo.conf"), SAMPLE_STOCK_CONF).unwrap();
+        let migrate = || migrate_v1_dgvoodoo_and_reshade_inner(
+            &v1, &data, &host, false, &sha256_hex(b"renderer"), &sha256_hex(b"panel"), &[],
+        );
+        assert!(migrate());
+        let dir = dgvoodoo_dir(&data);
+        let config = dir.join("dgVoodoo.conf");
+        let user = b"[DirectX]\nResolution = 2560x1440\n; player settings\n";
+        fs::write(&config, user).unwrap();
+        fs::write(dir.join("dgVoodoo.default.conf"), b"player default").unwrap();
+        remove_managed_dgvoodoo(
+            &data, &sha256_hex(b"renderer"), &sha256_hex(b"panel"), DG.tuned,
+        ).unwrap();
+        assert_eq!(fs::read(dir.join("dgVoodoo.default.conf")).unwrap(), b"player default");
+        assert_eq!(fs::read(&config).unwrap(), user);
+        assert!(migrate());
+        assert_eq!(fs::read(&config).unwrap(), user);
+
+        let copy = dir.join("pol.exe");
+        fs::remove_file(&copy).unwrap();
+        fs::write(dir.join("dgVoodooCpl.exe"), b"custom panel").unwrap();
+        fs::write(dir.join("dgVoodoo.default.conf"), b"local default").unwrap();
+        assert!(migrate());
+        assert_eq!(fs::read(&copy).unwrap(), b"host");
+        assert_eq!(fs::read(&config).unwrap(), user);
+        assert_eq!(fs::read(dir.join("dgVoodooCpl.exe")).unwrap(), b"custom panel");
+        assert_eq!(fs::read(dir.join("dgVoodoo.default.conf")).unwrap(), b"local default");
+
+        fs::remove_file(&copy).unwrap();
+        fs::write(dir.join("D3D8.dll"), b"custom renderer").unwrap();
+        assert!(!migrate());
+        assert!(!copy.exists());
+        assert_eq!(fs::read(dir.join("D3D8.dll")).unwrap(), b"custom renderer");
+    }
+
+    #[test]
+    fn graphics_files_reject_invalid_unicode_without_rewriting_settings() {
+        let data = TestDir::new("malformed-settings");
+        let dir = dgvoodoo_dir(&data);
+        fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("ReShade.ini");
+        let preset = data.join("MyPreset.ini");
+        fs::write(&preset, b"Techniques=Luma").unwrap();
+        for invalid in [
+            &[0xff, 0xfe, 0, 0xd8][..],
+            &[0xfe, 0xff, 0xd8, 0],
+            &[0xff, 0xfe, 0x41],
+            &[0xef, 0xbb, 0xbf, 0x80],
+        ] {
+            fs::write(&ini, invalid).unwrap();
+            assert!(apply_reshade_preset(&data, &preset).is_err());
+            assert_eq!(fs::read(&ini).unwrap(), invalid);
+            assert!(!dir.join("CrystalPreset.ini").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn graphics_files_avoid_parallel_configs_and_redirected_writes() {
+        let data = TestDir::new("mixed-dxvk");
+        let folder = data.join("graphics");
+        fs::create_dir(&folder).unwrap();
+        let manual = folder.join("DXVK.CONF");
+        fs::write(&manual, b"dxvk.hud = fps").unwrap();
+        assert_eq!(ensure_managed_dxvk_conf(&data).unwrap(), manual);
+        assert!(!folder.join("dxvk.conf").exists());
+        fs::write(folder.join("dxvk.conf"), b"other").unwrap();
+        assert!(ensure_managed_dxvk_conf(&data).is_err());
+        assert_eq!(fs::read(&manual).unwrap(), b"dxvk.hud = fps");
+
+        let linked = TestDir::new("linked-graphics");
+        let outside = TestDir::new("other-graphics");
+        std::os::unix::fs::symlink(outside.path(), linked.join("graphics")).unwrap();
+        assert!(ensure_managed_dxvk_conf(&linked).is_err());
+        assert!(!outside.join("dxvk.conf").exists());
     }
 
     #[test]

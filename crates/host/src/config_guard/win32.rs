@@ -15,14 +15,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    GetLastError, SetLastError, BOOL, ERROR_FILE_EXISTS, GENERIC_WRITE, HANDLE,
+    GetLastError, SetLastError, BOOL, ERROR_FILE_EXISTS, ERROR_INVALID_ADDRESS,
+    ERROR_INVALID_PARAMETER, ERROR_NOACCESS, GENERIC_READ, GENERIC_WRITE, HANDLE,
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CopyFileW, DeleteFileW, GetFileAttributesExW, GetFileExInfoStandard,
     GetFinalPathNameByHandleW, MoveFileExW, CREATE_ALWAYS, CREATE_NEW,
-    CREATEFILE2_EXTENDED_PARAMETERS, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING,
+    CREATEFILE2_EXTENDED_PARAMETERS, FILE_APPEND_DATA, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING,
     TRUNCATE_EXISTING, WIN32_FILE_ATTRIBUTE_DATA,
 };
 use windows_sys::Win32::System::Environment::GetCurrentDirectoryW;
@@ -279,7 +281,25 @@ pub unsafe fn install_hook_modules() {
             let Some((full_path, base_name)) = module_path_and_basename(module) else {
                 continue;
             };
-            if is_under_hook_root(&full_path) || is_hookable_crt_basename(&base_name) {
+            // Reuse this load-time enumeration. Query image size only for recognized
+            // basenames, without walking headers of plugins that might be unloading.
+            let in_hook_root = is_under_hook_root(&full_path);
+            if in_hook_root || base_name.eq_ignore_ascii_case("ntdll.dll") {
+                crate::crash::shutdown_ranges::OBSERVED.note(&base_name, module as usize, || {
+                    use windows_sys::Win32::System::ProcessStatus::{GetModuleInformation, MODULEINFO};
+                    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+                    let mut info: MODULEINFO = std::mem::zeroed();
+                    let bytes = std::mem::size_of::<MODULEINFO>() as u32;
+                    if GetModuleInformation(GetCurrentProcess(), module, &mut info, bytes) != 0
+                        && info.lpBaseOfDll == module
+                    {
+                        info.SizeOfImage as usize
+                    } else {
+                        0
+                    }
+                });
+            }
+            if in_hook_root || is_hookable_crt_basename(&base_name) {
                 install_in_module(module);
             }
         }
@@ -551,6 +571,40 @@ unsafe fn any_root_fast_matches_wide(file_name: *const u16) -> bool {
     })
 }
 
+// A host can run more than one GameStart. Remember only the first error
+// opening this resource for reading, without retaining names or logging I/O.
+const DAT0_INACTIVE: u32 = u32::MAX;
+static DAT0_ERROR: AtomicU32 = AtomicU32::new(DAT0_INACTIVE);
+
+pub(crate) fn set_dat0_observation(active: bool) {
+    DAT0_ERROR.store(if active { 0 } else { DAT0_INACTIVE }, Ordering::Relaxed);
+}
+
+pub(crate) fn dat0_open_error() -> Option<u32> {
+    match DAT0_ERROR.load(Ordering::Relaxed) {
+        0 | DAT0_INACTIVE => None,
+        error => Some(error),
+    }
+}
+
+unsafe fn observe_failed_open<T: PathUnit>(name: *const T, access: u32, disposition: u32) {
+    let error = unsafe { GetLastError() };
+    if disposition == OPEN_EXISTING
+        && access & (GENERIC_READ | FILE_READ_DATA) != 0
+        && access & (GENERIC_WRITE | FILE_WRITE_DATA_BIT | FILE_APPEND_DATA) == 0
+        // Avoid inspecting a path when the call itself had invalid arguments.
+        && !matches!(
+            error,
+            0 | DAT0_INACTIVE | ERROR_INVALID_ADDRESS | ERROR_INVALID_PARAMETER | ERROR_NOACCESS
+        )
+        && DAT0_ERROR.load(Ordering::Relaxed) == 0
+        && unsafe { matches_dat0(name) }
+    {
+        let _ = DAT0_ERROR.compare_exchange(0, error, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    unsafe { SetLastError(error) };
+}
+
 macro_rules! create_file_hook {
     ($fn_name:ident, $char_ty:ty, $fn_ty:ty, $orig:ident, $decode:expr) => {
         unsafe extern "system" fn $fn_name(
@@ -586,7 +640,7 @@ macro_rules! create_file_hook {
                     return INVALID_HANDLE_VALUE;
                 }
                 let f: $fn_ty = std::mem::transmute(orig);
-                f(
+                let handle = f(
                     file_name,
                     desired_access,
                     share_mode,
@@ -594,7 +648,11 @@ macro_rules! create_file_hook {
                     creation_disposition,
                     flags_and_attrs,
                     template_file,
-                )
+                );
+                if handle == INVALID_HANDLE_VALUE {
+                    observe_failed_open(file_name, desired_access, creation_disposition);
+                }
+                handle
             }
         }
     };
@@ -670,13 +728,17 @@ unsafe extern "system" fn hook_create_file_2(
             return INVALID_HANDLE_VALUE;
         }
         let f: FnCreateFile2 = std::mem::transmute(orig);
-        f(
+        let handle = f(
             file_name,
             desired_access,
             share_mode,
             creation_disposition,
             extended_params,
-        )
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            observe_failed_open(file_name, desired_access, creation_disposition);
+        }
+        handle
     }
 }
 
@@ -771,4 +833,61 @@ unsafe extern "system" fn hook_close_handle(handle: HANDLE) -> BOOL {
             closed_ok
         }
     }
+}
+
+#[test]
+fn dat0_failed_opens_preserve_win32_error_and_reset_between_games() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION};
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+
+    let mut nonce = [0u8; 8];
+    fill_os_random(&mut nonce).unwrap();
+    let root = std::env::temp_dir().join(format!("crystal-dat0-{}", u64::from_le_bytes(nonce)));
+    std::fs::create_dir(&root).unwrap();
+    let dir = root.join("ROM").join("0");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("0.DAT");
+    let wide = to_wide_nul(&path.to_string_lossy());
+    let other = to_wide_nul(&dir.join("1.DAT").to_string_lossy());
+
+    // Call the existing wrapper directly. Do not install it in any module.
+    unsafe { ensure_originals_resolved() };
+    let open = |path: &[u16], access| unsafe {
+        let h = hook_create_file_w(
+            path.as_ptr(), access, FILE_SHARE_READ, std::ptr::null(), OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut(),
+        );
+        (h, GetLastError())
+    };
+    let missing = (INVALID_HANDLE_VALUE, ERROR_FILE_NOT_FOUND);
+    assert_eq!(open(&wide, GENERIC_READ), missing);
+    assert_eq!(dat0_open_error(), None);
+    set_dat0_observation(true);
+    assert_eq!(open(&other, GENERIC_READ), missing);
+    assert_eq!(open(&wide, GENERIC_WRITE), missing);
+    assert_eq!(dat0_open_error(), None);
+    assert_eq!(open(&wide, GENERIC_READ), missing);
+    assert_eq!(dat0_open_error(), Some(ERROR_FILE_NOT_FOUND));
+
+    std::fs::write(&path, b"fixture").unwrap();
+    let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    let busy = (INVALID_HANDLE_VALUE, ERROR_SHARING_VIOLATION);
+    assert_eq!(open(&wide, GENERIC_READ), busy);
+    assert_eq!(dat0_open_error(), Some(ERROR_FILE_NOT_FOUND));
+    set_dat0_observation(false);
+    assert_eq!(dat0_open_error(), None);
+    set_dat0_observation(true);
+    assert_eq!(open(&wide, FILE_READ_DATA), busy);
+    assert_eq!(dat0_open_error(), Some(ERROR_SHARING_VIOLATION));
+    drop(lock);
+    set_dat0_observation(false);
+    set_dat0_observation(true);
+    let (h, _) = open(&wide, GENERIC_READ);
+    assert_ne!(h, INVALID_HANDLE_VALUE);
+    assert_ne!(unsafe { CloseHandle(h) }, 0);
+    assert_eq!(dat0_open_error(), None);
+    set_dat0_observation(false);
+    assert_eq!(std::fs::read(&path).unwrap(), b"fixture");
+    std::fs::remove_dir_all(root).unwrap();
 }

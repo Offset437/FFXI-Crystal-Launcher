@@ -24,7 +24,7 @@ use super::http_fxpk_stream::fetch_online_fxpk_manifest;
 use super::msi_cfb::ParsedMsiPackage;
 use super::InstallerError;
 use crate::config::Installation;
-use crate::updater::manifest::{resolve_safe_path, PatchBlockAttr};
+use crate::updater::manifest::{resolve_safe_path, PatchBlockAttr, PatchFileBlock};
 use crate::updater::scan_cache::{normalize_cache_key, system_time_to_pair, VerifyCache};
 use crate::updater::{
     fetch_polp_manifest_for_install, sync_viewer_boot_copies, DirectManifestSnapshot,
@@ -80,22 +80,28 @@ pub(super) fn precreate_confined_target_dirs(
     Ok(())
 }
 
+/// Expanded files the CAB workers will actually write. The archive contains
+/// compressed cabinets, and some MSI files are replaced by live patches.
+#[derive(Default)]
+pub(super) struct CabTotals {
+    pub(super) bytes: u64,
+    pub(super) files: usize,
+}
+
 /// Match MSI file entries against a live `POLP` `patch.cfg` snapshot:
 /// - Up-to-date base files are extracted from the CAB and MD5-verified.
 /// - Outdated base files are marked `skip = true` in the CAB target map and queued for `POLP`.
 /// - Newly added non-`Option` files in `patch.cfg` are queued for `POLP`.
-pub(crate) fn plan_msi_vs_polp(
+pub(super) fn plan_msi_vs_polp(
     pkg: &ParsedMsiPackage,
     dest_dir: &Path,
-    snap: Option<&DirectManifestSnapshot>,
+    manifest: &[PatchFileBlock],
+    totals: &mut CabTotals,
 ) -> Result<(HashMap<String, CabExtractTarget>, Vec<usize>), InstallerError> {
     reject_if_symlink(dest_dir).map_err(|e| InstallerError::Extract(e.to_string()))?;
-    let mut snap_by_key: HashMap<String, usize> = HashMap::new();
-    if let Some(s) = snap {
-        snap_by_key.reserve(s.manifest.len());
-        for (idx, block) in s.manifest.iter().enumerate() {
-            snap_by_key.insert(normalize_cache_key(&block.name), idx);
-        }
+    let mut snap_by_key = HashMap::with_capacity(manifest.len());
+    for (idx, block) in manifest.iter().enumerate() {
+        snap_by_key.insert(normalize_cache_key(&block.name), idx);
     }
 
     let mut targets = HashMap::with_capacity(pkg.files.len());
@@ -107,11 +113,9 @@ pub(crate) fn plan_msi_vs_polp(
         let cache_key = normalize_cache_key(&rec.rel_path);
         let mut skip = false;
 
-        if let Some(s) = snap
-            && let Some(&idx) = snap_by_key.get(&cache_key)
-        {
+        if let Some(&idx) = snap_by_key.get(&cache_key) {
             let first_seen = seen_snap.insert(idx);
-            let latest = s.manifest[idx].latest();
+            let latest = manifest[idx].latest();
             let md5_matches = rec.file_size == latest.sig.len
                 && rec.md5.is_some_and(|m| {
                     i32::from_le_bytes([m[0], m[1], m[2], m[3]]) == latest.sig.md5_word
@@ -124,6 +128,10 @@ pub(crate) fn plan_msi_vs_polp(
             }
         }
 
+        if !skip {
+            totals.bytes = totals.bytes.saturating_add(rec.file_size);
+            totals.files += 1;
+        }
         targets.insert(
             rec.cab_key.clone(),
             CabExtractTarget {
@@ -135,11 +143,9 @@ pub(crate) fn plan_msi_vs_polp(
         );
     }
 
-    if let Some(s) = snap {
-        for (idx, block) in s.manifest.iter().enumerate() {
-            if !seen_snap.contains(&idx) && block.attr != PatchBlockAttr::Option {
-                polp_indices.push(idx);
-            }
+    for (idx, block) in manifest.iter().enumerate() {
+        if !seen_snap.contains(&idx) && block.attr != PatchBlockAttr::Option {
+            polp_indices.push(idx);
         }
     }
 
@@ -434,7 +440,7 @@ where
             ps.server_version, fs_snap.server_version, extracted.polp_files_applied
         )
     } else {
-        "Installed official PlayOnline & FINAL FANTASY XI — run Update to sync latest patch".into()
+        "Run an update to finish patching PlayOnline and FFXI.".into()
     };
 
     pol_cache.save_for_root(&spec.pol_dir);

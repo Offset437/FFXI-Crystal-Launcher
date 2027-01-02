@@ -1,5 +1,484 @@
 use super::*;
 
+fn queue_synthetic_recovery(engine: &mut Engine, idx: usize) -> String {
+    use crate::hook_manager::{HookItemKind, HookManagerTool};
+    // This in-memory gate catches any stale launch without starting a game.
+    engine.hook_mgr.busy_item = Some((
+        HookManagerTool::Windower4,
+        HookItemKind::Addon,
+        "Test".into(),
+    ));
+    engine.config.settings.auto_relaunch_crashes = true;
+    engine.config.accounts[idx].hook = HookLayer::Windower4;
+    let id = engine.config.accounts[idx].id.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    engine.evt_rx = rx;
+    tx.send(SessionEvent {
+        account_id: id.clone(),
+        event: HostEvent::Stage(RuntimeStage::Exited { code: 1 }),
+    })
+    .unwrap();
+    engine.poll_host_events(false);
+    assert!(engine.pending_crash_relaunches.contains_key(&id));
+    id
+}
+
+#[test]
+fn close_games_and_quit_cancels_the_other_profiles_crash_timer() {
+    let dir = TestDir::new("quit-during-recovery");
+    let mut engine = new_seeded_for_test(&dir);
+    engine.config.settings.close_games_instantly = false;
+    let retry = queue_synthetic_recovery(&mut engine, 1);
+    let trap = engine.hook_mgr.busy_item.take();
+    let game = engine.config.accounts[0].id.clone();
+    let (rx, host) = super::b5_fixes::attach_mock_host(&engine, &game, 0x55, 1);
+    let live = engine.sessions.entry(game.clone()).or_default();
+    live.lamp = AccountLamp::Game;
+    live.attached_hook = Some((HookLayer::Windower4, None));
+
+    assert_eq!(engine.snapshot().shutdown_all.count, 1);
+    assert_eq!(engine.begin_game_quit(), Some(vec![game]));
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        HostCommand::Shutdown
+    );
+    host.join().unwrap();
+    // Catch any attempt to relaunch without opening a process.
+    engine.hook_mgr.busy_item = trap;
+    if let Some(due) = engine.pending_crash_relaunches.get_mut(&retry) {
+        *due = Instant::now();
+    }
+    engine.poll_events();
+    assert!(engine.sessions[&retry].auto_relaunch_times.is_empty());
+    assert!(engine.pending_hook_update_launches.is_empty());
+    assert!(engine
+        .crashed
+        .iter()
+        .any(|c| c.account_id == retry && c.relaunch_in_secs.is_none()));
+    assert!(engine.config.settings.auto_relaunch_crashes);
+}
+
+#[test]
+fn recovery_waits_scope_credential_changes_to_the_active_login() {
+    let dir = TestDir::new("change-login-relaunch");
+    let mut engine = new_seeded_for_test(&dir);
+    engine.vault.access_error = Some("Synthetic in-memory profile".into());
+    let edit = |name: &str| EngineAction::SaveAccountCredentials {
+        idx: 0,
+        creds: make_creds(name, "", "", None),
+    };
+    engine.dispatch(edit("synthetic-first"));
+    let id = queue_synthetic_recovery(&mut engine, 0);
+    engine.dispatch(edit("synthetic-first"));
+    assert!(engine.pending_crash_relaunches.contains_key(&id));
+    engine.dispatch(edit("synthetic-updated"));
+    assert!(!engine.pending_crash_relaunches.contains_key(&id));
+    queue_synthetic_recovery(&mut engine, 0);
+    engine.dispatch(EngineAction::ClearAccountCredentialsFor {
+        idx: 0,
+        private: true,
+    });
+    assert!(engine.pending_crash_relaunches.contains_key(&id));
+    engine.dispatch(EngineAction::ClearAccountCredentials(0));
+    assert!(!engine.pending_crash_relaunches.contains_key(&id));
+    assert!(!dir.join("vault.bin").exists());
+}
+
+#[test]
+fn recovery_waits_discard_private_session_edits_before_retry() {
+    let dir = TestDir::new("discard-retry");
+    let mut engine = new_seeded_for_test(&dir);
+    engine.vault.access_error = Some("Synthetic in-memory profile".into());
+    let mut creds = make_creds("", "", "", None);
+    creds.lsb_username = "fixture".into();
+    engine.dispatch(EngineAction::SaveAccountCredentials { idx: 2, creds });
+    let id = queue_synthetic_recovery(&mut engine, 2);
+    assert!(engine.vault.is_session_only(&id));
+    engine.dispatch(EngineAction::DiscardLoginEdits {
+        idx: 2,
+        private: true,
+    });
+    assert!(!engine.pending_crash_relaunches.contains_key(&id));
+    assert!(!dir.join("vault.bin").exists());
+}
+
+#[test]
+fn recovery_waits_disabling_automatic_relaunch_prevents_another_attempt() {
+    for reenable in [true, false] {
+        let dir = TestDir::new("cancel-auto-relaunch");
+        let mut engine = new_seeded_for_test(&dir);
+        let id = queue_synthetic_recovery(&mut engine, 0);
+        *engine.pending_crash_relaunches.get_mut(&id).unwrap() = Instant::now();
+        engine.dispatch(EngineAction::ToggleAutoRelaunchCrashes);
+        if reenable {
+            engine.dispatch(EngineAction::ToggleAutoRelaunchCrashes);
+        }
+        assert_eq!(engine.config.settings.auto_relaunch_crashes, reenable);
+        engine.poll_events();
+        assert!(engine.pending_hook_update_launches.is_empty());
+        assert!(engine.sessions[&id].auto_relaunch_times.is_empty());
+        assert!(engine.pending_crash_relaunches.is_empty());
+        assert_eq!(engine.crashed.len(), 1);
+        assert_eq!(engine.crashed[0].relaunch_in_secs, None);
+    }
+}
+
+#[test]
+fn recovery_waits_manual_stop_cancels_scheduled_and_inflight_retries() {
+    for launch in [false, true] {
+        let dir = TestDir::new("manual-relaunch");
+        let mut engine = new_seeded_for_test(&dir);
+        let id = queue_synthetic_recovery(&mut engine, 0);
+        if launch {
+            engine.dispatch(EngineAction::LaunchOne(0));
+            assert_eq!(engine.pending_hook_update_launches, [0]);
+            assert!(!engine.pending_crash_relaunches.contains_key(&id));
+        }
+        engine.dispatch(EngineAction::ShutdownOne(0));
+        assert!(engine.pending_hook_update_launches.is_empty());
+        assert!(!engine.pending_crash_relaunches.contains_key(&id));
+        assert_eq!(engine.sessions[&id].lamp, AccountLamp::Ready);
+        assert!(engine.sessions[&id].auto_relaunch_times.is_empty());
+    }
+}
+
+#[test]
+fn recovery_waits_do_not_relaunch_an_edited_target_or_cancel_siblings() {
+    let dir = TestDir::new("retarget-relaunch");
+    let mut engine = new_seeded_for_test(&dir);
+    let id = queue_synthetic_recovery(&mut engine, 0);
+    let peer = queue_synthetic_recovery(&mut engine, 1);
+    let original = engine.config.accounts[0].clone();
+    let edit = |install_id| EngineAction::UpdateAccountIdentity {
+        idx: 0,
+        name: "Renamed".into(),
+        pol_id: original.pol_id.clone(),
+        install_id,
+        target: original.target.clone(),
+    };
+    engine.dispatch(edit(original.install_id.clone()));
+    assert_eq!(engine.pending_crash_relaunches.len(), 2);
+    engine.dispatch(edit(engine.config.installations[1].id.clone()));
+    assert!(!engine.pending_crash_relaunches.contains_key(&id));
+    assert!(engine.pending_crash_relaunches.contains_key(&peer));
+    assert!(
+        engine
+            .crashed
+            .iter()
+            .find(|c| c.account_id == id)
+            .unwrap()
+            .relaunch_in_secs
+            .is_none()
+    );
+}
+
+#[test]
+fn recovery_waits_an_expired_timer_queued_behind_an_update_can_still_be_stopped() {
+    let dir = TestDir::new("queued-retry-stop");
+    let mut engine = new_seeded_for_test(&dir);
+    let id = queue_synthetic_recovery(&mut engine, 0);
+    *engine.pending_crash_relaunches.get_mut(&id).unwrap() = Instant::now();
+    engine.poll_events();
+    assert_eq!(engine.pending_hook_update_launches, [0]);
+    engine.dispatch(EngineAction::ShutdownRunning);
+    assert!(engine.pending_hook_update_launches.is_empty());
+    assert_eq!(engine.sessions[&id].lamp, AccountLamp::Ready);
+    assert!(!engine.pending_crash_relaunches.contains_key(&id));
+}
+
+#[test]
+fn recovery_waits_recheck_the_setting_when_a_timer_is_due() {
+    let dir = TestDir::new("disable-retry");
+    let mut engine = new_seeded_for_test(&dir);
+    let id = queue_synthetic_recovery(&mut engine, 0);
+    *engine.pending_crash_relaunches.get_mut(&id).unwrap() = Instant::now();
+    // Imported settings can change the option without dispatching its toggle.
+    engine.config.settings.auto_relaunch_crashes = false;
+    engine.poll_events();
+    assert!(engine.pending_hook_update_launches.is_empty());
+    assert!(engine.pending_crash_relaunches.is_empty());
+    assert!(engine.sessions[&id].auto_relaunch_times.is_empty());
+}
+
+#[test]
+fn profile_guard_playtime_preserves_a_broken_configuration() {
+    for stage in [RuntimeStage::SignedIn, RuntimeStage::Exited { code: 0 }] {
+        let data = TestDir::new("profile-broken-exit");
+        let path = data.join("crystal.toml");
+        let original = b"# saved game paths\n[settings\n";
+        std::fs::write(&path, original).unwrap();
+        let mut engine = new_seeded_for_test(&data);
+        assert!(engine.config_load_error.is_some());
+        engine.config.settings.record_playtime = true;
+        let game = engine.sessions.entry("main".into()).or_default();
+        game.lamp = AccountLamp::Game;
+        game.started_at = Some(std::time::Instant::now() - Duration::from_secs(2));
+        let (tx, rx) = mpsc::channel();
+        engine.evt_rx = rx;
+        tx.send(SessionEvent {
+            account_id: "main".into(),
+            event: HostEvent::Stage(stage),
+        })
+        .unwrap();
+        engine.poll_events();
+        assert_eq!(engine.config.accounts[0].sessions_count, 1);
+        assert!(
+            std::fs::read(&path).unwrap() == original,
+            "keep the damaged file for recovery"
+        );
+    }
+}
+
+#[test]
+fn profile_guard_failed_removal_keeps_the_saved_login() {
+    let data = TestDir::new("profile-remove-blocked");
+    let mut engine = new_seeded_for_test(&data);
+    let saved = make_creds("synthetic", "test", "viewer", None);
+    engine.vault.set("main", saved.clone());
+    engine.vault.save(&data).unwrap();
+    let path = data.join("crystal.toml");
+    std::fs::rename(&path, data.join("previous")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    engine.dispatch(EngineAction::RemoveAccount(0));
+    assert_eq!(
+        CredentialVault::load_or_default(&data).unwrap().get("main"),
+        Some(&saved)
+    );
+    assert_eq!(engine.config.accounts[0].id, "main");
+    assert_eq!(engine.vault.get("main"), Some(&saved));
+}
+
+#[test]
+fn profile_guard_vault_failure_restores_the_profile_and_groups() {
+    let data = TestDir::new("profile-remove-vault");
+    let mut engine = new_seeded_for_test(&data);
+    let saved = make_creds("synthetic", "test", "viewer", None);
+    engine.vault.set("main", saved.clone());
+    engine.vault.save(&data).unwrap();
+    engine.config.accounts[0].checked = true;
+    engine.dispatch(EngineAction::SaveAccountGroup("One".into()));
+    let before = std::fs::read(data.join("crystal.toml")).unwrap();
+    let vault = data.join("vault.bin");
+    let original = std::fs::metadata(&vault).unwrap().permissions();
+    let mut locked = original.clone();
+    locked.set_readonly(true);
+    std::fs::set_permissions(&vault, locked).unwrap();
+    engine.dispatch(EngineAction::RemoveAccount(0));
+    std::fs::set_permissions(&vault, original).unwrap();
+    assert_eq!(engine.config.accounts[0].id, "main");
+    assert!(engine.snapshot().vault_error.is_some());
+    assert!(std::fs::read(data.join("crystal.toml")).unwrap() == before);
+    assert_eq!(
+        CredentialVault::load_or_default(&data).unwrap().get("main"),
+        Some(&saved)
+    );
+    engine.dispatch(EngineAction::UnlockVault);
+    engine.dispatch(EngineAction::RemoveAccount(0));
+    let disk = LauncherConfig::load_or_default(&data).unwrap();
+    assert!(disk.accounts.iter().all(|a| a.id != "main"));
+    assert!(
+        disk.groups
+            .iter()
+            .all(|g| !g.account_ids.iter().any(|id| id == "main"))
+    );
+    assert!(
+        CredentialVault::load_or_default(&data)
+            .unwrap()
+            .get("main")
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_guard_writes_preserve_player_links() {
+    let data = TestDir::new("profile-link");
+    let engine = new_seeded_for_test(&data);
+    let config = data.join("crystal.toml");
+    let target = data.join("elsewhere.toml");
+    std::fs::rename(&config, &target).unwrap();
+    let original = std::fs::read(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &config).unwrap();
+    assert!(LauncherConfig::load_or_default(&data).is_ok());
+    assert!(engine.config.save(&data).is_err());
+    assert!(config.is_symlink());
+    assert!(std::fs::read(&target).unwrap() == original);
+    std::fs::remove_file(&target).unwrap();
+    assert!(LauncherConfig::load_or_default(&data).is_err());
+    assert!(engine.config.save(&data).is_err());
+    assert!(config.is_symlink());
+    assert!(!target.exists());
+}
+
+#[test]
+fn profile_guard_respects_read_only_settings_and_login_storage() {
+    let data = TestDir::new("profile-locked");
+    let mut engine = new_seeded_for_test(&data);
+    let saved = make_creds("synthetic", "test", "viewer", None);
+    engine.vault.set("main", saved.clone());
+    engine.vault.save(&data).unwrap();
+    let config = data.join("crystal.toml");
+    let vault = data.join("vault.bin");
+    let before = std::fs::read(&config).unwrap();
+    let original = std::fs::metadata(&config).unwrap().permissions();
+    let mut locked = original.clone();
+    locked.set_readonly(true);
+    std::fs::set_permissions(&config, locked.clone()).unwrap();
+    std::fs::set_permissions(&vault, locked).unwrap();
+    engine.dispatch(EngineAction::ToggleTheme);
+    engine.dispatch(EngineAction::SaveAccountCredentials {
+        idx: 0,
+        creds: make_creds("synthetic", "edited", "viewer", None),
+    });
+    std::fs::set_permissions(&config, original.clone()).unwrap();
+    std::fs::set_permissions(&vault, original).unwrap();
+    assert!(
+        std::fs::read(&config).unwrap() == before,
+        "settings were read-only"
+    );
+    assert_eq!(
+        CredentialVault::load_or_default(&data).unwrap().get("main"),
+        Some(&saved)
+    );
+    assert!(engine.snapshot().has_pending_sign_ins());
+    engine.dispatch(EngineAction::UnlockVault);
+    assert!(!engine.snapshot().has_pending_sign_ins());
+    assert_eq!(
+        CredentialVault::load_or_default(&data)
+            .unwrap()
+            .get("main")
+            .unwrap()
+            .se_password,
+        "edited"
+    );
+}
+
+#[test]
+fn stale_profile_keeps_a_newer_file_on_playtime_add_and_delete() {
+    let dir = TestDir::new("restored-profile");
+    let mut engine = new_seeded_for_test(&dir);
+    engine.config.settings.record_playtime = true;
+    let id = engine.config.accounts[0].id.clone();
+    let login = make_creds("old", "synthetic", "viewer", None);
+    engine.vault.save_login(&dir, &id, login.clone()).unwrap();
+    engine.save_config();
+    let path = dir.join("crystal.toml");
+    let mut fresh = LauncherConfig::load_or_default(&dir).unwrap();
+    fresh.accounts[0].name = "Restored from backup".into();
+    fresh.save(&dir).unwrap();
+    let restored = std::fs::read(&path).unwrap();
+    let session = engine.sessions.entry(id.clone()).or_default();
+    session.lamp = AccountLamp::Game;
+    session.started_at = Some(Instant::now() - Duration::from_secs(108));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    engine.evt_rx = receiver;
+    sender
+        .send(SessionEvent {
+            account_id: id.clone(),
+            event: HostEvent::Stage(RuntimeStage::Exited { code: 0 }),
+        })
+        .unwrap();
+    engine.poll_host_events(false);
+    assert!(engine.config.accounts[0].playtime_secs >= 108);
+    assert!(std::fs::read(&path).unwrap() == restored);
+    engine.dispatch(EngineAction::AddStarterRetailAccount);
+    engine.remove_account(0);
+    assert!(std::fs::read(&path).unwrap() == restored);
+    assert_eq!(
+        CredentialVault::load_or_default(&dir).unwrap().get(&id),
+        Some(&login)
+    );
+    assert_eq!(engine.config.accounts.len(), fresh.accounts.len());
+}
+
+#[test]
+fn profile_commit_blocked_add_does_not_select_a_transient_account() {
+    let dir = TestDir::new("blocked-profile-add");
+    let mut engine = new_seeded_for_test(&dir);
+    engine.save_config();
+    let old = engine.config.accounts.clone();
+    let picked = engine.selected_account;
+    let file = dir.join("crystal.toml");
+    std::fs::rename(&file, dir.join("original")).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    engine.dispatch(EngineAction::AddStarterRetailAccount);
+    let kept = engine.config.accounts == old && engine.selected_account == picked;
+    std::fs::rename(&file, dir.join("blocker")).unwrap();
+    std::fs::rename(dir.join("original"), &file).unwrap();
+    assert!(kept);
+    engine.dispatch(EngineAction::AddStarterRetailAccount);
+    assert_eq!(
+        LauncherConfig::load_or_default(&dir)
+            .unwrap()
+            .accounts
+            .len(),
+        old.len() + 1
+    );
+}
+
+#[test]
+fn profile_commit_failed_target_change_stays_on_the_old_profile() {
+    let dir = TestDir::new("blocked-profile-change");
+    let mut engine = new_seeded_for_test(&dir);
+    engine.save_config();
+    let old = engine.config.accounts.clone();
+    let id = queue_synthetic_recovery(&mut engine, 0);
+    let old_login = make_creds("original", "saved", "viewer", None);
+    engine
+        .vault
+        .save_login(&dir, &id, old_login.clone())
+        .unwrap();
+    let edit = || EngineAction::UpdateAccountIdentity {
+        idx: 0,
+        name: "Edited profile".into(),
+        pol_id: String::new(),
+        install_id: old[2].install_id.clone(),
+        target: old[2].target.clone(),
+    };
+    let file = dir.join("crystal.toml");
+    let original = std::fs::metadata(&file).unwrap().permissions();
+    let mut locked = original.clone();
+    locked.set_readonly(true);
+    std::fs::set_permissions(&file, locked).unwrap();
+    engine.dispatch(edit());
+    std::fs::set_permissions(&file, original).unwrap();
+    assert!(engine.config.accounts == old);
+    assert!(engine.pending_crash_relaunches.contains_key(&id));
+    assert_eq!(
+        CredentialVault::load_or_default(&dir).unwrap().get(&id),
+        Some(&old_login)
+    );
+    engine.dispatch(edit());
+    assert!(
+        LauncherConfig::load_or_default(&dir).unwrap().accounts[0]
+            .target
+            .is_private()
+    );
+    assert!(!engine.pending_crash_relaunches.contains_key(&id));
+}
+
+#[test]
+fn profile_guard_unsaved_sign_ins_prevent_an_update_restart() {
+    let data = TestDir::new("profile-update");
+    let mut engine = new_seeded_for_test(&data);
+    engine.vault.access_error = Some("temporarily unavailable".into());
+    engine
+        .vault
+        .set_temporary("main", make_creds("synthetic", "test", "viewer", None));
+    engine.release_update = ReleaseUpdateState::Downloaded {
+        version: "test".into(),
+        path: data.join("missing.zip"),
+        sha256: [0; 32],
+    };
+    engine.dispatch(EngineAction::ApplyLauncherUpdate);
+    assert!(matches!(
+        engine.release_update,
+        ReleaseUpdateState::Downloaded { .. }
+    ));
+    assert!(!engine.restart_requested());
+    assert!(engine.snapshot().has_pending_sign_ins());
+}
+
 #[test]
 fn custom_game_dir_proton_override_totp_clear_cpl_sha_privacy_and_reattach_guards() {
     let dir = TestDir::new("hardening");
@@ -204,6 +683,20 @@ fn custom_game_dir_proton_override_totp_clear_cpl_sha_privacy_and_reattach_guard
 }
 
 #[test]
+fn local_windower_waits_are_not_network_disconnects() {
+    for reason in [
+        "Timed out waiting for Windower Hook.dll (windower.signal-injection) to finish reading settings",
+        r"Timed out acquiring Local\CrystalWindowerMmfLock (rc=0x00000102)",
+        "Windower Hook.dll startup timeout (MMF=per-process, signal=10000 ms)",
+        "Windower settings lock timeout (30000 ms, message wakes=0)",
+    ] {
+        assert!(!reason_indicates_network_disconnect(reason));
+    }
+    assert!(reason_indicates_network_disconnect("Timed out waiting for the server"));
+    assert!(reason_indicates_network_disconnect("FFXI-4001: connection lost"));
+}
+
+#[test]
 fn auto_relaunch_blocks_maintenance_and_pol_auth_lockout_codes() {
     for blocked in [
         "POL-0202: PlayOnline ID or PlayOnline password incorrect",
@@ -268,6 +761,24 @@ fn auto_relaunch_blocks_maintenance_and_pol_auth_lockout_codes() {
     let _ = engine.poll_events();
     assert!(engine.pending_crash_relaunches.is_empty());
     assert!(engine.crashed.is_empty());
+
+    // A blocked startup is neither a crashed game nor a reason to sign in again.
+    engine.config.settings.offer_relaunch = true;
+    for reason in [
+        format!("{} ROM/0/0.DAT is busy (Win32 32)", crystal_ipc::GAME_DATA_ERROR),
+        crystal_ipc::WINDOWER_WINE_ERROR.to_owned(),
+    ] {
+        for event in [
+            HostEvent::FatalError { message: reason.clone() },
+            HostEvent::Stage(RuntimeStage::Exited { code: 1 }),
+        ] {
+            tx.send(SessionEvent { account_id: acc0.clone(), event }).unwrap();
+        }
+        let _ = engine.poll_events();
+        assert!(engine.pending_crash_relaunches.is_empty());
+        assert!(engine.crashed.is_empty(), "startup error shown as a crash");
+        assert_eq!(engine.sessions[&acc0].status_text, reason);
+    }
 
     // Auth lockout blocks relaunch and logs pre-lockout warning after 2 consecutive refusals.
     for _ in 0..2 {
@@ -441,7 +952,7 @@ fn checking_launch_gate_waits_for_inflight_probe_without_starting_full_update() 
 
     engine
         .update_status_tx
-        .send((
+        .send(RetailStatusReply::Status(
             inst_id.clone(),
             InstallUpdateStatus::UpToDate {
                 pol_ver: "30261102_0".into(),
@@ -457,7 +968,7 @@ fn checking_launch_gate_waits_for_inflight_probe_without_starting_full_update() 
     engine.sessions.entry(acc0_id.clone()).or_default().lamp = AccountLamp::Ready;
     engine
         .update_status_tx
-        .send((
+        .send(RetailStatusReply::Status(
             inst_id,
             InstallUpdateStatus::UpdateAvailable {
                 pol_local: Some("30250101_0".into()),
@@ -513,6 +1024,7 @@ fn presign_75ms_se_id_grouping_and_n_slot_warm_standby_candidates() {
             mute_in_background: false,
             virtual_config: VirtualGameConfig::default(),
             windower_profile: None,
+            windower_path: None,
             ashita_ini: None,
             portrait: None,
             asset_pool: None,
@@ -571,6 +1083,7 @@ fn shared_se_id_totp_prestaging_caps_at_2_waves_never_leaks_sqex_creds_and_submi
             mute_in_background: false,
             virtual_config: VirtualGameConfig::default(),
             windower_profile: None,
+            windower_path: None,
             ashita_ini: None,
             portrait: None,
             asset_pool: None,
@@ -767,4 +1280,96 @@ fn new_engine_actions_persist_and_push_live_commands_to_running_hosts() {
     assert!(reloaded.settings.ultrawide_aspect);
     assert!(!reloaded.settings.zero_dsp_mute);
     assert!(!reloaded.settings.crash_minidumps);
+}
+
+#[test]
+fn changing_install_cancels_a_queued_cold_launch_without_touching_peers() {
+    use crate::engine::types::PendingColdLaunch;
+    let dir = TestDir::new("switch-install-cold");
+    let mut engine = new_seeded_for_test(&dir);
+    for acc in &engine.config.accounts[..2] {
+        engine.pending_cold_launches.push(PendingColdLaunch {
+            account_id: acc.id.clone(),
+            waiting_since: std::time::Instant::now(),
+        });
+        engine.sessions.entry(acc.id.clone()).or_default().lamp = AccountLamp::Working;
+    }
+    let acc = engine.config.accounts[0].clone();
+    let update = |install_id| EngineAction::UpdateAccountIdentity {
+        idx: 0,
+        name: "Renamed".into(),
+        pol_id: acc.pol_id.clone(),
+        install_id,
+        target: acc.target.clone(),
+    };
+    engine.dispatch(update(acc.install_id.clone()));
+    assert_eq!(engine.pending_cold_launches.len(), 2);
+    engine.dispatch(update(engine.config.installations[1].id.clone()));
+    assert_eq!(engine.pending_cold_launches.len(), 1);
+    assert_eq!(engine.sessions[&acc.id].lamp, AccountLamp::Ready);
+    assert_eq!(
+        engine.pending_cold_launches[0].account_id,
+        engine.config.accounts[1].id
+    );
+}
+
+#[test]
+fn changing_hook_does_not_strand_a_player_waiting_for_a_tool_update() {
+    use crate::hook_manager::{HookItemKind, HookManagerTool};
+    use crate::tool_updates::HookUpdateState;
+    for group in [false, true] {
+        let dir = TestDir::new("switch-tool-queued");
+        let mut engine = new_seeded_for_test(&dir);
+        for (idx, acc) in engine.config.accounts.iter_mut().enumerate() {
+            acc.checked = idx == 0;
+        }
+        let id = engine.config.accounts[0].id.clone();
+        engine.hook_mgr.busy_item = Some((
+            HookManagerTool::Windower4,
+            HookItemKind::Addon,
+            "Test".into(),
+        ));
+        engine.request_launch_indices(vec![0]);
+        assert_eq!(engine.pending_hook_update_launches, [0]);
+        engine.dispatch(EngineAction::UpdateAccountHook {
+            idx: 0,
+            hook: HookLayer::Windower4,
+        });
+        assert_eq!(engine.pending_hook_update_launches, [0]);
+        engine.dispatch(if group {
+            EngineAction::CyclePickedHook
+        } else {
+            EngineAction::UpdateAccountHook {
+                idx: 0,
+                hook: HookLayer::Vanilla,
+            }
+        });
+        engine.hook_mgr.busy_item = None;
+        engine.windower_update = HookUpdateState::NotInstalled;
+        assert!(
+            engine
+                .take_pending_hook_launches(HookLayer::Windower4)
+                .is_empty()
+        );
+        assert!(engine.pending_hook_update_launches.is_empty());
+        assert_eq!(engine.sessions[&id].lamp, AccountLamp::Ready);
+    }
+}
+
+#[test]
+fn changing_hook_does_not_reset_a_live_game() {
+    let dir = TestDir::new("switch-tool-running");
+    let mut engine = new_seeded_for_test(&dir);
+    let id = engine.config.accounts[0].id.clone();
+    let session = engine.sessions.entry(id.clone()).or_default();
+    session.lamp = AccountLamp::Game;
+    session.attached_hook = Some((HookLayer::Windower4, None));
+    engine.dispatch(EngineAction::UpdateAccountHook {
+        idx: 0,
+        hook: HookLayer::Vanilla,
+    });
+    let game = &engine.sessions[&id];
+    assert_eq!(game.lamp, AccountLamp::Game);
+    assert_eq!(game.attached_hook, Some((HookLayer::Windower4, None)));
+    assert!(!game.shutdown_requested);
 }

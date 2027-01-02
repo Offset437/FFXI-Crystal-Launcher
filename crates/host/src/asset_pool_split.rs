@@ -1,5 +1,5 @@
 //! Split-pool `GnN::MemManager::Init` trampoline (`< 0x8000_0000` game-object pools + high-VA
-//! Class-0 asset pool) and optional process-wide `< 2 GiB` VA guard for signed-32-bit tools.
+//! Class-0 asset pool) preserving full 4 GiB `/LARGEADDRESSAWARE` headroom for dgVoodoo2/XIris/XIPivot.
 //!
 //! RE ground truth (`FFXiMain.dll` `sub_10029290` / `sub_10029260`):
 //! - `sub_10029290` (`char __thiscall GnN::MemManager::Init(u32* this)`) allocates Class 0
@@ -21,12 +21,16 @@ pub const MIB: u32 = 1024 * 1024;
 pub const OTHER_POOLS_BYTES: u32 = 26 * MIB + 8192;
 /// Signed 32-bit boundary (`2 GiB`); addresses below this have bit 31 clear (`i32 >= 0`).
 pub const LOW_VA_LIMIT: u32 = 0x8000_0000;
-/// Start of the `< 2 GiB` VA guard reservation (64 KiB guard margin below `0x8000_0000`).
+/// Start of the `< 2 GiB` VA ceiling (64 KiB guard margin below `0x8000_0000`).
 #[cfg(any(test, all(windows, target_arch = "x86")))]
 pub const LOW_VA_GUARD_START: u64 = 0x7FFF_0000;
-/// Upper bound of the `< 2 GiB` VA guard reservation walk in 32-bit LAA processes.
+/// Lower bound for high-VA Class-0 allocations (64 KiB past `0x8000_0000` so the arena head is
+/// never exact `i32::MIN` / `0x8000_0000`).
 #[cfg(any(test, all(windows, target_arch = "x86")))]
-pub const LOW_VA_GUARD_END: u64 = 0xFFFF_0000;
+pub const HIGH_VA_ALLOC_START: u64 = 0x8001_0000;
+/// Upper bound of the 32-bit `/LARGEADDRESSAWARE` high-VA region walk.
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+pub const HIGH_VA_ALLOC_END: u64 = 0xFFFF_0000;
 /// Windows `VirtualAlloc` reservation granularity (64 KiB).
 #[cfg(any(test, all(windows, target_arch = "x86")))]
 pub const ALLOC_GRANULARITY: u64 = 0x0001_0000;
@@ -47,7 +51,6 @@ pub struct PoolVerification {
     pub class4_start_va: u32,
     pub class4_end_va: u32,
     pub class6_end_va: u32,
-    pub split_active: bool,
     pub low_va_fallback: bool,
 }
 
@@ -103,27 +106,11 @@ pub const fn compute_split_layout(
     }
 }
 
-/// Clamp `Mb512`/`Gb1` down to `Mb384` when the hard `< 2 GiB` VA guard is enabled so the
-/// single-block pool fits comfortably below `0x8000_0000`. Returns `(effective, was_clamped)`.
+/// Format the `CRYSTAL_FFXI_POOL_VERIFIED_V1` environment variable value checked by
+/// `LimitBreak`'s `_CrystalPool.dll` (`GetEnvironmentVariableA` == decimal `GetCurrentProcessId`).
 #[cfg(any(test, all(windows, target_arch = "x86")))]
-#[inline]
-pub const fn effective_pool_for_low_va_compat(
-    requested: AssetPoolSize,
-    low_va_compat: bool,
-) -> (AssetPoolSize, bool) {
-    if low_va_compat && matches!(requested, AssetPoolSize::Mb512 | AssetPoolSize::Gb1) {
-        (AssetPoolSize::Mb384, true)
-    } else {
-        (requested, false)
-    }
-}
-
-/// True when `GnN::MemManager::Init` should use the split-pool trampoline instead of the
-/// single-block 10-byte immediate patch.
-#[cfg(any(test, all(windows, target_arch = "x86")))]
-#[inline]
-pub const fn is_split_pool_mode(effective: AssetPoolSize, low_va_compat: bool) -> bool {
-    effective.is_extended() && !low_va_compat
+pub fn format_limitbreak_verified_pid(pid: u32) -> String {
+    format!("{pid}\0")
 }
 
 /// Encode a 5-byte 32-bit x86 near relative jump (`E9 <rel32>`) from `from_addr` to `to_addr`.
@@ -201,15 +188,6 @@ pub fn fit_aligned_region(
         .flatten()
 }
 
-/// Summary returned by [`win32::arm_low_va_compat_guard`].
-#[cfg(all(windows, target_arch = "x86"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LowVaGuardStats {
-    pub reserved_bytes: u64,
-    pub regions: u32,
-    pub already_armed: bool,
-}
-
 #[cfg(all(windows, target_arch = "x86"))]
 pub(crate) mod win32 {
     use super::*;
@@ -219,17 +197,19 @@ pub(crate) mod win32 {
     use std::sync::Mutex;
     use windows_sys::Win32::System::{
         Diagnostics::Debug::{FlushInstructionCache, ReadProcessMemory},
+        Environment::SetEnvironmentVariableA,
         LibraryLoader::{
             GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
         },
         Memory::{
             VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION,
-            MEM_COMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
-            PAGE_READWRITE,
+            MEM_COMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
         },
-        Threading::GetCurrentProcess,
+        Threading::{GetCurrentProcess, GetCurrentProcessId},
     };
+
+    const LIMITBREAK_VERIFIED_ENV: &std::ffi::CStr = c"CRYSTAL_FFXI_POOL_VERIFIED_V1";
 
     #[derive(Debug, Clone, Copy)]
     struct SplitRuntimeConfig {
@@ -252,11 +232,24 @@ pub(crate) mod win32 {
         low_va_fallback: bool,
     }
 
-    static LOW_VA_GUARD_ARMED: AtomicBool = AtomicBool::new(false);
     static SPLIT_INIT_COMPLETE: AtomicBool = AtomicBool::new(false);
     static ACTIVE_SPLIT_CFG: Mutex<Option<SplitRuntimeConfig>> = Mutex::new(None);
     static INSTALLED_TRAMPOLINE: Mutex<Option<InstalledTrampoline>> = Mutex::new(None);
     static SPLIT_ALLOCS: Mutex<Option<SplitAllocs>> = Mutex::new(None);
+
+    /// Publish or clear `CRYSTAL_FFXI_POOL_VERIFIED_V1=<PID>` so Windower `LimitBreak.lua`
+    /// (`_CrystalPool.dll`) recognizes verified 1 GiB Crystal sessions natively.
+    pub(crate) fn set_limitbreak_verified_env(verified_1gib: bool) {
+        unsafe {
+            let name = LIMITBREAK_VERIFIED_ENV.as_ptr().cast::<u8>();
+            if verified_1gib {
+                let pid_str = format_limitbreak_verified_pid(GetCurrentProcessId());
+                let _ = SetEnvironmentVariableA(name, pid_str.as_ptr());
+            } else {
+                let _ = SetEnvironmentVariableA(name, std::ptr::null());
+            }
+        }
+    }
 
     /// True once [`split_mem_manager_init`] has finished invoking all 5 pool wrappers for this
     /// session (`Release`/`Acquire` fence guarding `globals[0..10]` against torn telemetry reads).
@@ -275,9 +268,9 @@ pub(crate) mod win32 {
             GetSystemInfo(&mut info);
             let max = info.max_app_addr as usize as u64;
             if max > 0x0001_0000 {
-                max.saturating_add(1).min(LOW_VA_GUARD_END)
+                max.saturating_add(1).min(HIGH_VA_ALLOC_END)
             } else {
-                LOW_VA_GUARD_END
+                HIGH_VA_ALLOC_END
             }
         }
     }
@@ -307,40 +300,6 @@ pub(crate) mod win32 {
                 cur = reg_end;
             }
         }
-    }
-
-    /// Reserve all free virtual address space in `0x7FFF_0000..0xFFFF_0000` with `MEM_RESERVE` +
-    /// `PAGE_NOACCESS` (0 RAM commit cost), guaranteeing zero allocations `>= 0x8000_0000`
-    /// process-wide for signed-32-bit external tools. Idempotent once per host process.
-    pub(crate) fn arm_low_va_compat_guard() -> LowVaGuardStats {
-        if LOW_VA_GUARD_ARMED.swap(true, Ordering::AcqRel) {
-            return LowVaGuardStats { reserved_bytes: 0, regions: 0, already_armed: true };
-        }
-        let limit = max_app_va();
-        let (mut reserved_bytes, mut regions) = (0u64, 0u32);
-        unsafe {
-            walk_free_regions(LOW_VA_GUARD_START, limit, |reg_start, reg_end| {
-                if let Some(start) = align_up_64k(reg_start) {
-                    let end = reg_end & !0xFFF;
-                    if end > start {
-                        let size = (end - start) as usize;
-                        if !VirtualAlloc(
-                            start as usize as *const c_void,
-                            size,
-                            MEM_RESERVE,
-                            PAGE_NOACCESS,
-                        )
-                        .is_null()
-                        {
-                            reserved_bytes = reserved_bytes.saturating_add(size as u64);
-                            regions = regions.saturating_add(1);
-                        }
-                    }
-                }
-                false
-            });
-        }
-        LowVaGuardStats { reserved_bytes, regions, already_armed: false }
     }
 
     /// True if the active split-pool allocation had to fall back off the `< 2 GiB` low slab.
@@ -384,7 +343,8 @@ pub(crate) mod win32 {
         }
     }
 
-    /// Commit `size` bytes preferring free regions `>= 0x8000_0000` first, falling back to OS default.
+    /// Commit `size` bytes preferring free regions `>= 0x8001_0000` first (leaving `< 2 GiB` free
+    /// for FFXI's CRT heap, Windower, and external tools), falling back to OS default.
     unsafe fn alloc_prefer_high_va(size: usize) -> *mut c_void {
         if size == 0 {
             return std::ptr::null_mut();
@@ -393,8 +353,8 @@ pub(crate) mod win32 {
         let limit = max_app_va();
         let mut found = std::ptr::null_mut();
         unsafe {
-            walk_free_regions(LOW_VA_LIMIT as u64, limit, |s, e| {
-                if let Some(c) = fit_aligned_region(s, e, size_u64, LOW_VA_LIMIT as u64, limit, false) {
+            walk_free_regions(HIGH_VA_ALLOC_START, limit, |s, e| {
+                if let Some(c) = fit_aligned_region(s, e, size_u64, HIGH_VA_ALLOC_START, limit, false) {
                     let p = VirtualAlloc(c as usize as *const c_void, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
                     if !p.is_null() {
                         found = p;
@@ -513,6 +473,7 @@ pub(crate) mod win32 {
                 f(base, usable);
             }
         }
+        set_limitbreak_verified_env(class0_bytes == AssetPoolSize::Gb1.target_mib() * MIB);
         SPLIT_INIT_COMPLETE.store(true, Ordering::Release);
         1
     }
@@ -627,6 +588,7 @@ pub(crate) mod win32 {
 
     /// Teardown invoked from `SessionAssetPoolGuard::drop` after `GameStart` returns.
     pub(crate) fn cleanup_session() {
+        set_limitbreak_verified_env(false);
         reset_split_init_complete();
         restore_trampoline_if_installed(0);
         if let Ok(mut cfg) = ACTIVE_SPLIT_CFG.lock() {
@@ -680,18 +642,9 @@ mod tests {
     }
 
     #[test]
-    fn low_va_compat_clamps_512_and_1g_to_384_and_selects_mode_correctly() {
-        assert_eq!(effective_pool_for_low_va_compat(AssetPoolSize::Stock, true), (AssetPoolSize::Stock, false));
-        assert_eq!(effective_pool_for_low_va_compat(AssetPoolSize::Mb384, true), (AssetPoolSize::Mb384, false));
-        assert_eq!(effective_pool_for_low_va_compat(AssetPoolSize::Mb512, true), (AssetPoolSize::Mb384, true));
-        assert_eq!(effective_pool_for_low_va_compat(AssetPoolSize::Gb1, true), (AssetPoolSize::Mb384, true));
-        assert_eq!(effective_pool_for_low_va_compat(AssetPoolSize::Gb1, false), (AssetPoolSize::Gb1, false));
-
-        assert!(!is_split_pool_mode(AssetPoolSize::Stock, false));
-        assert!(is_split_pool_mode(AssetPoolSize::Mb384, false));
-        assert!(is_split_pool_mode(AssetPoolSize::Mb512, false));
-        assert!(is_split_pool_mode(AssetPoolSize::Gb1, false));
-        assert!(!is_split_pool_mode(AssetPoolSize::Mb384, true));
+    fn limitbreak_verified_pid_formats_exact_nul_terminated_decimal() {
+        assert_eq!(format_limitbreak_verified_pid(12345), "12345\0");
+        assert_eq!(format_limitbreak_verified_pid(u32::MAX), "4294967295\0");
     }
 
     #[test]
@@ -703,8 +656,8 @@ mod tests {
         assert!((low as u64) + size <= LOW_VA_GUARD_START);
         assert_eq!(fit_aligned_region(0x8000_0000, 0xC000_0000, size, 0x0001_0000, LOW_VA_GUARD_START, true), None);
         assert_eq!(
-            fit_aligned_region(0x7800_0000, 0xD000_0000, (512 * MIB) as u64, LOW_VA_LIMIT as u64, LOW_VA_GUARD_END, false),
-            Some(0x8000_0000)
+            fit_aligned_region(0x7800_0000, 0xD000_0000, (512 * MIB) as u64, HIGH_VA_ALLOC_START, HIGH_VA_ALLOC_END, false),
+            Some(0x8001_0000)
         );
 
         let split_ok = PoolVerification {
@@ -718,7 +671,6 @@ mod tests {
             class4_start_va: 0x7EA0_1000,
             class4_end_va: 0x7FA0_1000,
             class6_end_va: 0x7FA0_2000,
-            split_active: true,
             low_va_fallback: false,
         };
         assert!(split_ok.object_pools_below_2gb());

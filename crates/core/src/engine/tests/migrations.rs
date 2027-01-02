@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn beta6_pool_limit_preserves_preferences_until_explicit_removal() {
+    use crystal_ipc::AssetPoolSize::{Gb1, Mb384, Mb512};
+
+    let dir = TestDir::new("beta6-pool-limit");
+    let mut engine = new_seeded_for_test(&dir);
+    engine.config.settings.beta6_pool_cap = true;
+    engine.config.settings.asset_pool = Gb1;
+    engine.config.accounts[1].asset_pool = Some(Mb512);
+    assert!(engine.save_config());
+    let targets = |cfg: &LauncherConfig| {
+        [0, 1].map(|i| {
+            cfg.accounts[i]
+                .to_launch_spec(&cfg.installations[0], None, None, &cfg.settings, None)
+                .asset_pool
+        })
+    };
+    let saved = LauncherConfig::load_or_default(&dir).unwrap();
+    assert_eq!(targets(&saved), [Mb384, Mb384]);
+    assert_eq!(saved.settings.asset_pool, Gb1);
+    assert_eq!(saved.accounts[1].asset_pool, Some(Mb512));
+    engine.config_load_error = Some("test save blocked".into());
+    engine.dispatch(EngineAction::RemoveBeta6PoolCap);
+    assert_eq!(targets(&engine.config), [Mb384, Mb384]);
+    engine.config_load_error = None;
+    engine.dispatch(EngineAction::RemoveBeta6PoolCap);
+    let saved = LauncherConfig::load_or_default(&dir).unwrap();
+    assert_eq!(targets(&saved), [Gb1, Mb512]);
+}
+
+#[test]
 fn rail_filters_crash_countdown_cancel_and_discord_status_work() {
     let dir = TestDir::new("sprint1");
     let mut engine = Engine::new(dir.path().to_path_buf(), PathBuf::from("nonexistent-pol.exe"));
@@ -498,6 +528,69 @@ fn zero_alloc_getters_visibility_telemetry_and_debounced_window_save() {
     })
     .unwrap();
     assert!(engine.poll_events_with_visibility(true));
+}
+
+#[test]
+fn launch_distinguishes_missing_renderer_host_and_installation() {
+    use crate::locale::with_test_japanese;
+    use std::fs;
+
+    let dir = TestDir::new("host-availability");
+    let runtime = dir.join("runtime/pol.exe");
+    let mut engine = Engine::new(dir.path().to_path_buf(), runtime.clone());
+    seed_starter_workspace(&mut engine.config);
+    let acc = engine.config.accounts[0].clone();
+    let mut inst = engine.config.installations[0].clone();
+    let dg = graphics::dgvoodoo_dir(&dir);
+    let xi = graphics::xiris_dir(&dir);
+    let status = "Crystal host unavailable · see Logs";
+
+    inst.wrapper = GraphicsWrapper::DgVoodoo2;
+    assert!(engine.resolve_wrapper_host_or_fail(&acc, &inst, "launch").is_none());
+    assert!(engine.sessions[&acc.id].is_wrapper_missing_error());
+    fs::create_dir_all(&dg).unwrap();
+    fs::write(dg.join("D3D8.dll"), b"renderer").unwrap();
+    fs::write(dg.join("dgVoodoo.conf"), b"[DirectX]\n").unwrap();
+    assert!(engine.resolve_wrapper_host_or_fail(&acc, &inst, "launch").is_none());
+    assert_eq!(engine.sessions[&acc.id].status_text, status);
+    let copy = dg.join("pol.exe");
+    assert!(engine.logs.latest().unwrap().message.contains(&copy.display().to_string()));
+    assert!(!copy.exists());
+    fs::write(&copy, b"previous copy").unwrap();
+    fs::create_dir_all(&xi).unwrap();
+    fs::write(xi.join("d3d8.dll"), b"renderer").unwrap();
+    fs::write(xi.join("xiris-helper.exe"), b"helper").unwrap();
+
+    // With both wrappers installed, a missing runtime host must never suggest installing either.
+    let os_error = fs::read(&runtime).unwrap_err().to_string();
+    for wrapper in [GraphicsWrapper::DgVoodoo2, GraphicsWrapper::XIris] {
+        inst.wrapper = wrapper;
+        with_test_japanese(false, || {
+            assert!(engine.resolve_wrapper_host_or_fail(&acc, &inst, "pre-sign-in").is_none());
+            let session = &engine.sessions[&acc.id];
+            assert_eq!(session.lamp, AccountLamp::Error);
+            assert_eq!(session.status_text, status);
+            assert!(!session.is_wrapper_missing_error());
+            let log = engine.logs.latest().unwrap().message;
+            assert!(log.contains(&runtime.display().to_string()) && log.contains(&os_error));
+            assert!(log.contains("Keep protection enabled"));
+            assert!(!log.contains("Install ") && !log.contains("Defender"));
+        });
+    }
+    assert_eq!(fs::read(copy).unwrap(), b"previous copy");
+
+    // A directory in place of a file is unreadable even in a privileged test environment.
+    fs::create_dir_all(&runtime).unwrap();
+    with_test_japanese(true, || {
+        assert!(engine.resolve_wrapper_host_or_fail(&acc, &inst, "launch").is_none());
+        assert_eq!(engine.sessions[&acc.id].status_text, status);
+        assert!(engine.snapshot().accounts[0].status_text.contains("ログを確認"));
+        assert!(engine.logs.latest().unwrap().message.contains("保護は有効のまま"));
+        engine.config.installations.clear();
+        assert!(engine.build_launch_spec(0, true, false).is_none());
+        assert!(engine.snapshot().accounts[0].status_text.contains("ダウンロード"));
+        assert!(engine.logs.latest().unwrap().message.contains("ゲームの場所"));
+    });
 }
 
 #[test]

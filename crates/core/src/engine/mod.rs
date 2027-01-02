@@ -26,6 +26,16 @@ mod updates_tools;
 #[cfg(test)]
 mod tests;
 
+/// Opaque identity of the games offered when the quit dialog opened.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct GameQuitScope(
+    Vec<(
+        String,
+        Option<u64>,
+        Option<crate::discovery::ExternalWindow>,
+    )>,
+);
+
 pub use types::{
     ffxiah_server_id, AccountLamp, AccountOverrideDiagnostics, AccountSelectionFilter, AccountView,
     AppSnapshot, CopySettingsScope, CrashedAccountView, EngineAction, LastUpdateResult,
@@ -39,16 +49,15 @@ use import_merge::{
 use import_merge::heal_windows_legacy_dxvk_config;
 use poll::{allow_foreground_handoff, ensure_and_open_dir, format_compact_duration};
 use types::{
-    DeferredTotpLaunch, HookUpdateMsg, LiveSession, PendingPresign, SavedWindowRect,
-    SocialWorkerResult, UsedTotpWindow,
+    DeferredTotpLaunch, HookUpdateMsg, LiveSession, PendingColdLaunch, PendingPresign,
+    SavedWindowRect, SocialWorkerResult, UsedTotpWindow,
 };
 
 use crate::backups::{list_backups, BackupRecord};
 use crate::config::LauncherConfig;
 use crate::discord::{DiscordRpcWorker, DiscordStatus, DEFAULT_DISCORD_APP_ID};
 use crate::discovery::{
-    detect_linux_compositor, discover_ashita_inis, discover_environment_with_hints,
-    discover_monitors, discover_windower_profiles,
+    detect_linux_compositor, discover_monitors,
     has_polcore_dll, probe_pol_dir, probe_system_health, unique_install_id, DiscoveredEnvironment,
     GameCompatReport, LinuxCompositor, MonitorInfo, SystemHealth, WaylandWindowTarget,
 };
@@ -84,6 +93,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
 
+type ApplyResult = Result<(release::UpdateReady, ReleaseUpdateState), String>;
+
 pub(super) enum CompositorFocusReq {
     Compositor {
         comp: LinuxCompositor,
@@ -96,6 +107,14 @@ pub(super) enum CompositorFocusReq {
 pub(super) enum CompositorFocusProbe {
     Compositor(Option<Vec<WaylandWindowTarget>>),
     X11Active(Option<u32>),
+}
+
+/// Only a successful full repair confirms registration. A version reply can
+/// arrive during or after a failed retry, even if all files are current.
+enum RetailStatusReply {
+    Status(String, InstallUpdateStatus),
+    Repaired(String, InstallUpdateStatus),
+    Reinstalled(Region, Option<String>),
 }
 
 /// UI-agnostic Crystal V2 Engine.
@@ -117,8 +136,8 @@ pub struct Engine {
     pol_portrait_sheets: Vec<String>,
     install_versions: HashMap<String, (Option<String>, Option<String>)>,
     install_update_status: HashMap<String, InstallUpdateStatus>,
-    update_status_tx: Sender<(String, InstallUpdateStatus)>,
-    update_status_rx: Receiver<(String, InstallUpdateStatus)>,
+    update_status_tx: Sender<RetailStatusReply>,
+    update_status_rx: Receiver<RetailStatusReply>,
     pending_launch_after_update: HashMap<String, Vec<usize>>,
     pending_launch_after_check: HashMap<String, (Vec<usize>, Instant)>,
     used_totp_codes: HashMap<String, UsedTotpWindow>,
@@ -126,6 +145,7 @@ pub struct Engine {
     pending_otp_resends: Vec<(String, Instant)>,
     pending_deferred_sqex_auth: Vec<(String, Instant)>,
     pending_presigns: Vec<PendingPresign>,
+    pending_cold_launches: Vec<PendingColdLaunch>,
     last_otp_countdown_tick: Instant,
     #[cfg(test)]
     pub(super) test_clock_unix_ms: Option<u64>,
@@ -138,23 +158,28 @@ pub struct Engine {
     compositor_focus_force_pending: bool,
     last_external_window_poll: Instant,
     update_job: Option<UpdateJobProgress>,
+    // Keep the worker's original target if a Browse or runtime edit changes the client.
+    update_target: Option<installer_jobs::InstallTarget>,
     last_update_result: Option<LastUpdateResult>,
     update_tx: Sender<UpdateJobProgress>,
     update_rx: Receiver<UpdateJobProgress>,
     update_cancel: Arc<AtomicBool>,
     installer_region: Region,
+    installer_region_selected: bool,
     installer_status: LocalInstallerStatus,
     install_job: Option<InstallJobProgress>,
     install_tx: Sender<InstallJobProgress>,
     install_rx: Receiver<InstallJobProgress>,
     install_cancel: Arc<AtomicBool>,
     tool_install_job: Option<ToolInstallProgress>,
+    windower_deps_drive: Option<PathBuf>,
     tool_install_tx: Sender<ToolInstallProgress>,
     tool_install_rx: Receiver<ToolInstallProgress>,
     tool_install_cancel: Arc<AtomicBool>,
     backups: Vec<BackupRecord>,
     game_settings_backups: Vec<GameSettingsBackup>,
     config_load_error: Option<String>,
+    config_revision: crate::util::ProfileRevision,
     layout_undo_saved: Vec<SavedWindowRect>,
     market_search_gen: u64,
     market_searching: bool,
@@ -165,8 +190,8 @@ pub struct Engine {
     dg_job_tx: Sender<DgVoodooProgress>,
     dg_job_rx: Receiver<DgVoodooProgress>,
     xiris_job: Option<DgVoodooProgress>,
-    xiris_job_tx: Sender<(DgVoodooProgress, Option<String>)>,
-    xiris_job_rx: Receiver<(DgVoodooProgress, Option<String>)>,
+    xiris_job_tx: Sender<(DgVoodooProgress, Option<XIrisJobResult>)>,
+    xiris_job_rx: Receiver<(DgVoodooProgress, Option<XIrisJobResult>)>,
     xiris_update: XIrisUpdateState,
     xiris_update_tx: Sender<XIrisUpdateState>,
     xiris_update_rx: Receiver<XIrisUpdateState>,
@@ -182,8 +207,8 @@ pub struct Engine {
     release_update: ReleaseUpdateState,
     release_tx: Sender<ReleaseUpdateState>,
     release_rx: Receiver<ReleaseUpdateState>,
-    release_apply_tx: Sender<Result<(), String>>,
-    release_apply_rx: Receiver<Result<(), String>>,
+    release_apply_tx: Sender<ApplyResult>,
+    release_apply_rx: Receiver<ApplyResult>,
     restart_requested: bool,
     prereq_job: Option<PrereqJobProgress>,
     prereq_tx: Sender<PrereqJobProgress>,
@@ -217,23 +242,39 @@ pub struct Engine {
     supervisor: Supervisor,
     evt_rx: Receiver<SessionEvent>,
     cached_windower_exe_available: bool,
+    cached_windower_hook_available: bool,
     cached_windower_linux_deps_ready: bool,
     cached_dgvoodoo_installed: bool,
     cached_xiris_installed: bool,
     cached_xiris_version: Option<String>,
     cached_manual_xiris_dir: Option<PathBuf>,
     cached_xiris_addons: XIrisAddonStatus,
-    cached_reshade_preset_staged: bool,
+    cached_xiris_reshade: graphics::XIrisReShadeState,
+    cached_dg_reshade: graphics::ReShadeState,
+    cached_xiris_preset: graphics::ReShadePreset,
+    cached_dg_preset: graphics::ReShadePreset,
     cached_playonline_import_detected: bool,
     cached_forest_detected: bool,
     cached_install_exists: HashMap<String, bool>,
     cached_install_has_patch_ver: HashMap<String, bool>,
     cached_windower_profile_displays: Vec<WindowerProfileDisplay>,
-    cached_dgvoodoo_forced_resolution: Option<String>,
+    cached_extra_windower_profiles: HashMap<String, Vec<String>>,
+    cached_extra_windower_displays: HashMap<String, Vec<WindowerProfileDisplay>>,
+    cached_extra_windower_hooks: HashMap<String, bool>,
+    cached_dg_config: graphics::DgConfig,
     last_hotkey_tracked_games: Vec<(String, u32)>,
     pending_layout_save_due: Option<Instant>,
     lsb_state: private_launch::LsbEngineState,
     hook_mgr: hook_manager_ops::HookManagerEngineState,
+}
+
+enum XIrisJobResult {
+    Release(String),
+    ReShade {
+        digest: Option<String>,
+        state: graphics::XIrisReShadeState,
+        preset: graphics::ReShadePreset,
+    },
 }
 
 impl Engine {
@@ -247,7 +288,7 @@ impl Engine {
             "engine",
             format!(
                 "Crystal Launcher v{} started (data_dir={})",
-                env!("CARGO_PKG_VERSION"),
+                crystal_ipc::build_info::label(),
                 data_dir.display()
             ),
         );
@@ -255,13 +296,13 @@ impl Engine {
         let config_path = data_dir.join("crystal.toml");
         let had_existing_config = config_path.is_file();
         let mut config_load_error = None;
-        let mut config = match LauncherConfig::load_or_default(&data_dir) {
+        let (mut config, mut config_revision) = match LauncherConfig::load_tracked(&data_dir) {
             Ok(cfg) => cfg,
             Err(err) => {
                 let msg = format!("Could not read crystal.toml ({err}); preserving file on disk");
                 logs.error("config", &msg);
                 config_load_error = Some(msg);
-                LauncherConfig::default()
+                (LauncherConfig::default(), Default::default())
             }
         };
 
@@ -295,9 +336,20 @@ impl Engine {
             let v1_dir = crystal_v1_data_dir_in(&data_dir);
             if let Some(v1_dir) = v1_dir {
                 match import_from_crystal_v1(&v1_dir) {
-                    Ok(bundle) => {
-                        v1_preferred_wrapper = bundle.settings.preferred_wrapper;
+                    Ok(bundle) => 'migration: {
+                        let preferred = bundle.settings.preferred_wrapper;
+                        let before = vault.clone();
                         let summary = apply_bundle_to_state(&mut config, &mut vault, bundle);
+                        if let Err(err) = config.save_tracked(&data_dir, &mut config_revision) {
+                            let msg =
+                                format!("Migration paused. Could not save crystal.toml: {err}");
+                            logs.error("import", &msg);
+                            config_load_error = Some(msg);
+                            config = LauncherConfig::default();
+                            vault = before;
+                            break 'migration;
+                        }
+                        v1_preferred_wrapper = preferred;
                         if let Some(v1_root) = crystal_v1_root_dir(&v1_dir)
                             && graphics::migrate_v1_dgvoodoo_and_reshade(
                                 &v1_root,
@@ -317,13 +369,7 @@ impl Engine {
                         if summary.enable_start_with_windows {
                             let _ = windows_desktop::set_start_with_windows(true);
                         }
-                        if let Err(err) = config.save(&data_dir) {
-                            logs.error(
-                                "import",
-                                format!("Failed to save migrated crystal.toml: {err}"),
-                            );
-                        }
-                        if let Err(err) = vault.save(&data_dir) {
+                        if let Err(err) = vault.save_import(&data_dir, before) {
                             logs.error("vault", format!("Failed to save migrated vault: {err}"));
                         }
                         logs.info(
@@ -356,22 +402,34 @@ impl Engine {
                     if alpha_dir.join("crystal.toml").is_file()
                         && let Ok(alpha_cfg) = LauncherConfig::load_or_default(&alpha_dir)
                     {
-                        config = alpha_cfg;
-                        let _ = config.save(&data_dir);
-                        if !data_dir.join("vault.bin").is_file()
-                            && alpha_dir.join("vault.bin").is_file()
-                            && let Ok(alpha_vault) = CredentialVault::load_or_default(&alpha_dir)
-                        {
-                            vault = alpha_vault;
-                            let _ = vault.save(&data_dir);
+                        if let Err(err) = alpha_cfg.save_tracked(&data_dir, &mut config_revision) {
+                            let msg = format!("Could not import pre-release settings: {err}");
+                            logs.error("import", &msg);
+                            config_load_error = Some(msg);
+                        } else {
+                            config = alpha_cfg;
+                            if !data_dir.join("vault.bin").is_file()
+                                && alpha_dir.join("vault.bin").is_file()
+                                && let Ok(alpha_vault) =
+                                    CredentialVault::load_or_default(&alpha_dir)
+                            {
+                                let before =
+                                    std::mem::replace(&mut vault, alpha_vault.for_new_profile());
+                                if let Err(err) = vault.save_import(&data_dir, before) {
+                                    logs.error(
+                                        "vault",
+                                        format!("Failed to save migrated vault: {err}"),
+                                    );
+                                }
+                            }
+                            logs.info(
+                                "import",
+                                format!(
+                                    "Carried over previous pre-release settings from {}",
+                                    alpha_dir.display()
+                                ),
+                            );
                         }
-                        logs.info(
-                            "import",
-                            format!(
-                                "Carried over previous pre-release settings from {}",
-                                alpha_dir.display()
-                            ),
-                        );
                     }
                 }
             }
@@ -379,16 +437,7 @@ impl Engine {
 
         config.settings.language.activate();
         config.settings.start_with_windows = windows_desktop::starts_with_windows();
-        let initial_prefix_hints: Vec<PathBuf> = config
-            .settings
-            .install_prefix_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .into_iter()
-            .collect();
-        let discovered = discover_environment_with_hints(&initial_prefix_hints);
+        let discovered = discovery_import::discover_for_profile(&data_dir, &config);
         let mut added_on_boot = 0usize;
         if !discovered.installations.is_empty() {
             logs.info(
@@ -404,7 +453,7 @@ impl Engine {
                 if !config
                     .installations
                     .iter()
-                    .any(|e| e.ffxi_dir.eq_ignore_ascii_case(&inst.ffxi_dir))
+                    .any(|e| import_merge::same_install_dir(&e.ffxi_dir, &inst.ffxi_dir))
                 {
                     let mut inst = inst.clone();
                     let base = if inst.id.trim().is_empty() { "retail" } else { inst.id.trim() };
@@ -432,7 +481,13 @@ impl Engine {
         for inst in &mut config.installations {
             if !inst.patch_locked
                 && !has_polcore_dll(&inst.pol_dir)
-                && let Some(real_pol) = probe_pol_dir(inst.region, Some(&inst.ffxi_dir))
+                && let Some(real_pol) =
+                    probe_pol_dir(inst.region, Some(&inst.ffxi_dir)).or_else(|| {
+                        // Older scans reused the game directory for a missing viewer.
+                        (inst.ffxi_dir == inst.pol_dir
+                            && std::path::Path::new(&inst.ffxi_dir).is_dir())
+                        .then(|| crate::discovery::viewer_dir_or_sibling(&inst.ffxi_dir, None))
+                    })
             {
                 logs.info(
                     "discovery",
@@ -445,8 +500,9 @@ impl Engine {
                 repaired_pol = true;
             }
         }
+        repaired_pol |= import_merge::correct_browsed_eu(&mut config.installations, &logs);
         if repaired_pol && config_load_error.is_none() {
-            let _ = config.save(&data_dir);
+            let _ = config.save_tracked(&data_dir, &mut config_revision);
         }
 
         // On Windows, heal any earlier 1.3.0 `crystal.toml` that had Linux-only `DxvkD3d8`.
@@ -465,21 +521,13 @@ impl Engine {
                 &logs,
             );
             if healed && config_load_error.is_none() {
-                let _ = config.save(&data_dir);
+                let _ = config.save_tracked(&data_dir, &mut config_revision);
             }
         }
 
         let (supervisor, evt_rx) = Supervisor::new(host_exe, logs.clone());
         let supervisor = supervisor.with_data_dir(data_dir.clone());
         let (news_tx, news_rx) = mpsc::channel();
-        let windower_profiles = discover_windower_profiles(
-            config.settings.windower_path.as_deref(),
-            discovered.windower_hook_dll.as_deref(),
-        );
-        let ashita_inis = discover_ashita_inis(
-            config.settings.ashita_path.as_deref(),
-            discovered.ashita_dll.as_deref(),
-        );
         let pruned = prune_old_logs(&data_dir, 14);
         if pruned > 0 {
             logs.info(
@@ -559,8 +607,8 @@ impl Engine {
             config,
             vault,
             discovered,
-            windower_profiles,
-            ashita_inis,
+            windower_profiles: Vec::new(),
+            ashita_inis: Vec::new(),
             monitors,
             linux_compositor,
             system_health,
@@ -578,6 +626,7 @@ impl Engine {
             pending_otp_resends: Vec::new(),
             pending_deferred_sqex_auth: Vec::new(),
             pending_presigns: Vec::new(),
+            pending_cold_launches: Vec::new(),
             last_otp_countdown_tick: Instant::now(),
             #[cfg(test)]
             test_clock_unix_ms: None,
@@ -590,23 +639,27 @@ impl Engine {
             compositor_focus_force_pending: false,
             last_external_window_poll: Instant::now(),
             update_job: None,
+            update_target: None,
             last_update_result: None,
             update_tx,
             update_rx,
             update_cancel: Arc::new(AtomicBool::new(false)),
             installer_region,
+            installer_region_selected: false,
             installer_status,
             install_job: None,
             install_tx,
             install_rx,
             install_cancel: Arc::new(AtomicBool::new(false)),
             tool_install_job: None,
+            windower_deps_drive: None,
             tool_install_tx,
             tool_install_rx,
             tool_install_cancel: Arc::new(AtomicBool::new(false)),
             backups,
             game_settings_backups,
             config_load_error,
+            config_revision,
             layout_undo_saved: Vec::new(),
             market_search_gen: 0,
             market_searching: false,
@@ -669,19 +722,26 @@ impl Engine {
             supervisor,
             evt_rx,
             cached_windower_exe_available: false,
+            cached_windower_hook_available: false,
             cached_windower_linux_deps_ready: false,
             cached_dgvoodoo_installed: false,
             cached_xiris_installed: false,
             cached_xiris_version: None,
             cached_manual_xiris_dir: None,
             cached_xiris_addons: XIrisAddonStatus::default(),
-            cached_reshade_preset_staged: false,
+            cached_xiris_reshade: graphics::XIrisReShadeState::Missing,
+            cached_dg_reshade: graphics::ReShadeState::Missing,
+            cached_xiris_preset: graphics::ReShadePreset::default(),
+            cached_dg_preset: graphics::ReShadePreset::default(),
             cached_playonline_import_detected: false,
             cached_forest_detected: false,
             cached_install_exists: HashMap::new(),
             cached_install_has_patch_ver: HashMap::new(),
             cached_windower_profile_displays: Vec::new(),
-            cached_dgvoodoo_forced_resolution: None,
+            cached_extra_windower_profiles: HashMap::new(),
+            cached_extra_windower_displays: HashMap::new(),
+            cached_extra_windower_hooks: HashMap::new(),
+            cached_dg_config: graphics::DgConfig::default(),
             last_hotkey_tracked_games: Vec::new(),
             pending_layout_save_due: None,
             lsb_state,
@@ -689,6 +749,7 @@ impl Engine {
         };
         engine.drain_hotkey_errors();
         engine.refresh_install_metadata();
+        engine.refresh_hook_profiles();
         engine.refresh_fs_probe_cache();
         engine.reattach_live_sessions();
         engine.sync_hotkey_tracked_games();
@@ -701,6 +762,9 @@ impl Engine {
                 engine.maybe_park_warm_standby_for_install(&inst_id);
             }
         }
+        // A machine's registered install can share the test fixture's ID. Its asynchronous
+        // startup reply would race the update statuses supplied by the test.
+        #[cfg(not(test))]
         engine.spawn_retail_update_checks();
         engine.maybe_auto_install_dgvoodoo();
         #[cfg(not(test))]
@@ -771,19 +835,24 @@ impl Engine {
         self.config.settings.controller_navigation
     }
 
-    pub(super) fn save_config(&mut self) {
+    pub(super) fn save_config(&mut self) -> bool {
         self.pending_layout_save_due = None;
         if let Some(ref err) = self.config_load_error {
             self.logs.warn(
                 "config",
                 format!("Skipping crystal.toml write because startup load failed: {err}"),
             );
-            return;
+            return false;
         }
-        if let Err(err) = self.config.save(&self.data_dir) {
+        if let Err(err) = self
+            .config
+            .save_tracked(&self.data_dir, &mut self.config_revision)
+        {
             self.logs
                 .error("config", format!("Failed to save crystal.toml: {err}"));
+            return false;
         }
+        true
     }
 }
 

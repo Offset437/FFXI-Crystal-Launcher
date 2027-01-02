@@ -1,6 +1,7 @@
 use super::accounts::parse_pad_flags;
 use super::types::{
     scrub_hook_update_state, AccountLamp, AccountView, AppSnapshot, CrashedAccountView, NewsFilter,
+    ShutdownTargets,
 };
 use super::{format_compact_duration, Engine};
 use crate::config::{AccountGroup, Installation};
@@ -29,7 +30,12 @@ impl Engine {
             if masked { sanitize_log_text(text, &sensitive) } else { text.to_string() }
         };
         let loc_step = |text: &str| crate::locale::status::translate_job_step(&scrub(text));
-        let accounts: Vec<AccountView> = self
+        let preset = |cached: &graphics::ReShadePreset| graphics::ReShadePreset {
+            name: cached.name.as_deref().map(|n| if masked { "••••••".into() } else { n.to_owned() }),
+            files: cached.files,
+            startup_override: cached.startup_override,
+        };
+        let mut accounts: Vec<AccountView> = self
             .config
             .accounts
             .iter()
@@ -37,7 +43,6 @@ impl Engine {
             .map(|(index, acc)| {
                 let session = self.sessions.get(&acc.id);
                 let lamp = session.map(|s| s.lamp).unwrap_or(AccountLamp::Ready);
-                let shutting_down = session.is_some_and(|s| s.status_text == "Shutting down…");
                 let raw_status_text = session
                     .map(|s| s.status_text.clone())
                     .unwrap_or_else(|| "Ready".into());
@@ -58,11 +63,7 @@ impl Engine {
                 let pad_flags = parse_pad_flags(acc.virtual_config.pad_mode.as_deref());
                 let padsin = crate::gamepad::parse_padsin(acc.virtual_config.pad_sin.as_deref());
 
-                let has_totp = self
-                    .vault
-                    .get(&acc.id)
-                    .and_then(|c| c.totp_secret.as_ref())
-                    .is_some_and(|s| !s.trim().is_empty());
+                let credentials = self.vault.status(&acc.id);
 
                 let session_elapsed_label = session
                     .and_then(|s| s.started_at)
@@ -119,7 +120,18 @@ impl Engine {
                     target: masked_target,
                     install_id: acc.install_id.clone(),
                     hook: acc.hook,
+                    launched_with: None,
                     windower_profile: acc.windower_profile.clone(),
+                    windower_path: acc.windower_path.as_deref().map(&scrub),
+                    windower_path_index: acc.windower_path.as_ref().and_then(|path| {
+                        self.config
+                            .settings
+                            .windower_paths
+                            .iter()
+                            .position(|saved| super::hook_updates::windower_path_eq(saved, path))
+                    }),
+                    windower_profiles: self.cached_windower_profiles_for(acc).to_vec(),
+                    windower_hook_available: self.cached_windower_hook_available_for(acc),
                     ashita_ini: acc.ashita_ini.clone(),
                     portrait: if masked { None } else { acc.portrait.clone() },
                     eco: acc.eco,
@@ -147,8 +159,9 @@ impl Engine {
                     last_played: acc.last_played.clone(),
                     session_elapsed_label,
                     session_started_clock,
-                    has_saved_credentials: self.vault.has_credentials(&acc.id),
-                    has_totp,
+                    credentials,
+                    has_saved_credentials: credentials.has_login(acc.target.is_private()) && !credentials.pending,
+                    has_totp: credentials.has_totp(acc.target.is_private()),
                     lsb_cert_fingerprint: if masked {
                         None
                     } else {
@@ -156,7 +169,8 @@ impl Engine {
                     },
                     lamp,
                     status_text,
-                    shutting_down,
+                    can_shutdown: false,
+                    shutting_down: false,
                     pre_signing_in: session.is_some_and(|s| s.pre_signing_in),
                     needs_otp,
                     telemetry,
@@ -173,6 +187,26 @@ impl Engine {
             .filter(|a| a.checked && is_live_game(a))
             .count();
         let running_count = accounts.iter().filter(|a| is_live_game(a)).count();
+        let mut shutdown_all = ShutdownTargets::default();
+        let mut shutdown_picked = ShutdownTargets::default();
+        for (idx, session) in self.shutdown_targets() {
+            accounts[idx].can_shutdown = true;
+            accounts[idx].shutting_down = session.shutdown_requested;
+            if !session.external_live && matches!(session.lamp, AccountLamp::Game | AccountLamp::Error) {
+                accounts[idx].launched_with = session.attached_hook.as_ref()
+                    .map(|(hook, _)| (*hook, session.host_wrapper));
+            }
+            shutdown_all.include(session.shutdown_requested);
+            if accounts[idx].checked {
+                shutdown_picked.include(session.shutdown_requested);
+            }
+        }
+        for acc in &mut accounts {
+            if acc.lamp == AccountLamp::Game && !acc.can_shutdown {
+                acc.status_text =
+                    crate::locale::status::translate_status_text("Use /shutdown in FFXI");
+            }
+        }
         let signing_in_count = accounts.iter().filter(|a| a.pre_signing_in).count();
         let signed_in_count = accounts
             .iter()
@@ -219,8 +253,15 @@ impl Engine {
             .collect();
 
         let mut settings_view = self.config.settings.clone();
+        // Preserve the migration preference while showing the current folder state.
+        settings_view.reshade_enabled = self.cached_dg_reshade == graphics::ReShadeState::Enabled;
         if masked {
             settings_view.windower_path = settings_view.windower_path.as_deref().map(&scrub);
+            settings_view.windower_paths = settings_view
+                .windower_paths
+                .iter()
+                .map(|path| scrub(path))
+                .collect();
             settings_view.ashita_path = settings_view.ashita_path.as_deref().map(&scrub);
             settings_view.installer_dir = settings_view.installer_dir.as_deref().map(&scrub);
             settings_view.install_prefix_dir =
@@ -262,6 +303,14 @@ impl Engine {
             self.config.installations.clone()
         };
         let installer_status_view = self.installer_status.clone();
+        let system_install_idx = self.resolve_prefix_target_install_idx();
+        let system_prefix_custom = match system_install_idx {
+            Some(idx) => self.config.installations[idx]
+                .wine_prefix
+                .as_ref()
+                .is_some_and(|p| self.automatic_wine_prefix(idx).as_ref() != Some(p)),
+            None => self.config.settings.install_prefix_dir.is_some(),
+        };
 
         let resolved_hook_path = |configured: Option<&String>, discovered: Option<&PathBuf>| {
             configured
@@ -272,17 +321,20 @@ impl Engine {
 
         AppSnapshot {
             default_ffxi_dwords: self.config.settings.effective_global_dwords(),
-            low_va_compat: self.config.settings.low_va_compat,
             windower_prefer_init_txt: self.config.settings.windower_prefer_init_txt,
             settings: settings_view,
             clock: VanaClock::now(),
             accounts,
             groups: groups_view,
             installations: installs_view,
+            system_install_idx,
+            system_prefix_custom,
             selected_account: self.selected_account,
             picked_count,
             picked_running_count,
             running_count,
+            shutdown_all,
+            shutdown_picked,
             signing_in_count,
             signed_in_count,
             all_picked_running,
@@ -298,8 +350,7 @@ impl Engine {
             news_filter: self.news_filter,
             news_is_live: self.news_is_live,
             news_loading: self.news_loading,
-            windower_detected: self.discovered.windower_hook_dll.is_some()
-                || self.config.settings.windower_path.is_some(),
+            windower_detected: self.cached_windower_hook_available,
             windower_exe_available: self.cached_windower_exe_available,
             windower_linux_deps_ready: self.cached_windower_linux_deps_ready,
             windower_resolved_path: resolved_hook_path(
@@ -314,7 +365,6 @@ impl Engine {
                 self.discovered.ashita_dll.as_ref(),
             ),
             ashita_update: scrub_hook_update_state(&self.ashita_update, &scrub, masked),
-            windower_profiles: self.windower_profiles.clone(),
             ashita_inis: self.ashita_inis.clone(),
             monitors: self.monitors.clone(),
             linux_compositor: self.linux_compositor,
@@ -440,6 +490,7 @@ impl Engine {
             vault_error: self.vault.access_error.as_deref().map(&scrub),
             can_undo_layout: !self.layout_undo_saved.is_empty(),
             dgvoodoo_installed: self.cached_dgvoodoo_installed,
+            dgvoodoo_newer_config: self.cached_dg_config.newer_format,
             dg_job: self.dg_job.clone().map(|mut j| {
                 if masked || ja {
                     j.step = loc_step(&j.step);
@@ -459,8 +510,8 @@ impl Engine {
                 if masked || ja {
                     j.step = loc_step(&j.step);
                 }
-                if masked {
-                    j.error = j.error.as_deref().map(&scrub);
+                if masked || ja {
+                    j.error = j.error.as_deref().map(|err| scrub(crate::t(err)));
                 }
                 j
             }),
@@ -471,7 +522,10 @@ impl Engine {
                 other => other.clone(),
             },
             xiris_addons: self.cached_xiris_addons,
-            reshade_preset_staged: self.cached_reshade_preset_staged,
+            xiris_reshade: self.cached_xiris_reshade,
+            dg_reshade: self.cached_dg_reshade,
+            xiris_preset: preset(&self.cached_xiris_preset),
+            dg_preset: preset(&self.cached_dg_preset),
             discord_status: self.discord_status,
             market_searching: self.market_searching,
             market_search: self.market_search.clone(),
@@ -523,10 +577,10 @@ impl Engine {
         self.cached_windower_linux_deps_ready = prefix_has_dotnet48(pfx.as_deref());
         self.cached_dgvoodoo_installed =
             graphics::dgvoodoo_installed(&graphics::dgvoodoo_dir(&self.data_dir));
-        self.cached_dgvoodoo_forced_resolution = if self.cached_dgvoodoo_installed {
-            graphics::read_dgvoodoo_forced_resolution(&self.data_dir)
+        self.cached_dg_config = if self.cached_dgvoodoo_installed {
+            graphics::read_dgvoodoo_config(&self.data_dir)
         } else {
-            None
+            graphics::DgConfig::default()
         };
         self.cached_xiris_installed =
             graphics::xiris_installed(&graphics::xiris_dir(&self.data_dir));
@@ -558,7 +612,7 @@ impl Engine {
         self.refresh_windower_profile_displays();
         self.cached_xiris_addons =
             graphics::xiris_addon_status(windower_dir.as_deref(), ashita_dir.as_deref());
-        self.cached_reshade_preset_staged = graphics::reshade_preset_staged(&self.data_dir);
+        self.check_reshade_files();
         self.cached_playonline_import_detected =
             !discover_playonline_member_files(&self.config.installations).is_empty();
         self.cached_forest_detected = forest_data_dir().is_some();
@@ -583,6 +637,17 @@ impl Engine {
             .or(windower_dir.as_deref())
             .map(crate::hook_manager::parse_windower_profile_displays)
             .unwrap_or_default();
+        self.cached_extra_windower_displays.clear();
+        self.cached_windower_hook_available = self.default_windower_hook().is_some();
+        self.cached_extra_windower_hooks.clear();
+        for path in self.all_configured_extra_windower_paths() {
+            let present = super::launch_ops::resolve_hook_dll_path(Some(&path), "Hook.dll").is_some();
+            self.cached_extra_windower_hooks.insert(path.clone(), present);
+            if let Some(dir) = super::hook_updates::windower_dir_from_path(&path) {
+                let displays = crate::hook_manager::parse_windower_profile_displays(&dir);
+                self.cached_extra_windower_displays.insert(path, displays);
+            }
+        }
     }
 
     pub(super) fn selected_install_id(&self) -> Option<&str> {
@@ -593,16 +658,26 @@ impl Engine {
             .map(|a| a.install_id.as_str())
     }
 
+    pub(super) fn check_reshade_files(&mut self) {
+        self.cached_xiris_reshade = graphics::xiris_reshade_state(
+            &self.data_dir,
+            self.config.settings.xiris_reshade_sha256.as_deref(),
+        );
+        self.cached_dg_reshade = graphics::dg_reshade_state(&self.data_dir);
+        self.cached_xiris_preset = graphics::ReShadePreset::inspect(&graphics::xiris_dir(&self.data_dir));
+        self.cached_dg_preset = graphics::ReShadePreset::inspect(&graphics::dgvoodoo_dir(&self.data_dir));
+    }
+
     pub(super) fn reconcile_reshade_state(&mut self) {
-        if let Some(on_disk) = graphics::detect_reshade_dll_state(&self.data_dir)
+        use graphics::ReShadeState::{Disabled, Enabled};
+        let on_disk = self.cached_dg_reshade == Enabled;
+        if matches!(self.cached_dg_reshade, Enabled | Disabled)
             && self.config.settings.reshade_enabled != on_disk
         {
             self.config.settings.reshade_enabled = on_disk;
-            if self.config_load_error.is_none() {
-                let _ = self.config.save(&self.data_dir);
-            }
+            self.save_config();
         }
-        if self.config.settings.reshade_preset_name.is_none() && self.cached_reshade_preset_staged {
+        if self.config.settings.reshade_preset_name.is_none() && graphics::reshade_preset_staged(&self.data_dir) {
             self.config.settings.reshade_preset_name = Some("CrystalPreset.ini".into());
         }
     }
@@ -695,8 +770,8 @@ impl Engine {
                 push_tok(&c.pol_password);
                 push_tok(&c.lsb_username);
                 push_tok(&c.lsb_password);
-                if let Some(ref totp) = c.totp_secret {
-                    push_tok(totp);
+                for key in [&c.totp_secret, &c.lsb_totp_secret, &c.legacy_totp_secret].into_iter().flatten() {
+                    push_tok(key);
                 }
             }
             if let Some(tok) = self.supervisor.session_token_hex(&acc.id) {
@@ -740,9 +815,23 @@ impl Engine {
                 push_tok(prof);
             }
         }
+        for list in self.cached_extra_windower_profiles.values() {
+            for prof in list {
+                if !is_stock_hook_name(prof) {
+                    push_tok(prof);
+                }
+            }
+        }
         for prof in &self.cached_windower_profile_displays {
             if !is_stock_hook_name(&prof.name) {
                 push_tok(&prof.name);
+            }
+        }
+        for list in self.cached_extra_windower_displays.values() {
+            for prof in list {
+                if !is_stock_hook_name(&prof.name) {
+                    push_tok(&prof.name);
+                }
             }
         }
         for prof in &self.hook_mgr.cached.windower_profiles {

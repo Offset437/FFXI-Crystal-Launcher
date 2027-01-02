@@ -300,44 +300,59 @@ fn find_matching_linux_windows(
         .collect()
 }
 
-#[cfg(target_os = "windows")]
-fn is_ffxi_process_pid_win32(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::CloseHandle;
+fn exact_window_title(title: &str, name: &str) -> bool {
+    title.trim().eq_ignore_ascii_case(name.trim())
+}
+
+fn game_executable(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "pol.exe" | "xiloader.exe" | "ashita-cli.exe" | "ashita.exe"
+    )
+}
+
+#[cfg(windows)]
+fn game_process(pid: u32, force: bool) -> Option<(std::os::windows::io::OwnedHandle, u64)> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_TERMINATE, QueryFullProcessImageNameW,
     };
     if pid == 0 || pid == std::process::id() {
-        return false;
+        return None;
     }
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | if force { PROCESS_TERMINATE } else { 0 };
     unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        let h = OpenProcess(access, 0, pid);
         if h.is_null() {
-            return false;
+            return None;
         }
+        let process = std::os::windows::io::OwnedHandle::from_raw_handle(h);
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
-        CloseHandle(h);
-        if !ok || len == 0 {
-            return false;
+        let mut code = 0;
+        let mut born = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut end, mut kernel, mut user) = (born, born, born);
+        if GetExitCodeProcess(h, &mut code) == 0
+            || code != 259
+            || QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) == 0
+            || GetProcessTimes(h, &mut born, &mut end, &mut kernel, &mut user) == 0
+        {
+            return None;
         }
         let path = String::from_utf16_lossy(&buf[..len as usize]);
-        let base = path
-            .rsplit(['\\', '/'])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        matches!(
-            base.as_str(),
-            "pol.exe" | "xiloader.exe" | "ashita-cli.exe" | "ashita.exe"
-        )
+        let start = (u64::from(born.dwHighDateTime) << 32) | u64::from(born.dwLowDateTime);
+        (start != 0 && game_executable(path.rsplit(['\\', '/']).next()?))
+            .then_some((process, start))
     }
 }
 
 #[cfg(target_os = "windows")]
-fn find_matching_ffxi_windows_win32(
-    account_name: &str,
-) -> Vec<(windows_sys::Win32::Foundation::HWND, u32)> {
+fn find_matching_ffxi_windows_win32(account_name: &str) -> Vec<(u64, u32, String)> {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
@@ -351,7 +366,7 @@ fn find_matching_ffxi_windows_win32(
     struct Ctx {
         needle: String,
         self_pid: u32,
-        matches: Vec<(HWND, u32)>,
+        matches: Vec<(u64, u32, String)>,
     }
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -383,8 +398,14 @@ fn find_matching_ffxi_windows_win32(
             };
             let class_ok = class_name.eq_ignore_ascii_case("FFXiClass")
                 || class_name.eq_ignore_ascii_case("FFXiGame");
-            if class_ok || is_ffxi_process_pid_win32(pid) {
-                ctx.matches.push((hwnd, pid));
+            if class_ok || game_process(pid, false).is_some() {
+                // A truncated title can warn of a duplicate, never identify its owner.
+                let title = if (tlen as usize) < tbuf.len() - 1 {
+                    title
+                } else {
+                    String::new()
+                };
+                ctx.matches.push((hwnd as usize as u64, pid, title));
             }
             1
         }
@@ -426,168 +447,189 @@ pub fn has_live_ffxi_window_for_account(
     }
 }
 
-/// Close or force-terminate an external / unmanaged live FFXI game window matching `account_name`.
-///
-/// Never signals XWayland (`xwayland-satellite` / `Xwayland`) or unrelated desktop processes.
-pub fn close_live_ffxi_window_for_account(
+/// A title is a duplicate-login warning, not authority to close a game. Bind only
+/// one exact match, and remember the process lifetime across zone/title changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExternalWindow {
+    pub(crate) pid: u32,
+    pub(crate) started: u64,
+    pub(crate) id: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct ExternalProbe {
+    pub(crate) detected: bool,
+    pub(crate) window: Option<ExternalWindow>,
+}
+
+pub(crate) fn external_probe(
+    matches: &[(u64, u32, impl AsRef<str>)],
+    name: &str,
+    start: impl FnOnce(u32) -> Option<u64>,
+    is_sibling: impl FnOnce(ExternalWindow, &str) -> bool,
+) -> ExternalProbe {
+    let mut probe = ExternalProbe {
+        detected: !matches.is_empty(),
+        window: None,
+    };
+    if let [(id, pid, ref title)] = *matches
+        && id != 0
+        && pid > 1
+        && pid != std::process::id()
+        && let Some(started) = start(pid).filter(|&t| t != 0)
+    {
+        let window = ExternalWindow { id, pid, started };
+        let exact = exact_window_title(title.as_ref(), name);
+        if is_sibling(window, title.as_ref()) {
+            // A sole Main-Alt owned by another profile is not Main.
+            // Keep exact collisions protected, but do not grant control.
+            probe.detected = exact;
+        } else if exact {
+            probe.window = Some(window);
+        }
+    }
+    probe
+}
+
+#[cfg(target_os = "linux")]
+fn game_start(pid: u32) -> Option<u64> {
+    // Wine's Win32 PID is not a Linux PID. Require the compositor's actual
+    // game process, never XWayland, wineserver or a generic Wine wrapper.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (name, fields) = stat.split_once('(')?.1.rsplit_once(") ")?;
+    if !game_executable(name) {
+        return None;
+    }
+    fields.split_whitespace().nth(19)?.parse().ok() // starttime, field 22
+}
+
+pub(crate) fn probe_external_game(
     compositor: Option<LinuxCompositor>,
-    account_name: &str,
-    force: bool,
-) -> bool {
+    name: &str,
+    is_sibling: impl FnOnce(ExternalWindow, &str) -> bool,
+) -> ExternalProbe {
     #[cfg(target_os = "linux")]
     {
-        let matching = find_matching_linux_windows(compositor, account_name);
-        if matching.is_empty() {
-            return false;
-        }
-        let self_pid = std::process::id();
-        fn send_kill(sig: &str, pid: u32, self_pid: u32) {
-            if is_safe_ffxi_kill_target_linux(pid, self_pid) {
-                let _ = std::process::Command::new("kill")
-                    .args([sig, &pid.to_string()])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-            }
-        }
-        let mut pids: Vec<u32> = Vec::new();
-        for w in &matching {
-            match compositor {
-                Some(LinuxCompositor::Niri) => {
-                    let id_str = w.id.to_string();
-                    let _ = linux_ipc::run_niri_action(&["close-window", "--id", &id_str]);
-                }
-                Some(LinuxCompositor::Hyprland) => {
-                    if let Some(ref addr) = w.address {
-                        let _ = linux_ipc::run_cmd_ok(
-                            "hyprctl",
-                            &[
-                                "dispatch".into(),
-                                "closewindow".into(),
-                                format!("address:{addr}"),
-                            ],
-                        );
-                    }
-                }
-                Some(LinuxCompositor::Sway) => {
-                    let _ = linux_ipc::run_cmd_ok(
-                        "swaymsg",
-                        &[format!("[con_id={}]", w.id), "kill".into()],
-                    );
-                }
-                _ => {}
-            }
-            if let Some(pid) = w.pid
-                && is_safe_ffxi_kill_target_linux(pid, self_pid)
-                && !pids.contains(&pid)
-            {
-                pids.push(pid);
-            }
-        }
-        if !pids.is_empty() {
-            if force {
-                for &pid in &pids {
-                    send_kill("-TERM", pid, self_pid);
-                }
-                let kill_pids = pids.clone();
-                let _ = std::thread::Builder::new()
-                    .name("crystal-ext-kill".into())
-                    .spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_millis(500));
-                        for pid in kill_pids {
-                            send_kill("-KILL", pid, self_pid);
-                        }
-                    });
-            } else {
-                let acc_owned = account_name.to_string();
-                let _ = std::thread::Builder::new()
-                    .name("crystal-ext-shutdown-wd".into())
-                    .spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_millis(3500));
-                        if !has_live_ffxi_window_for_account(compositor, &acc_owned) {
-                            return;
-                        }
-                        for &pid in &pids {
-                            send_kill("-TERM", pid, self_pid);
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(800));
-                        for pid in pids {
-                            send_kill("-KILL", pid, self_pid);
-                        }
-                    });
-            }
-        }
-        true
+        let matches: Vec<_> = find_matching_linux_windows(compositor, name)
+            .into_iter()
+            .map(|w| {
+                // Hyprland's parser can use a display index if the address is malformed.
+                // Never send an operation to that placeholder.
+                let id = if matches!(compositor, Some(LinuxCompositor::Hyprland)) {
+                    w.address
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("0x"))
+                        .and_then(|s| u64::from_str_radix(s, 16).ok())
+                        .unwrap_or_default()
+                } else {
+                    w.id
+                };
+                (id, w.pid.unwrap_or_default(), w.title)
+            })
+            .collect();
+        external_probe(&matches, name, game_start, is_sibling)
     }
-
-    #[cfg(target_os = "windows")]
+    #[cfg(windows)]
     {
         let _ = compositor;
-        use windows_sys::Win32::Foundation::{CloseHandle, HWND};
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetWindowThreadProcessId, IsWindow, PostMessageW, WM_CLOSE,
-        };
+        external_probe(
+            &find_matching_ffxi_windows_win32(name),
+            name,
+            |pid| game_process(pid, false).map(|(_, t)| t),
+            is_sibling,
+        )
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (compositor, name, is_sibling);
+        ExternalProbe::default()
+    }
+}
 
-        let targets = find_matching_ffxi_windows_win32(account_name);
-        if targets.is_empty() {
-            return false;
+impl ExternalWindow {
+    pub(crate) fn still_running(self) -> bool {
+        #[cfg(windows)]
+        {
+            game_process(self.pid, false).is_some_and(|(_, t)| t == self.started)
         }
-        unsafe {
-            if force {
-                let mut killed_any = false;
-                for &(_hwnd, pid) in &targets {
-                    if is_ffxi_process_pid_win32(pid) {
-                        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-                        if !h.is_null() {
-                            let _ = TerminateProcess(h, 0);
-                            CloseHandle(h);
-                            killed_any = true;
-                        }
-                    }
-                }
-                if killed_any {
-                    return true;
-                }
-            }
-            let tracked: Vec<(usize, u32)> = targets
-                .into_iter()
-                .map(|(hwnd, pid)| {
-                    let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                    (hwnd as usize, pid)
-                })
-                .collect();
-            let _ = std::thread::Builder::new()
-                .name("crystal-ext-shutdown-wd".into())
-                .spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(3500));
-                    for (hwnd_val, expected_pid) in tracked {
-                        let hwnd = hwnd_val as HWND;
-                        if IsWindow(hwnd) == 0 {
-                            continue;
-                        }
-                        let mut live_pid = 0u32;
-                        GetWindowThreadProcessId(hwnd, &mut live_pid);
-                        if live_pid == expected_pid && is_ffxi_process_pid_win32(live_pid) {
-                            let h = OpenProcess(PROCESS_TERMINATE, 0, live_pid);
-                            if !h.is_null() {
-                                let _ = TerminateProcess(h, 0);
-                                CloseHandle(h);
-                            }
-                        }
-                    }
-                });
-            true
+        #[cfg(target_os = "linux")]
+        {
+            game_start(self.pid) == Some(self.started)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            false
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    {
-        let _ = (compositor, account_name, force);
-        false
+    pub(crate) fn close(
+        self,
+        compositor: Option<LinuxCompositor>,
+        name: &str,
+        force: bool,
+    ) -> bool {
+        if probe_external_game(compositor, name, |_, _| false).window != Some(self) {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::HWND;
+            use windows_sys::Win32::System::Threading::TerminateProcess;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+            };
+
+            let Some((process, start)) = game_process(self.pid, force) else {
+                return false;
+            };
+            let hwnd = self.id as usize as HWND;
+            let mut pid = 0;
+            unsafe {
+                if GetWindowThreadProcessId(hwnd, &mut pid) == 0
+                    || pid != self.pid
+                    || start != self.started
+                {
+                    return false;
+                }
+                if force {
+                    TerminateProcess(process.as_raw_handle(), 0) != 0
+                } else {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Window-scoped close only. Never signal a compositor-reported PID.
+            if force {
+                return false;
+            }
+            match compositor {
+                Some(LinuxCompositor::Niri) => {
+                    linux_ipc::run_niri_action(&["close-window", "--id", &self.id.to_string()])
+                        .is_ok()
+                }
+                Some(LinuxCompositor::Hyprland) => linux_ipc::run_cmd_ok(
+                    "hyprctl",
+                    &[
+                        "dispatch".into(),
+                        "closewindow".into(),
+                        format!("address:{:#x}", self.id),
+                    ],
+                ),
+                Some(LinuxCompositor::Sway) => linux_ipc::run_cmd_ok(
+                    "swaymsg",
+                    &[format!("[con_id={}]", self.id), "kill".into()],
+                ),
+                _ => false,
+            }
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = force;
+            false
+        }
     }
 }
 
@@ -595,6 +637,50 @@ pub fn close_live_ffxi_window_for_account(
 mod tests {
     use super::*;
     use crate::discovery::WindowControlMode;
+
+    #[test]
+    fn external_window_requires_one_exact_title_and_a_specific_process() {
+        let pid = u32::MAX;
+        let candidate = (42, pid, "  mAin ");
+        let probe = |items: &[_]| external_probe(items, "Main", |_| Some(123), |_, _| false);
+        let pin = probe(&[candidate]).window.unwrap();
+        assert!(!probe(&[]).detected);
+        for title in ["Main-Alt", "Main Alt"] {
+            assert!(title_matches_needle(title, "main"));
+            let related = [(42, pid, title)];
+            assert!(probe(&related).detected && probe(&related).window.is_none());
+            let sibling = |w: ExternalWindow, _: &str| w.pid == pid && w.started == 123;
+            assert!(!external_probe(&related, "Main", |_| Some(123), sibling).detected);
+            assert!(external_probe(&related, "Main", |_| Some(456), sibling).detected);
+            assert!(external_probe(&related, "Main", |_| None, sibling).detected);
+            let collision = external_probe(&[candidate], "Main", |_| Some(123), sibling);
+            assert!(collision.detected && collision.window.is_none());
+        }
+        for invalid in [
+            (0, pid, "Main"),
+            (42, 0, "Main"),
+            (42, std::process::id(), "Main"),
+        ] {
+            assert!(probe(&[invalid]).window.is_none());
+        }
+        assert!(probe(&[candidate, candidate]).window.is_none());
+        for unreadable in [None, Some(0)] {
+            assert!(
+                external_probe(&[candidate], "Main", |_| unreadable, |_, _| false)
+                    .window
+                    .is_none()
+            );
+        }
+        assert_ne!(probe(&[(43, pid, "Main")]).window, Some(pin));
+        assert_ne!(probe(&[(42, pid - 1, "Main")]).window, Some(pin));
+        assert_ne!(
+            external_probe(&[candidate], "Main", |_| Some(124), |_, _| false).window,
+            Some(pin)
+        );
+        for name in ["wineserver", "wine", "xwayland", "helper-pol.exe"] {
+            assert!(!game_executable(name));
+        }
+    }
 
     #[test]
     fn parses_niri_windows_and_workspaces_and_matches_ffxi_accounts() {

@@ -159,7 +159,7 @@ pub struct CrystalApp {
     pub ah_server_menu_open: bool,
     pub ah_modal_open: bool,
     pub ah_stack: bool,
-    pub close_confirm_open: bool,
+    pub(crate) close_prompt: Option<runtime::ClosePrompt>,
     pub connection_modal_open: bool,
     pub delete_confirm_idx: Option<usize>,
     pub portrait_picker_idx: Option<usize>,
@@ -288,7 +288,7 @@ impl CrystalApp {
             ah_server_menu_open: false,
             ah_modal_open: false,
             ah_stack: false,
-            close_confirm_open: false,
+            close_prompt: None,
             connection_modal_open: false,
             delete_confirm_idx: None,
             portrait_picker_idx: None,
@@ -307,8 +307,22 @@ impl CrystalApp {
         }
     }
 
+    pub fn add_and_open_account(&mut self, cx: &mut Context<Self>) {
+        let count = self.engine.snapshot().accounts.len();
+        self.dispatch(EngineAction::AddStarterRetailAccount, cx);
+        if self.engine.snapshot().accounts.len() > count {
+            self.open_selected_sheet(cx);
+        } else {
+            self.flash_feedback(
+                FeedbackTone::Warn,
+                crystal_core::t("Could not save account settings. Check crystal.toml."),
+                cx,
+            );
+        }
+    }
+
     pub fn any_modal_open(&self) -> bool {
-        self.close_confirm_open
+        self.close_prompt.is_some()
             || self.ah_modal_open
             || self.connection_modal_open
             || self.delete_confirm_idx.is_some()
@@ -383,6 +397,16 @@ impl CrystalApp {
 
     /// Single funnel from any UI interaction into the UI-agnostic `Engine`.
     pub fn dispatch(&mut self, action: EngineAction, cx: &mut Context<Self>) {
+        let sign_in_edit = match &action {
+            EngineAction::SaveAccountCredentials { idx, .. } => {
+                Some((*idx, "Session only. Retry on Home to save."))
+            }
+            EngineAction::ClearAccountCredentials(idx)
+            | EngineAction::ClearAccountCredentialsFor { idx, .. } => {
+                Some((*idx, "Clear pending. Retry on Home."))
+            }
+            _ => None,
+        };
         let refreshed_monitors = matches!(action, EngineAction::RefreshMonitors);
         let toggled_privacy = matches!(action, EngineAction::TogglePrivacy);
         let refreshed_installs = matches!(
@@ -439,12 +463,18 @@ impl CrystalApp {
         let toast = match (candidate_toast, baseline) {
             (Some(candidate), Some(base)) => {
                 let post = post_snap.get_or_insert_with(|| self.engine.snapshot());
-                resolve_feedback_after_dispatch(
-                    candidate,
-                    &base,
-                    &post.logs,
-                    post.hook_manager.status_notice.as_ref(),
-                )
+                if let Some((idx, message)) = sign_in_edit
+                    && post.accounts.get(idx).is_some_and(|account| account.credentials.pending)
+                {
+                    Some((FeedbackTone::Warn, crystal_core::t(message).into()))
+                } else {
+                    resolve_feedback_after_dispatch(
+                        candidate,
+                        &base,
+                        &post.logs,
+                        post.hook_manager.status_notice.as_ref(),
+                    )
+                }
             }
             _ => None,
         };
@@ -513,6 +543,11 @@ impl Render for CrystalApp {
         } else {
             None
         };
+        // Deferred settings menus would otherwise paint above the modal.
+        if self.any_modal_open() {
+            self.settings_dropdown = None;
+            self.settings_copy_menu_open = false;
+        }
         let decorations = window.window_decorations();
         let controls = window.window_controls();
         let show_csd_controls =
@@ -661,7 +696,12 @@ impl Render for CrystalApp {
             })
             .when_some(self.delete_confirm_idx, |el, idx| {
                 if let Some(acc) = snap.accounts.get(idx) {
-                    el.child(render_delete_confirm_modal(acc, theme, cx))
+                    el.child(render_delete_confirm_modal(
+                        acc,
+                        self.engine.account_has_attached_game(&acc.id),
+                        theme,
+                        cx,
+                    ))
                 } else {
                     el
                 }
@@ -679,11 +719,11 @@ impl Render for CrystalApp {
                     cx,
                 ))
             })
-            .when(self.close_confirm_open, |el| {
-                el.child(render_close_confirm_modal(&snap, theme, cx))
+            .when_some(self.close_prompt.as_ref(), |el, prompt| {
+                el.child(render_close_confirm_modal(&snap, prompt, theme, cx))
             })
             .when_some(self.feedback_toast.as_ref(), |el, (msg, tone, _)| {
-                el.child(render_feedback_toast(msg, *tone, theme))
+                el.child(render_feedback_toast(msg, *tone, theme, sheet_acc.is_some()))
             })
             .when(cfg!(not(target_os = "windows")), |el| {
                 if let Decorations::Client { tiling } = decorations {

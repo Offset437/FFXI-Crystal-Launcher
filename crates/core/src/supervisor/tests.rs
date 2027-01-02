@@ -67,7 +67,6 @@ fn spawns_real_32bit_host_and_completes_full_ipc_lifecycle() {
         eco: EcoMode::Full,
         eco_policy: crystal_ipc::EcoPolicy::default(),
         asset_pool: crystal_ipc::AssetPoolSize::Stock,
-        low_va_compat: false,
         native_fps: crystal_ipc::NativeFpsMode::Off,
         anisotropic_filtering: crystal_ipc::AnisoMode::Off,
         ultrawide_aspect: false,
@@ -154,7 +153,7 @@ where
     let addr = listener.local_addr().unwrap();
     let (cmd_tx, cmd_rx) = mpsc::channel::<Option<HostCommand>>();
     let writer_close_tx = cmd_tx.clone();
-    let (evt_tx, _evt_rx) = mpsc::channel::<SessionEvent>();
+    let (evt_tx, evt_rx) = mpsc::channel::<SessionEvent>();
     let hosts = Arc::new(Mutex::new(HashMap::new()));
     #[cfg(not(target_os = "windows"))]
     let pending_siblings = Arc::new(Mutex::new(HashMap::new()));
@@ -197,7 +196,91 @@ where
     };
     let result = accept_and_drive(listener, token, None, false, cmd_rx, writer_close_tx, &ctx);
     peer.join().unwrap();
+    if let Ok((clean, reported)) = &result {
+        // The only terminal event must carry the final code, reconciled with
+        // earlier crash reports. A known result should arrive before reaping.
+        assert!(
+            evt_rx
+                .try_iter()
+                .all(|e| { !matches!(e.event, HostEvent::Stage(RuntimeStage::Exited { .. })) })
+        );
+        let mut reaped = false;
+        let mut received = None;
+        let code = ctx.finish(*clean, *reported, || {
+            reaped = true;
+            received = evt_rx.try_recv().ok();
+            assert_eq!(received.is_some(), reported.is_some());
+            reported.map(|_| 0xc0000409u32 as i32)
+        });
+        if let Some(expected) = *reported {
+            assert_eq!(code, expected);
+        }
+        assert!(reaped);
+        let event = received.unwrap_or_else(|| evt_rx.try_recv().unwrap());
+        assert_eq!(event.event, HostEvent::Stage(RuntimeStage::Exited { code }));
+        assert!(evt_rx.try_recv().is_err());
+    }
     (result, hosts)
+}
+
+#[test]
+fn report_native_shutdown_failure_without_rewriting_the_published_session_result() {
+    let failure = 0xc0000409u32 as i32;
+    for session in [0, 1, -1] {
+        let (level, text) = host_exit_log("test", session, Some(failure));
+        assert_eq!(level, LogLevel::Warn);
+        assert!(text.contains(&format!("session ended with code {session},")));
+        assert!(text.contains("-1073740791 (0xC0000409)"));
+    }
+    for (session, child) in [(1, None), (0, Some(0)), (failure, Some(failure))] {
+        let (level, text) = host_exit_log("test", session, child);
+        assert_eq!(level, LogLevel::Info);
+        assert_eq!(text, format!("Host 'test' exited with code {session}"));
+    }
+}
+
+#[test]
+fn cancelled_shutdown_preserves_a_later_nonzero_exit_and_crash() {
+    use crystal_ipc::{GameShutdown, Telemetry};
+    for code in [0, 71] {
+        let (result, _) =
+            run_mock_drive_session("cancelled", 9, [0x81; 32], move |addr, token, tx| {
+                let mut client = TcpStream::connect(addr).unwrap();
+                write_client_handshake(&mut client, &token).unwrap();
+                tx.send(Some(HostCommand::Shutdown)).unwrap();
+                assert_eq!(
+                    read_frame(&mut client).unwrap(),
+                    Some(HostCommand::Shutdown)
+                );
+                for state in [GameShutdown::Requested, GameShutdown::Cancelled] {
+                    write_frame(
+                        &mut client,
+                        &HostEvent::Telemetry(Telemetry {
+                            game_shutdown: Some(state),
+                            ..Default::default()
+                        }),
+                    )
+                    .unwrap();
+                }
+                write_frame(
+                    &mut client,
+                    &HostEvent::CrashNotice {
+                        summary: "game crash".into(),
+                        dump_path: None,
+                    },
+                )
+                .unwrap();
+                write_frame(
+                    &mut client,
+                    &HostEvent::Stage(RuntimeStage::Exited { code }),
+                )
+                .unwrap();
+            });
+        assert_eq!(
+            result.unwrap(),
+            (false, Some(if code == 0 { -1 } else { code }))
+        );
+    }
 }
 
 #[test]
@@ -488,7 +571,6 @@ fn linux_sibling_spawn_reuses_connected_anchor_and_handles_ashita_and_fallback()
         eco: EcoMode::Full,
         eco_policy: crystal_ipc::EcoPolicy::default(),
         asset_pool: crystal_ipc::AssetPoolSize::Stock,
-        low_va_compat: false,
         native_fps: crystal_ipc::NativeFpsMode::Off,
         anisotropic_filtering: crystal_ipc::AnisoMode::Off,
         ultrawide_aspect: false,
@@ -640,6 +722,38 @@ fn linux_reattach_does_not_store_win32_pid_in_child_pid() {
 }
 
 #[test]
+fn a_stop_request_alone_does_not_confirm_the_wrapper_was_released() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = [0x39; 32];
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let fake_host = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        accept_server_handshake(&mut socket, &token).unwrap();
+        assert_eq!(read_frame::<_, HostCommand>(&mut socket).unwrap(), Some(HostCommand::SignOut));
+        wait.recv_timeout(Duration::from_secs(2)).unwrap();
+    });
+    let (sup, _rx) = Supervisor::new(PathBuf::from("unused"), LogRing::default());
+    sup.reattach(ReattachTarget {
+        account_id: "slow".into(),
+        display_name: "Slow",
+        reattach_port: port,
+        token_hex: &encode_token_hex(&token),
+        expected_pid: 0,
+        expected_start_time: 0,
+        install: None,
+        bootstrapped_with_ashita: false,
+        host_wrapper: GraphicsWrapper::DgVoodoo2,
+    }).unwrap();
+    let count = sup.stop_and_wait_many(
+        &["slow".into()], || HostCommand::SignOut, Duration::from_millis(30),
+    );
+    release.send(()).unwrap();
+    fake_host.join().unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
 fn attached_lsb_proxy_shuts_down_cleanly_when_host_stops() {
     let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let data_port = data_listener.local_addr().unwrap().port();
@@ -757,6 +871,34 @@ fn crash_notice_prevents_late_exit_zero_override_unless_explicit_shutdown_sent()
 }
 
 #[test]
+fn windower_countdown_preserves_an_explicit_crash_before_a_late_exit_zero() {
+    use crystal_ipc::{GameShutdown, Telemetry};
+    for forced in [false, true] {
+        let (result, _) = run_mock_drive_session("countdown", 31, [0x93; 32], move |addr, token, tx| {
+            let mut client = TcpStream::connect(addr).unwrap();
+            write_client_handshake(&mut client, &token).unwrap();
+            tx.send(Some(HostCommand::Shutdown)).unwrap();
+            assert_eq!(read_frame(&mut client).unwrap(), Some(HostCommand::Shutdown));
+            write_frame(&mut client, &HostEvent::Telemetry(Telemetry {
+                game_shutdown: Some(GameShutdown::Requested), ..Default::default()
+            })).unwrap();
+            write_frame(&mut client, &HostEvent::Telemetry(Telemetry {
+                audio_muted: true, ..Default::default()
+            })).unwrap();
+            if forced {
+                tx.send(Some(HostCommand::ForceTerminate)).unwrap();
+                assert_eq!(read_frame(&mut client).unwrap(), Some(HostCommand::ForceTerminate));
+            }
+            write_frame(&mut client, &HostEvent::CrashNotice {
+                summary: "reported failure".into(), dump_path: None,
+            }).unwrap();
+            write_frame(&mut client, &HostEvent::Stage(RuntimeStage::Exited { code: 0 })).unwrap();
+        });
+        assert_eq!(result.unwrap(), if forced { (true, Some(0)) } else { (false, Some(-1)) });
+    }
+}
+
+#[test]
 fn p1_15_and_p2_host_image_basename_and_hello_pid_update() {
     use super::drive::update_host_child_pid_from_hello;
     use super::process::is_pol_host_image_basename;
@@ -831,4 +973,69 @@ fn p0_1_has_remaining_prefix_sibling_guards_shared_linux_prefix_from_wrapper_kil
     hosts.remove("box-2");
     assert!(!has_remaining_prefix_sibling(&hosts, Some(&pfx_a), Some("box-1")));
     assert!(has_remaining_prefix_sibling(&hosts, Some(&pfx_a), None));
+}
+
+#[cfg(target_os = "linux")]
+fn prefix_fixture(prefix: &std::path::Path) -> Installation {
+    Installation {
+        id: "qa".into(),
+        name: "QA".into(),
+        region: Region::Us,
+        ffxi_dir: prefix.join("drive_c/FFXI").to_string_lossy().into_owned(),
+        pol_dir: prefix.join("drive_c/POL").to_string_lossy().into_owned(),
+        patch_locked: false,
+        wrapper: GraphicsWrapper::DxvkD3d8,
+        wine_prefix: Some(prefix.to_string_lossy().into_owned()),
+        proton_path: None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn canonical_prefix_key_separates_case_sensitive_pfx_folders() {
+    let dir = crate::util::TestDir::new("prefix-upper");
+    let upper = dir.join("PFX");
+    std::fs::create_dir(dir.join("drive_c")).unwrap();
+    std::fs::create_dir_all(upper.join("drive_c")).unwrap();
+    assert_ne!(
+        canonical_prefix_key(&prefix_fixture(dir.path())),
+        canonical_prefix_key(&prefix_fixture(&upper))
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn canonical_prefix_key_recognizes_external_pfx_link() {
+    let dir = crate::util::TestDir::new("prefix-aliased");
+    let compat = dir.join("compat");
+    let bottle = dir.join("external");
+    std::fs::create_dir(&compat).unwrap();
+    std::fs::create_dir_all(bottle.join("drive_c")).unwrap();
+    std::os::unix::fs::symlink(&bottle, compat.join("pfx")).unwrap();
+    let direct = canonical_prefix_key(&prefix_fixture(&bottle));
+    for path in [&compat, &compat.join("pfx")] {
+        assert_eq!(canonical_prefix_key(&prefix_fixture(path)), direct);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn canonical_prefix_key_stays_stable_when_proton_prepares_drive() {
+    let dir = crate::util::TestDir::new("prefix-prepared");
+    let compat = dir.join("new");
+    let initial = canonical_prefix_key(&prefix_fixture(&compat));
+    std::fs::create_dir_all(compat.join("pfx/drive_c")).unwrap();
+    let alias = dir.join("alias");
+    std::os::unix::fs::symlink(compat.join("pfx"), &alias).unwrap();
+    assert_eq!(canonical_prefix_key(&prefix_fixture(&compat)), initial);
+    assert_eq!(canonical_prefix_key(&prefix_fixture(&alias)), initial);
+    let flat = dir.join("flat");
+    std::fs::create_dir_all(flat.join("drive_c")).unwrap();
+    let direct = canonical_prefix_key(&prefix_fixture(&flat));
+    std::os::unix::fs::symlink(".", flat.join("pfx")).unwrap();
+    assert_eq!(canonical_prefix_key(&prefix_fixture(&flat)), direct);
+    assert_eq!(
+        canonical_prefix_key(&prefix_fixture(&flat.join("pfx"))),
+        direct
+    );
 }

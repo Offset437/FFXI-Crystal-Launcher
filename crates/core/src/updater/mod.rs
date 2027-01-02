@@ -64,6 +64,8 @@ pub enum UpdaterError {
     MissingDir(String),
     #[error("update cancelled by user")]
     Cancelled,
+    #[error("Files verified, but registration failed: {0}")]
+    Registration(String),
     #[error("PlayOnline patch protocol error: {0}")]
     Protocol(String),
     #[error("I/O error: {0}")]
@@ -88,6 +90,8 @@ pub enum InstallUpdateStatus {
         ffxi_server: String,
         ffxi_needs_update: bool,
     },
+    /// The files were verified, but another file-only update cannot fix registration.
+    RegistrationFailed,
     Error(String),
 }
 

@@ -3,50 +3,9 @@
 
 use super::github::{apply_unpacked_github_update, copy_github_addon_tree};
 use super::*;
-use crate::util::TestDir;
+use crate::util::{synthetic_pe32_with_exports, TestDir};
 use std::collections::BTreeSet;
 use std::fs;
-
-fn synthetic_pe32_with_exports(exports: &[&str]) -> Vec<u8> {
-    let mut buf = vec![0u8; 0x1000];
-    buf[0..2].copy_from_slice(b"MZ");
-    buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-    let pe = 0x80usize;
-    buf[pe..pe + 4].copy_from_slice(b"PE\0\0");
-    buf[pe + 4..pe + 6].copy_from_slice(&0x014Cu16.to_le_bytes()); // i386
-    buf[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes()); // 1 section
-    let opt_size = 224u16;
-    buf[pe + 20..pe + 22].copy_from_slice(&opt_size.to_le_bytes());
-    let opt = pe + 24;
-    buf[opt..opt + 2].copy_from_slice(&0x010Bu16.to_le_bytes()); // PE32
-    // NumberOfRvaAndSizes = 16
-    buf[opt + 92..opt + 96].copy_from_slice(&16u32.to_le_bytes());
-    // Export directory at RVA 0x1000 (file offset 0x400)
-    buf[opt + 96..opt + 100].copy_from_slice(&0x1000u32.to_le_bytes());
-    buf[opt + 100..opt + 104].copy_from_slice(&0x200u32.to_le_bytes());
-    // Section header: VSize=0x400, VAddr=0x1000, RawSize=0x400, RawPtr=0x400
-    let sec = opt + opt_size as usize;
-    buf[sec..sec + 6].copy_from_slice(b".edata");
-    buf[sec + 8..sec + 12].copy_from_slice(&0x400u32.to_le_bytes());
-    buf[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
-    buf[sec + 16..sec + 20].copy_from_slice(&0x400u32.to_le_bytes());
-    buf[sec + 20..sec + 24].copy_from_slice(&0x400u32.to_le_bytes());
-
-    let exp = 0x400usize;
-    buf[exp + 24..exp + 28].copy_from_slice(&(exports.len() as u32).to_le_bytes());
-    let names_off = exp + 0x40;
-    let names_rva = 0x1040u32;
-    buf[exp + 32..exp + 36].copy_from_slice(&names_rva.to_le_bytes());
-    let mut str_off = names_off + exports.len() * 4 + 8;
-    for (i, sym) in exports.iter().enumerate() {
-        let sym_rva = 0x1000u32 + (str_off - exp) as u32;
-        buf[names_off + i * 4..names_off + i * 4 + 4].copy_from_slice(&sym_rva.to_le_bytes());
-        buf[str_off..str_off + sym.len()].copy_from_slice(sym.as_bytes());
-        buf[str_off + sym.len()] = 0;
-        str_off += sym.len() + 1;
-    }
-    buf
-}
 
 fn pkt_line(payload: &str) -> Vec<u8> {
     let total = payload.len() + 4;
@@ -305,16 +264,85 @@ fn tracked_store_rejects_tampered_owner_repo_branch_and_copy_matches_scanner() {
 
     let (caps_with_data, _) = scan_dir_capabilities_and_hash(&src, false);
     assert!(caps_with_data.contains(&CapabilityFlag::OsExecute));
-    copy_github_addon_tree(&src, &dst, false).unwrap();
+    copy_github_addon_tree(&src, &dst, false, "github:author/myaddon:main:", "").unwrap();
     assert!(!dst.join(".hidden").exists(), "dotfiles/dotdirs must never be copied");
     assert!(dst.join("data/payload.lua").is_file());
+}
+
+#[test]
+fn github_preserves_custom_addons_edits_and_player_data_across_repeated_updates() {
+    let root = TestDir::new("gh-addon-protection");
+    let repo = root.join("repo");
+    let addon = root.join("addons/Sample");
+    let scope = "github:author/sample:main:";
+    fs::create_dir_all(repo.join("data")).unwrap();
+    fs::write(repo.join("Sample.lua"), "v1").unwrap();
+    fs::write(repo.join("library.lua"), "lib v1").unwrap();
+    fs::write(repo.join("settings.xml"), "stock").unwrap();
+    fs::write(repo.join("data/default.lua"), "stock").unwrap();
+    fs::create_dir_all(addon.join("Data")).unwrap();
+    fs::write(addon.join("Data/Character.lua"), "my character").unwrap();
+    fs::write(addon.join("Settings.xml"), "custom settings").unwrap();
+    fs::write(addon.join("sample.lua"), "my addon").unwrap();
+
+    let merge = || copy_github_addon_tree(&repo, &addon, true, scope, "");
+    assert_eq!(merge().unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(addon.join("sample.lua")).unwrap(), b"my addon");
+    assert!(!addon.join("library.lua").exists());
+    fs::remove_file(addon.join("sample.lua")).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        fs::create_dir_all(root.join("addons/SAMPLE")).unwrap();
+        fs::write(root.join("addons/SAMPLE/Sample.lua"), "alternate spelling").unwrap();
+        assert_eq!(merge().unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!addon.join("Sample.lua").exists());
+        fs::rename(root.join("addons/SAMPLE"), root.join("other")).unwrap();
+    }
+    merge().unwrap();
+    fs::write(repo.join("Sample.lua"), "v2").unwrap();
+    assert!(copy_github_addon_tree(&repo, &addon, true, "github:fork/sample:main:", "").is_err());
+    assert_eq!(fs::read(addon.join("Sample.lua")).unwrap(), b"v1");
+    merge().unwrap();
+    fs::write(addon.join("library.lua"), "my edits").unwrap();
+    fs::write(repo.join("Sample.lua"), "v3").unwrap();
+    fs::write(repo.join("library.lua"), "lib v3").unwrap();
+    fs::write(repo.join("new.lua"), "new").unwrap();
+    for _ in 0..2 {
+        assert!(merge().unwrap_err().to_string().contains("library.lua"));
+        assert_eq!(fs::read(addon.join("Sample.lua")).unwrap(), b"v2");
+        assert_eq!(fs::read(addon.join("library.lua")).unwrap(), b"my edits");
+        assert!(!addon.join("new.lua").exists());
+        assert_eq!(fs::read(addon.join("Settings.xml")).unwrap(), b"custom settings");
+        assert_eq!(fs::read(addon.join("Data/Character.lua")).unwrap(), b"my character");
+        assert!(!addon.join("Data/default.lua").exists());
+    }
+}
+
+#[test]
+fn github_capped_legacy_scan_cannot_authorize_overwriting_a_large_edited_file() {
+    let root = TestDir::new("gh-capped-hash");
+    let repo = root.join("repo");
+    let addon = root.join("Sample");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&addon).unwrap();
+    fs::write(repo.join("Sample.lua"), "new stock").unwrap();
+    let mut file = vec![b' '; 512 * 1024 + 64];
+    fs::write(addon.join("Sample.lua"), &file).unwrap();
+    let (_, legacy) = scan_dir_capabilities_and_hash(&addon, false);
+    file.extend_from_slice(b"-- player edits below scan limit");
+    fs::write(addon.join("Sample.lua"), &file).unwrap();
+    assert_eq!(legacy, scan_dir_capabilities_and_hash(&addon, false).1);
+    assert!(copy_github_addon_tree(&repo, &addon, false, "github:author/sample:main:", &legacy).is_err());
+    assert_eq!(fs::read(addon.join("Sample.lua")).unwrap(), file);
 }
 
 #[test]
 fn update_gate_pauses_new_capabilities_and_blocks_toctou_sha_mismatch() {
     let dir = TestDir::new("gh-update-gate");
     let tool_dir = dir.path().join("Windower4");
-    fs::create_dir_all(tool_dir.join("addons/Sample")).unwrap();
+    fs::create_dir_all(tool_dir.join("addons/Sample/data")).unwrap();
+    fs::write(tool_dir.join("addons/Sample/data/example.lua"), "-- packaged data").unwrap();
+    fs::write(tool_dir.join("addons/Sample/settings.xml"), "stock").unwrap();
     fs::write(tool_dir.join("addons/Sample/Sample.lua"), "_addon.name = 'Sample'\n").unwrap();
 
     let unpacked = dir.path().join("unpacked");
@@ -334,7 +362,7 @@ fn update_gate_pauses_new_capabilities_and_blocks_toctou_sha_mismatch() {
         branch: "main".into(),
         subpath: String::new(),
         installed_sha: sha_old.into(),
-        installed_content_hash: "oldhash".into(),
+        installed_content_hash: scan_dir_capabilities_and_hash(&tool_dir.join("addons/Sample"), false).1,
         approved_capabilities: Vec::new(),
         latest_remote_sha: Some(sha_a.into()),
         pending_capability_review: Vec::new(),
@@ -357,10 +385,21 @@ fn update_gate_pauses_new_capabilities_and_blocks_toctou_sha_mismatch() {
         GithubUpdateOutcome::PausedNewCapabilities { .. }
     ));
 
-    // Approving the exact reviewed SHA `sha_a` applies the update.
+    // Reviewing capabilities does not authorize replacing local edits.
+    let entry = tool_dir.join("addons/Sample/Sample.lua");
+    let original = fs::read(&entry).unwrap();
+    fs::write(&entry, "-- player edit").unwrap();
+    let err = apply_unpacked_github_update(&tool_dir, "", &paused, &unpacked, sha_a, Some(sha_a)).unwrap_err();
+    assert!(err.contains("Kept local addon"));
+    assert_eq!(fs::read(&entry).unwrap(), b"-- player edit");
+
+    // An unmodified legacy installation can still accept the reviewed commit.
+    fs::write(&entry, original).unwrap();
     let applied = apply_unpacked_github_update(&tool_dir, "", &paused, &unpacked, sha_a, Some(sha_a)).unwrap();
     assert!(matches!(applied, GithubUpdateOutcome::Updated(_)));
     assert!(fs::read_to_string(tool_dir.join("addons/Sample/Sample.lua")).unwrap().contains("os.execute"));
+    assert_eq!(fs::read(tool_dir.join("addons/Sample/data/example.lua")).unwrap(), b"-- packaged data");
+    assert_eq!(fs::read(tool_dir.join("addons/Sample/settings.xml")).unwrap(), b"stock");
 }
 
 #[test]
@@ -431,4 +470,99 @@ fn classifies_oversized_pe32_dll_beyond_4mib_and_matches_longest_tree_branch_pre
         ("live/dev".into(), sha_nested.into())
     );
     assert!(parse_git_smart_http_refs(&refs_body, Some("live2/addons/Foo")).is_err());
+}
+
+#[test]
+fn github_ashita_plugin_update_respects_manual_replacements_and_read_only() {
+    let root = TestDir::new("gh-ashita-local-plugin");
+    let ashita = root.join("Ashita");
+    let dir = ashita.join("Plugins");
+    fs::create_dir_all(&dir).unwrap();
+    let local = dir.join("Example.DLL");
+    let unpacked = root.join("unpacked");
+    let repo = unpacked.join("Example-v2");
+    fs::create_dir_all(&repo).unwrap();
+    let v2 = synthetic_pe32_with_exports(&[
+        "expCreatePlugin",
+        "expDestroyPlugin",
+        "expGetInterfaceVersion",
+    ]);
+    fs::write(repo.join("Example.dll"), &v2).unwrap();
+    let v1 = [v2.as_slice(), b"earlier release"].concat();
+    let manual = [v2.as_slice(), b"local build"].concat();
+    fs::write(&local, &v1).unwrap();
+    let release = "2222222222222222222222222222222222222222";
+    let mut item = TrackedGithubItem {
+        tool: HookManagerTool::Ashita4,
+        kind: HookItemKind::Plugin,
+        name: "Example".into(),
+        owner: "Author".into(),
+        repo: "Example".into(),
+        branch: "main".into(),
+        subpath: "Example.dll".into(),
+        installed_sha: "1".repeat(40),
+        installed_content_hash: crate::util::sha256_file_hex(&local).unwrap(),
+        approved_capabilities: vec![CapabilityFlag::NativeDll],
+        latest_remote_sha: Some(release.into()),
+        pending_capability_review: vec![CapabilityFlag::NativeDll],
+        last_checked_unix: 0,
+    };
+    let apply = |record: &TrackedGithubItem| {
+        apply_unpacked_github_update(&ashita, "", record, &unpacked, release, Some(release))
+    };
+    fs::write(&local, &manual).unwrap();
+    let result = apply(&item);
+    assert!(
+        fs::read(&local).unwrap() == manual,
+        "manual build was replaced"
+    );
+    assert!(result.is_err());
+    let previous_hash = std::mem::take(&mut item.installed_content_hash);
+    assert!(apply(&item).is_err());
+    item.installed_content_hash = previous_hash;
+    fs::write(&local, &v1).unwrap();
+    let original = fs::metadata(&local).unwrap().permissions();
+    let mut locked = original.clone();
+    locked.set_readonly(true);
+    fs::set_permissions(&local, locked).unwrap();
+    let result = apply(&item);
+    let protected = fs::metadata(&local).unwrap().permissions().readonly();
+    fs::set_permissions(&local, original).unwrap();
+    assert!(result.is_err() && protected && fs::read(&local).unwrap() == v1);
+    assert!(matches!(
+        apply(&item).unwrap(),
+        GithubUpdateOutcome::Updated(_)
+    ));
+    assert!(fs::read(&local).unwrap() == v2);
+    // An interrupted install may have already written the exact download.
+    assert!(apply(&item).is_ok());
+    let other = dir.join("Earlier.dll");
+    fs::rename(&local, &other).unwrap();
+    assert!(
+        apply(&item).is_err(),
+        "do not silently restore a removed plugin"
+    );
+    assert!(!local.exists());
+    item.installed_content_hash.clear();
+    assert!(apply(&item).is_ok());
+    assert!(fs::read(dir.join("Example.dll")).unwrap() == v2);
+}
+
+#[test]
+fn tracked_branch_cannot_switch_to_a_new_shorter_branch() {
+    use super::github::tracked_branch_sha;
+
+    let sha = "1111111111111111111111111111111111111111";
+    let refs = pkt_line(&format!("{sha} refs/heads/release\n"));
+    let parsed = parse_git_smart_http_refs(&refs, Some("release/next")).unwrap();
+    // URL inspection allows a folder suffix, tracking already stores a resolved name.
+    assert_eq!(parsed.0, "release");
+    assert!(tracked_branch_sha("release/next", parsed.clone()).is_err());
+    assert!(tracked_branch_sha("Release", parsed.clone()).is_err());
+    for name in ["", "HEAD", "release"] {
+        assert_eq!(tracked_branch_sha(name, parsed.clone()).unwrap(), sha);
+    }
+    let refs = pkt_line(&format!("{sha} refs/heads/release/next\n"));
+    let matched = parse_git_smart_http_refs(&refs, Some("release/next")).unwrap();
+    assert_eq!(tracked_branch_sha("release/next", matched).unwrap(), sha);
 }

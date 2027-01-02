@@ -338,3 +338,53 @@ use crate::util::reject_symlinks_in_tree;
         assert!(!legacy_inuse.exists());
         assert!(live_pol.is_file());
     }
+
+    #[test]
+    fn stale_pol_cleanup_preserves_custom_folders_and_similar_names() {
+        let root = TestDir::new("release-inuse");
+        let old = root.join(".crystal-inuse-1234-0");
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("pol.exe"), b"old").unwrap();
+        let kept = [
+            ".crystal-inuse-custom/pol.exe",
+            ".crystal-inuse-1234-56/pol.exe",
+            ".crystal-inuse-1234-56/reshade-shaders/keep.fx",
+            ".crystal-inuse-1234-57/POL.EXE",
+            ".crystal-inuse-1-2-3/pol.exe",
+            ".crystal-inuse-321",
+            ".crystal-inuse-pol-123.exe.bak",
+            ".crystal-inuse-pol-backup.exe",
+        ];
+        for name in kept {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"keep").unwrap();
+        }
+        clean_stale_inuse_pol_files(&root);
+        clean_stale_inuse_pol_files(&root);
+        assert!(!old.exists());
+        for name in kept {
+            assert_eq!(fs::read(root.join(name)).unwrap(), b"keep", "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_pol_cleanup_skips_links_and_read_only_hosts() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = TestDir::new("release-inuse-links");
+        let real = root.join("custom");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("pol.exe"), b"keep").unwrap();
+        symlink(&real, root.join(".crystal-inuse-42-17")).unwrap();
+        let linked = root.join(".crystal-inuse-42-18");
+        fs::create_dir(&linked).unwrap();
+        symlink(real.join("pol.exe"), linked.join("pol.exe")).unwrap();
+        let locked = root.join(".crystal-inuse-pol-123.exe");
+        fs::write(&locked, b"keep").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o444)).unwrap();
+        clean_stale_inuse_pol_files(&root);
+        assert_eq!(fs::read(root.join(".crystal-inuse-42-17/pol.exe")).unwrap(), b"keep");
+        assert_eq!(fs::read(linked.join("pol.exe")).unwrap(), b"keep");
+        assert_eq!(fs::read(locked).unwrap(), b"keep");
+    }

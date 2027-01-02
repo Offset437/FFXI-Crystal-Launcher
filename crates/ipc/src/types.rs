@@ -399,6 +399,65 @@ pub struct VirtualGameConfig {
     /// Optional explicit saved canvas window dimensions `(width, height)` independent of `0001`/`0002`.
     #[serde(default)]
     pub window_size: Option<(u32, u32)>,
+    /// Prefer a complete Windower 4 profile size over automatic saved-size restoration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub windower_profile_size: bool,
+    /// Fit a fixed Windower menu to this client's aspect ratio without editing settings.xml.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub windower_match_menu_aspect: bool,
+}
+
+/// A complete profile size may replace a saved window only if both axes are usable.
+pub fn valid_windower_size((w, h): (u32, u32)) -> bool {
+    (640..=16_384).contains(&w) && (480..=16_384).contains(&h)
+}
+
+/// Keep host launch and cached display diagnostics on the same sizing rules.
+impl VirtualGameConfig {
+    pub fn windower_window_size(
+        &self,
+        (pw, ph): (Option<u32>, Option<u32>),
+        saved: Option<(u32, u32)>,
+        (fw, fh): (u32, u32),
+    ) -> (u32, u32) {
+        if self.windower_profile_size {
+            // Never mix one profile axis with one saved axis when preferring the profile.
+            return [pw.zip(ph), saved, Some((fw, fh))]
+                .into_iter()
+                .flatten()
+                .find(|&size| valid_windower_size(size))
+                .unwrap_or((1280, 720));
+        }
+        // Legacy Windower permits a profile to override a single dimension.
+        let (w, h) = saved.unwrap_or((pw.unwrap_or(fw), ph.unwrap_or(fh)));
+        ((w as i32).max(640) as u32, (h as i32).max(480) as u32)
+    }
+
+    /// Preserve the menu height when fitting a fixed UI. A zero axis is a profile sentinel.
+    pub fn windower_menu_size(
+        &self,
+        (w, h): (u32, u32),
+        fixed: Option<(u32, u32)>,
+        scale: f32,
+    ) -> (u32, u32) {
+        if let Some((mw, mh)) = fixed {
+            if !self.windower_match_menu_aspect || mw == 0 || mh == 0 {
+                return (mw, mh);
+            }
+            if h > 0 && mh <= 16_384 {
+                let width = (u64::from(mh) * u64::from(w) + u64::from(h) / 2) / u64::from(h);
+                if (1..=16_384).contains(&width) {
+                    return (width as u32, mh);
+                }
+            }
+        }
+        let scale = if self.windower_match_menu_aspect && !scale.is_finite() {
+            1.0
+        } else {
+            scale.clamp(0.5, 4.0)
+        };
+        ((w as f32 / scale).round() as u32, (h as f32 / scale).round() as u32)
+    }
 }
 
 /// Overwrite `buf` with zeros using volatile writes and a sequential-consistency compiler fence
@@ -519,10 +578,6 @@ pub struct LaunchSpec {
     /// FFXI internal Class-0 asset-pool arena size (`Stock` = 192 MiB, `Mb384`, `Mb512`, `Gb1`).
     #[serde(default)]
     pub asset_pool: AssetPoolSize,
-    /// Reserve virtual address space `>= 0x7FFF_0000` (zero RAM cost) so all process allocations
-    /// remain below `0x8000_0000` for signed-32-bit external tools (LesserEvil, Alexandria, etc.).
-    #[serde(default)]
-    pub low_va_compat: bool,
     /// Native 60 FPS frame-rate divisor and zero-spin pacing mode (`Off` leaves stock / addon FPS untouched).
     #[serde(default)]
     pub native_fps: NativeFpsMode,

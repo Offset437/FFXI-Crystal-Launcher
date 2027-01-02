@@ -632,8 +632,7 @@ mod tests {
             pad_sin: None,
             pad_ex_sin: None,
             pad_guid_hex: Some("0102030405060708090a0b0c0d0e0f10".into()),
-            window_pos: None,
-            window_size: None,
+            ..Default::default()
         };
         cfg.dwords.insert("0001".into(), 1920);
         cfg.dwords.insert("0002".into(), 1080);

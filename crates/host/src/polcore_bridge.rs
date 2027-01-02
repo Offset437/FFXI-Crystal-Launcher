@@ -179,6 +179,42 @@ pub const fn is_otp_or_sqex_auth_error(code: i32) -> bool {
     matches!(code, -252 | -251 | -249..=-221 | -203 | -5311)
 }
 
+/// A POL error number alone cannot tell whether Square Enix sign-in was attempted.
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+#[derive(Clone, Copy)]
+pub(crate) enum LoginPhase {
+    Unknown,
+    EarlyPolFailure,
+    Sqex,
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+impl LoginPhase {
+    // PumpLogin returns 27 before starting SQEX. Only a direct transition from
+    // PlayOnline into failure cleanup (31 → 32 → 39 → error) proves an early failure.
+    pub(crate) fn transition(self, from: i32, to: i32) -> Self {
+        match (self, from, to) {
+            (Self::Sqex, _, _) | (_, _, 27 | 28) => Self::Sqex,
+            (_, 23..=26, 31) => Self::EarlyPolFailure,
+            (_, 31, 32) | (_, 32, 39) | (_, 39, ..=-1) => self,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(crate) fn check_otp_retry(self, code: i32) -> Result<(), String> {
+        if !is_otp_or_sqex_auth_error(code) {
+            return Err(describe_pol_error(code));
+        }
+        if matches!(self, Self::EarlyPolFailure) && code != -5311 {
+            return Err(format!(
+                "POL-{:04}: PlayOnline sign-in failed before Square Enix authentication",
+                code.unsigned_abs()
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Locate the region-appropriate `polcore` COM DLL inside a PlayOnline Viewer root directory.
 #[cfg(all(windows, target_arch = "x86"))]
 pub fn locate_polcore_dll_for_region(
@@ -366,6 +402,59 @@ mod tests {
         assert!(is_otp_or_sqex_auth_error(-221));
         assert!(is_otp_or_sqex_auth_error(-5311));
         assert!(!is_otp_or_sqex_auth_error(-515));
+    }
+
+    fn otp_retry_after(states: &[i32], code: i32) -> Result<(), String> {
+        let mut phase = LoginPhase::Unknown;
+        let mut previous = i32::MIN;
+        for state in states.iter().copied().chain([code]) {
+            if state != previous {
+                phase = phase.transition(previous, state);
+                previous = state;
+            }
+        }
+        phase.check_otp_retry(code)
+    }
+
+    #[test]
+    fn otp_retry_stops_on_observed_early_pol_failure() {
+        for code in [-203, -221, -249, -251, -252] {
+            for start in 23..=26 {
+                let error = otp_retry_after(&[start, start, 31, 32, 32, 39], code).unwrap_err();
+                assert!(error.starts_with(&format!("POL-{:04}:", code.unsigned_abs())));
+                assert!(error.contains("before Square Enix authentication"));
+            }
+        }
+    }
+
+    #[test]
+    fn otp_retry_keeps_sqex_and_indeterminate_attempts() {
+        for states in [
+            &[26, 27, 28, 31, 32, 39][..],
+            &[26, 27, 27, 28, 28, 31, 32, 39],
+            &[27, 31, 32, 39],
+            &[28, 31, 32, 39],
+            &[27, 26, 31, 32, 39],
+            &[23, 32, 39],
+            &[26, 31, 39],
+            &[26, 31, 32, 36, 39],
+            &[31, 32, 39],
+            &[],
+        ] {
+            for code in [-203, -221, -249, -251, -252, -5311] {
+                assert!(otp_retry_after(states, code).is_ok());
+            }
+        }
+        assert!(otp_retry_after(&[23, 31, 32, 39], -5311).is_ok());
+    }
+
+    #[test]
+    fn otp_retry_keeps_existing_unrelated_errors() {
+        for states in [&[23, 31, 32, 39][..], &[27, 28, 31, 32, 39], &[]] {
+            for code in [-202, -205, -250, -515, -1036, -5310, -5312, -5426, -9999] {
+                assert_eq!(otp_retry_after(states, code), Err(describe_pol_error(code)));
+            }
+        }
     }
 
     #[test]

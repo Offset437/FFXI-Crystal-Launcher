@@ -323,7 +323,7 @@ pub(crate) struct MsiTypeLibRow {
     pub(crate) dll_rel_path: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ParsedMsiPackage {
     pub(crate) product_name: String,
     pub(crate) product_version: String,

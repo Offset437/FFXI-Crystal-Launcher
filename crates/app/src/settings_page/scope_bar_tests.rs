@@ -20,6 +20,22 @@ fn resolution_conflict_prioritizes_saved_window_size_over_windower() {
 }
 
 #[core::prelude::v1::test]
+fn windower_display_fixed_menu_reports_actual_dimensions_without_sync_prompt() {
+    let diag = AccountOverrideDiagnostics {
+        windower_profile_size: true,
+        windower_overrides_res: Some((3440, 1440, "Personal".into())),
+        windower_controls_menu_scale: Some((1.0, "Personal".into())),
+        windower_window_size: Some((3440, 1440)),
+        windower_fixed_menu: Some((2580, 1080)),
+        ..Default::default()
+    };
+    assert!(!resolution_conflict_badge(&diag, true).unwrap().1);
+    let message = menu_scale_conflict_badge(&diag, true).unwrap();
+    assert!(message.contains("2580×1080") && message.contains("3440×1440"));
+    assert!(!message.contains("Personal"));
+}
+
+#[core::prelude::v1::test]
 fn windower_mode_menu_scale_dgvoodoo_and_fg_clamp_helpers_format_cleanly() {
     let diag = AccountOverrideDiagnostics {
         windower_overrides_mode: Some(("Windowed".into(), "Alt".into())),
@@ -120,6 +136,10 @@ fn dummy_account() -> AccountView {
         install_id: "i1".into(),
         hook: crystal_ipc::HookLayer::Windower4,
         windower_profile: None,
+        windower_path: None,
+        windower_path_index: None,
+        windower_profiles: Vec::new(),
+        windower_hook_available: true,
         ashita_ini: None,
         portrait: None,
         eco: crystal_ipc::EcoMode::Full,
@@ -146,11 +166,14 @@ fn dummy_account() -> AccountView {
         last_played: None,
         session_elapsed_label: None,
         session_started_clock: None,
+        credentials: Default::default(),
         has_saved_credentials: false,
         has_totp: false,
         lsb_cert_fingerprint: None,
         lamp: crystal_core::AccountLamp::Ready,
         status_text: String::new(),
+        launched_with: None,
+        can_shutdown: false,
         shutting_down: false,
         pre_signing_in: false,
         needs_otp: false,
@@ -170,6 +193,23 @@ fn dummy_install(id: &str, wrapper: GraphicsWrapper) -> Installation {
         wine_prefix: None,
         proton_path: None,
     }
+}
+
+#[core::prelude::v1::test]
+fn account_pool_badge_only_uses_its_own_live_measurement() {
+    let mut accounts = [dummy_account(), dummy_account()];
+    accounts[1].index = 1;
+    accounts[1].id = "a2".into();
+    accounts[1].lamp = crystal_core::AccountLamp::Game;
+    accounts[1].telemetry.asset_pool_mib = 512;
+    accounts[1].telemetry.asset_pool_verified = true;
+    assert!(live_asset_pool_account(&accounts, Some(&accounts[0])).is_none());
+    accounts[0].lamp = crystal_core::AccountLamp::Game;
+    assert!(live_asset_pool_account(&accounts, Some(&accounts[0])).is_none());
+    accounts[0].telemetry.asset_pool_mib = 192;
+    let source = |selected| live_asset_pool_account(&accounts, selected).map(|a| a.index);
+    assert_eq!(source(Some(&accounts[0])), Some(0));
+    assert_eq!(source(None), Some(1));
 }
 
 #[core::prelude::v1::test]

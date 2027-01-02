@@ -11,8 +11,7 @@ use crate::polcore_bridge::win32::{
     SLOT_SET_STATUS_CB, SLOT_START_LOGIN,
 };
 use crate::polcore_bridge::{
-    describe_pol_error, encode_pol_password_key255, is_otp_or_sqex_auth_error, sqex_password_hash,
-    DeferredSqexPoll,
+    describe_pol_error, encode_pol_password_key255, sqex_password_hash, DeferredSqexPoll, LoginPhase,
 };
 use crystal_ipc::{zeroize_byte_slice, zeroize_string_in_place, LogLevel, RetailAuthSpec};
 use std::ffi::{c_void, CString};
@@ -68,7 +67,7 @@ impl Drop for PolcoreAuthScrubber {
 
 enum AttemptOutcome {
     Succeeded,
-    Failed(i32),
+    RetryOtp(i32),
 }
 
 fn clean_six_digit_otp(raw: Option<&str>) -> Option<String> {
@@ -364,6 +363,7 @@ impl PolCoreSession {
 
             let mut deadline = Instant::now() + Duration::from_secs(45);
             let mut last_state = i32::MIN;
+            let mut phase = LoginPhase::Unknown;
 
             loop {
                 if shutdown_requested.load(Ordering::Acquire) {
@@ -376,6 +376,7 @@ impl PolCoreSession {
                     let _ = pol_call!(self.fn_table, SLOT_PUMP_BACKGROUND, () -> i32);
 
                     if st != last_state {
+                        phase = phase.transition(last_state, st);
                         last_state = st;
                         emit_log(LogLevel::Debug, "polcore", format!("PumpLogin state -> {st}"));
                     }
@@ -410,7 +411,8 @@ impl PolCoreSession {
                     return Ok(if st == 30 {
                         AttemptOutcome::Succeeded
                     } else {
-                        AttemptOutcome::Failed(st)
+                        phase.check_otp_retry(st)?;
+                        AttemptOutcome::RetryOtp(st)
                     });
                 }
                 if Instant::now() >= deadline {
@@ -577,11 +579,10 @@ impl PolCoreSession {
                         }
                         return Ok(());
                     }
-                    AttemptOutcome::Failed(code) => code,
+                    AttemptOutcome::RetryOtp(code) => code,
                 };
 
-                if is_otp_or_sqex_auth_error(fail_code)
-                    && attempt < 2
+                if attempt < 2
                     && !shutdown_requested.load(Ordering::Acquire)
                     && !scrubber.creds.se_id_bytes.is_empty()
                 {

@@ -4,6 +4,12 @@ use crate::types::{
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// A local file problem must not trigger repeated remote sign-ins.
+pub const GAME_DATA_ERROR: &str = "FFXI startup data unavailable:";
+
+/// A Wine session that cannot list its own modules cannot start Windower.
+pub const WINDOWER_WINE_ERROR: &str = "Wine denied access to the game's own DLL list (Win32 5). Close other apps in this Wine prefix and launch FFXI first.";
+
 /// Active frame-pacing and render state reported live by `crystal-host`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -92,6 +98,28 @@ impl RuntimeStage {
     }
 }
 
+/// Windower side of the per-game shutdown request. The inventory recognizes
+/// the exact embedded script so a player addon with a similar name remains visible.
+pub const WINDOWER_EXIT_SCRIPT: &[u8] = include_bytes!("windower_exit.lua");
+pub const WINDOWER_EXIT_PREFIX: &str = "CrystalExit";
+
+/// Keep the ordinary helper byte-for-byte intact. This variant additionally
+/// requests one normal Config load after the local player exists in the zone.
+pub const WINDOWER_CONFIG_EXIT_SCRIPT: &[u8] = concat!(
+    include_str!("windower_exit.lua"),
+    include_str!("windower_config.lua")
+)
+.as_bytes();
+
+/// FFXI can decline or interrupt a normal countdown. None of these means the game exited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameShutdown {
+    Requested,
+    Manual,
+    Cancelled,
+}
+
 /// Periodic live metrics pushed from `crystal-host` to `crystal-core`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Telemetry {
@@ -130,6 +158,8 @@ pub struct Telemetry {
     /// True when the live Class-0 asset pool matched the requested target size and passed boundary-tag validation.
     #[serde(default)]
     pub asset_pool_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_shutdown: Option<GameShutdown>,
 }
 
 /// Commands sent from 64-bit `crystal` supervisor -> 32-bit `pol.exe` host.
@@ -564,7 +594,6 @@ mod tests {
             eco: EcoMode::Full,
             eco_policy: EcoPolicy::default(),
             asset_pool: AssetPoolSize::Stock,
-            low_va_compat: false,
             native_fps: NativeFpsMode::Off,
             anisotropic_filtering: AnisoMode::Off,
             ultrawide_aspect: false,

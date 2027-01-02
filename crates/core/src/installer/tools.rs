@@ -6,9 +6,10 @@ use super::{
     has_valid_pe32_header, resolve_https_href, scan_html_hrefs,
 };
 use crate::http::{host_matches_domain, parse_https_host_and_path};
+use crate::util::addons::protected_merge;
 use crate::util::{
-    TreeCopyAction, TreeCopyOpts, copy_tree_with, reject_if_symlink, reject_symlinks_in_tree,
-    rename_with_retry,
+    TreeCopyAction, TreeCopyOpts, case_conflict, copy_tree_with, join_case_insensitive, reject_if_symlink,
+    reject_symlinks_in_tree, rename_with_retry,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -397,7 +398,7 @@ pub fn run_install_ashita_v4(
         None,
     );
 
-    merge_tool_tree_preserving_config(&source_root, dest_dir)?;
+    let preserved = merge_tool_tree_preserving_config(&source_root, dest_dir)?;
     drop(staging_dir);
 
     let final_dll = find_named_file_depth(dest_dir, "ashita.dll", 1)
@@ -407,12 +408,16 @@ pub fn run_install_ashita_v4(
     // follow-up `CheckHookUpdates` reads the fresh stamp cleanly without racing.
     crate::tool_updates::stamp_ashita_after_install(dest_dir);
 
+    let mut detail = format!("Ready at {}", dest_dir.display());
+    if !preserved.is_empty() {
+        detail.push_str(&format!(" · Kept local addons ({})", preserved.join(", ")));
+    }
     emit(
         false,
         true,
         100,
         "Ashita v4 installed".into(),
-        format!("Ready at {}", dest_dir.display()),
+        detail,
         Some(final_dll.clone()),
     );
     Ok(final_dll)
@@ -523,16 +528,29 @@ pub(crate) fn extract_zip_archive(zip_path: &Path, out_dir: &Path) -> Result<(),
     }
 }
 
-/// Recursively merge `src` into `dst`, preserving existing user files under top-level `config/`
-/// and `scripts/` while still updating Ashita-owned core offset/pointer/DAT-map files
-/// (`config/ashita/ashita.*.ini`) and using atomic retries so Windows Defender never truncates DLLs.
-pub(crate) fn merge_tool_tree_preserving_config(src: &Path, dst: &Path) -> Result<(), InstallerError> {
+/// Merge Ashita's staged core files and stock addons, returning names of local addons left untouched.
+/// Preserve config and scripts except for Ashita's own offset, pointer and DAT-map INIs.
+/// Discard the unpacked source after merging, as new loose addon files may be hard-linked.
+pub(crate) fn merge_tool_tree_preserving_config(src: &Path, dst: &Path) -> Result<Vec<String>, InstallerError> {
     let opts = TreeCopyOpts {
         case_insensitive_dest: true,
         atomic_files: true,
         ..Default::default()
     };
+    let mut addons = Vec::new();
+    let mut preserved = Vec::new();
+    let ambiguous_addons = case_conflict(&join_case_insensitive(dst, "addons".as_ref()))?;
     copy_tree_with(src, dst, &opts, |rel, dst_path, is_dir| {
+        if ambiguous_addons && rel.len() == 1 && rel[0] == "addons" {
+            preserved.push("multiple addons folders".into());
+            return TreeCopyAction::Skip;
+        }
+        // Never let the general-purpose file copier write into an addon. Each folder gets
+        // checked as a unit below, before even one of its files can be replaced.
+        if rel.len() == 2 && rel[0] == "addons" {
+            addons.push((dst_path.to_path_buf(), is_dir));
+            return TreeCopyAction::Skip;
+        }
         if is_dir {
             return TreeCopyAction::Copy;
         }
@@ -559,6 +577,26 @@ pub(crate) fn merge_tool_tree_preserving_config(src: &Path, dst: &Path) -> Resul
         } else {
             InstallerError::Io(e)
         }
-    })
+    })?;
+
+    let src_addons = join_case_insensitive(src, "addons".as_ref());
+    for (dst_addon, is_dir) in addons {
+        let name = dst_addon.file_name().expect("addon directory entry");
+        let src_addon = join_case_insensitive(&src_addons, name);
+        let kept = if is_dir {
+            protected_merge(&src_addon, &dst_addon, "ashita", None, |_| true)?.preserved.is_some()
+        } else {
+            match crate::util::publish_new_file(&src_addon, &dst_addon) {
+                Ok(()) => false,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        if kept {
+            preserved.push(name.to_string_lossy().into_owned());
+        }
+    }
+    preserved.sort_unstable();
+    Ok(preserved)
 }
 

@@ -33,8 +33,61 @@ pub struct DiscoveredEnvironment {
     pub ashita_dll: Option<PathBuf>,
 }
 
+impl DiscoveredEnvironment {
+    /// Browse can change the primary prefix without scanning it for other games.
+    pub(crate) fn refresh_managed_tools(
+        &mut self,
+        data_dir: &Path,
+        wine_prefix: Option<&str>,
+        previous_prefix: Option<&str>,
+    ) {
+        let refresh = |found: &mut Option<PathBuf>,
+                       dll: &str,
+                       resolve: fn(Option<&str>, &Path) -> PathBuf| {
+            let local = resolve(None, data_dir);
+            let dest = resolve(wine_prefix, data_dir);
+            let managed = std::iter::once(&local)
+                .chain((dest != local).then_some(&dest))
+                .map(|dir| join_case_insensitive(dir, OsStr::new(dll)))
+                .find(|path| path.is_file());
+            // Keep unrelated system discoveries, but never carry a stale managed
+            // DLL across a prefix change. Explicit player paths live in config.
+            if managed.is_some()
+                || found.as_ref().is_some_and(|path| {
+                    !path.is_file()
+                        || path.parent() == Some(resolve(previous_prefix, data_dir).as_path())
+                })
+            {
+                *found = managed;
+            }
+        };
+        refresh(
+            &mut self.windower_hook_dll,
+            "Hook.dll",
+            crate::installer::resolve_windower_install_dir,
+        );
+        refresh(
+            &mut self.ashita_dll,
+            "Ashita.dll",
+            crate::installer::resolve_ashita_install_dir,
+        );
+    }
+}
+
 /// Probe the host machine while also scanning user-configured Linux prefix directories.
 pub fn discover_environment_with_hints(extra_prefix_dirs: &[PathBuf]) -> DiscoveredEnvironment {
+    discover_environment_in(
+        &crate::config::LauncherConfig::default_data_dir(),
+        None,
+        extra_prefix_dirs,
+    )
+}
+
+pub(crate) fn discover_environment_in(
+    data_dir: &Path,
+    wine_prefix: Option<&str>,
+    extra_prefix_dirs: &[PathBuf],
+) -> DiscoveredEnvironment {
     let mut env = DiscoveredEnvironment::default();
 
     #[cfg(windows)]
@@ -56,6 +109,14 @@ pub fn discover_environment_with_hints(extra_prefix_dirs: &[PathBuf]) -> Discove
             false,
             r"C:\Program Files (x86)\PlayOnline\SquareEnix\FINAL FANTASY XI",
             r"C:\Program Files (x86)\PlayOnline\SquareEnix\PlayOnlineViewer",
+        ),
+        (
+            "retail-eu-fs",
+            "PlayOnline EU (Detected)",
+            Region::Eu,
+            false,
+            r"C:\Program Files (x86)\PlayOnline\SquareEnixEU\FINAL FANTASY XI",
+            r"C:\Program Files (x86)\PlayOnline\SquareEnixEU\PlayOnlineViewer",
         ),
         (
             "retail-jp-fs",
@@ -93,7 +154,7 @@ pub fn discover_environment_with_hints(extra_prefix_dirs: &[PathBuf]) -> Discove
 
     for (id, name, region, patch_locked, ffxi, pol) in common_roots {
         let ffxi_path = Path::new(ffxi);
-        if ffxi_path.join("FFXi.dll").exists()
+        if (ffxi_path.join("FFXi.dll").is_file() || ffxi_path.join("FFXiMain.dll").is_file())
             && !env
                 .installations
                 .iter()
@@ -114,13 +175,8 @@ pub fn discover_environment_with_hints(extra_prefix_dirs: &[PathBuf]) -> Discove
         }
     }
 
-    let default_data = crate::config::LauncherConfig::default_data_dir();
-    let managed_windower = default_data.join("Windower4").join("Hook.dll");
-    let managed_ashita = default_data.join("Ashita4").join("Ashita.dll");
-
-    env.windower_hook_dll = if managed_windower.is_file() {
-        Some(managed_windower)
-    } else {
+    env.refresh_managed_tools(data_dir, wine_prefix, None);
+    env.windower_hook_dll = env.windower_hook_dll.or_else(|| {
         find_first_existing(&[
             r"C:\Program Files (x86)\Windower4\Hook.dll",
             r"C:\Windower4\Hook.dll",
@@ -128,11 +184,9 @@ pub fn discover_environment_with_hints(extra_prefix_dirs: &[PathBuf]) -> Discove
             r"C:\Games\Windower4\Hook.dll",
             r"C:\Games\Final Fantasy XI Programs\Windower 4\Hook.dll",
         ])
-    };
+    });
 
-    env.ashita_dll = if managed_ashita.is_file() {
-        Some(managed_ashita)
-    } else {
+    env.ashita_dll = env.ashita_dll.or_else(|| {
         find_first_existing(&[
             r"C:\Ashita4\Ashita.dll",
             r"C:\Ashita\Ashita.dll",
@@ -140,7 +194,7 @@ pub fn discover_environment_with_hints(extra_prefix_dirs: &[PathBuf]) -> Discove
             r"C:\Games\Ashita\Ashita.dll",
             r"C:\Games\Final Fantasy XI Programs\AshitaV4\Ashita.dll",
         ])
-    };
+    });
 
     #[cfg(not(windows))]
     {
@@ -361,13 +415,17 @@ fn discover_linux_environment(env: &mut DiscoveredEnvironment, extra_prefix_dirs
 
         for rel_base in [
             "Program Files (x86)/PlayOnline/SquareEnix",
+            "Program Files (x86)/PlayOnline/SquareEnixEU",
             "Program Files/PlayOnline/SquareEnix",
+            "Program Files/PlayOnline/SquareEnixEU",
             "Program Files (x86)/PlayOnline/SQUARE",
             "Program Files/PlayOnline/SQUARE",
             "Program Files (x86)/SquareEnix",
             "PlayOnline/SquareEnix",
+            "PlayOnline/SquareEnixEU",
             "PlayOnline/SQUARE",
             "Games/PlayOnline/SquareEnix",
+            "Games/PlayOnline/SquareEnixEU",
             "Games/PlayOnline/SQUARE",
             "Program Files (x86)/Steam/steamapps/common/FFXINA/SquareEnix",
             "Program Files (x86)/Steam/steamapps/common/FFXIEU/SquareEnix",
@@ -375,8 +433,8 @@ fn discover_linux_environment(env: &mut DiscoveredEnvironment, extra_prefix_dirs
         ] {
             let sq = drive_c.join(rel_base);
             let ffxi = sq.join("FINAL FANTASY XI");
-            let pol = sq.join("PlayOnlineViewer");
-            if has_file_ci(&ffxi, "ffxi.dll") {
+            if has_file_ci(&ffxi, "ffxi.dll") || has_file_ci(&ffxi, "ffximain.dll") {
+                let pol = join_case_insensitive(&sq, OsStr::new("PlayOnlineViewer"));
                 let region = infer_linux_install_region(&pol, rel_base, pfx, &label);
                 let base_id = linux_install_base_id(&label, region);
                 push_linux_install(
@@ -416,6 +474,57 @@ fn discover_linux_environment(env: &mut DiscoveredEnvironment, extra_prefix_dirs
     }
 }
 
+fn viewer_com(pol: &Path) -> PathBuf {
+    let viewer = join_case_insensitive(pol, OsStr::new("viewer"));
+    join_case_insensitive(&viewer, OsStr::new("com"))
+}
+
+/// Prefer the installed viewer over directory names and stale registry entries.
+pub(crate) fn viewer_region(pol: &Path) -> Option<Region> {
+    let area = crate::pol_codecs::read_pol_env_region(pol);
+    if matches!(area, Some(Region::Jp | Region::Eu)) {
+        return area;
+    }
+    let com = viewer_com(pol);
+    let has = |dll| has_file_ci(&com, dll) || has_file_ci(pol, dll);
+    if !has("polcoreeu.dll") {
+        return area;
+    }
+    // Repair can restore the shared data/utf/env.dat (US) without the optional
+    // EU/env.dat. Keep an explicit area or a mixed viewer's own selection.
+    if area == Some(Region::Us)
+        && (has("polcore.dll")
+            || has_file_ci(&join_case_insensitive(pol, OsStr::new("EU")), "env.dat"))
+    {
+        return area;
+    }
+    Some(Region::Eu)
+}
+
+fn region_from_path(path: &str) -> Option<Region> {
+    let path = path.replace('\\', "/").to_ascii_lowercase();
+    let mut previous = "";
+    let mut region = None;
+    for part in path.split('/') {
+        match (previous, part) {
+            (_, "playonlineeu" | "squareenixeu" | "ffxieu") => return Some(Region::Eu),
+            (_, "ffxijp") | ("square", "playonline") | ("playonline", "square") => {
+                region = Some(Region::Jp);
+            }
+            _ => {}
+        }
+        previous = part;
+    }
+    region
+}
+
+/// Browse and auto-discovery must agree even before registration has run.
+pub(crate) fn install_region(pol: &Path, game_path: &str) -> Option<Region> {
+    viewer_region(pol)
+        .or_else(|| region_from_path(game_path))
+        .or_else(|| region_from_path(&pol.to_string_lossy()))
+}
+
 #[cfg(any(not(windows), test))]
 fn infer_linux_install_region(
     pol_dir: &Path,
@@ -423,17 +532,8 @@ fn infer_linux_install_region(
     pfx: &Path,
     label: &str,
 ) -> Region {
-    if let Some(env_reg) = crate::pol_codecs::read_pol_env_region(pol_dir) {
-        return env_reg;
-    }
-    if has_file_ci(&pol_dir.join("viewer/com"), "polcoreeu.dll")
-        || has_file_ci(pol_dir, "polcoreeu.dll")
-        || rel_base.contains("FFXIEU")
-    {
-        return Region::Eu;
-    }
-    if rel_base.ends_with("/SQUARE") || rel_base.contains("FFXIJP") {
-        return Region::Jp;
+    if let Some(region) = install_region(pol_dir, rel_base) {
+        return region;
     }
     let pfx_low = format!("{} {}", pfx.to_string_lossy(), label).to_ascii_lowercase();
     if pfx_low.contains("230350")
@@ -510,13 +610,11 @@ fn push_linux_install(
     }) {
         return;
     }
-    let pol_str = if pol.exists() {
-        crate::util::canonicalize_with_tail(pol)
-            .to_string_lossy()
-            .into_owned()
-    } else {
-        ffxi_str.clone()
-    };
+    // A missing viewer is not installed. Its patch files must never be
+    // written into the game directory merely because that directory exists.
+    let pol_str = crate::util::canonicalize_with_tail(pol)
+        .to_string_lossy()
+        .into_owned();
     let unique_id = unique_install_id(id, &env.installations);
     env.installations.push(Installation {
         id: unique_id,
@@ -535,7 +633,7 @@ fn push_linux_install(
 /// (either under `viewer/com/` or directly in `dir`, matched case-insensitively).
 pub fn has_polcore_dll(dir: &str) -> bool {
     let p = Path::new(dir.trim());
-    let com = p.join("viewer").join("com");
+    let com = viewer_com(p);
     has_file_ci(&com, "polcore.dll")
         || has_file_ci(&com, "polcoreeu.dll")
         || has_file_ci(p, "polcore.dll")
@@ -544,10 +642,31 @@ pub fn has_polcore_dll(dir: &str) -> bool {
 
 /// Resolve a valid `PlayOnlineViewer` root folder for `region` from the registry or nearby directories.
 pub fn probe_pol_dir(region: Region, ffxi_dir_hint: Option<&str>) -> Option<String> {
+    let region = ffxi_dir_hint.and_then(region_from_path).unwrap_or(region);
+    // Only a sibling can identify a different region for the browsed game.
+    // A fallback must match, even when US and JP both use polcore.dll.
+    let matches_region = |dir: &str, default_region: Region| {
+        if !has_polcore_dll(dir) {
+            return false;
+        }
+        let area = viewer_region(Path::new(dir));
+        if region == Region::Eu {
+            return area == Some(Region::Eu);
+        }
+        area.or_else(|| region_from_path(dir)).unwrap_or(default_region) == region
+    };
     if let Some(hint) = ffxi_dir_hint {
         let base = Path::new(hint.trim().trim_end_matches('\\'));
+        if let Some(parent) = base.parent() {
+            let viewer = join_case_insensitive(parent, OsStr::new("PlayOnlineViewer"));
+            let path = viewer.to_string_lossy();
+            if has_polcore_dll(&path)
+                && (region != Region::Eu || viewer_region(&viewer) == Some(Region::Eu))
+            {
+                return Some(path.into_owned());
+            }
+        }
         let candidates = [
-            base.parent().map(|p| p.join("PlayOnlineViewer")),
             base.parent()
                 .and_then(|p| p.parent())
                 .map(|gp| gp.join("PlayOnline").join("SquareEnix").join("PlayOnlineViewer")),
@@ -557,7 +676,7 @@ pub fn probe_pol_dir(region: Region, ffxi_dir_hint: Option<&str>) -> Option<Stri
         ];
         for cand in candidates.into_iter().flatten() {
             let s = cand.to_string_lossy().into_owned();
-            if has_polcore_dll(&s) {
+            if matches_region(&s, Region::Us) {
                 return Some(s);
             }
         }
@@ -576,24 +695,21 @@ pub fn probe_pol_dir(region: Region, ffxi_dir_hint: Option<&str>) -> Option<Stri
             for subkey in &subkeys {
                 if let Some(pol) = crate::winreg::read_hklm_string_trimmed(subkey, "1000", false) {
                     let clean = pol.trim_end_matches('\\').to_string();
-                    if has_polcore_dll(&clean) {
+                    if matches_region(&clean, r) {
                         return Some(clean);
                     }
                 }
             }
         }
     }
-    #[cfg(not(windows))]
-    {
-        let _ = region;
-    }
 
     for fallback in [
         r"C:\Program Files (x86)\PlayOnline\SquareEnix\PlayOnlineViewer",
+        r"C:\Program Files (x86)\PlayOnline\SquareEnixEU\PlayOnlineViewer",
         r"C:\Program Files (x86)\Steam\steamapps\common\FFXINA\SquareEnix\PlayOnlineViewer",
         r"C:\Games\SquareEnix\PlayOnline\SquareEnix\PlayOnlineViewer",
     ] {
-        if has_polcore_dll(fallback) {
+        if matches_region(fallback, Region::Us) {
             return Some(fallback.to_string());
         }
     }
@@ -604,27 +720,35 @@ fn find_first_existing(candidates: &[&str]) -> Option<PathBuf> {
     candidates.iter().map(PathBuf::from).find(|p| p.exists())
 }
 
-/// Resolve the parent installation folder from a configured path (either directory or DLL file)
-/// or an auto-discovered DLL path.
+/// Only a configured hook or its launcher denotes a file inside the tool folder.
+/// An absent folder must never select an unrelated install one level above it.
+pub(crate) fn configured_tool_dir(raw: &str, dll_name: &str) -> Option<PathBuf> {
+    let path = Path::new(raw.trim());
+    if path.is_dir() {
+        return Some(path.to_path_buf());
+    }
+    let name = path.file_name()?;
+    let launcher = match dll_name {
+        "Hook.dll" => name.eq_ignore_ascii_case("Windower.exe"),
+        "Ashita.dll" => {
+            name.eq_ignore_ascii_case("Ashita-cli.exe") || name.eq_ignore_ascii_case("Ashita.exe")
+        }
+        _ => false,
+    };
+    if !launcher && !name.eq_ignore_ascii_case(dll_name) {
+        return None;
+    }
+    path.parent().filter(|p| p.is_dir()).map(Path::to_path_buf)
+}
+
 pub(crate) fn resolve_tool_dir(
     configured: Option<&str>,
     discovered_dll: Option<&Path>,
+    dll_name: &str,
 ) -> Option<PathBuf> {
-    if let Some(raw) = configured {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let p = Path::new(trimmed);
-            if p.is_dir() {
-                return Some(p.to_path_buf());
-            }
-            if let Some(parent) = p.parent()
-                && parent.is_dir()
-            {
-                return Some(parent.to_path_buf());
-            }
-        }
-    }
-    discovered_dll.and_then(|p| p.parent().map(Path::to_path_buf))
+    configured
+        .and_then(|raw| configured_tool_dir(raw, dll_name))
+        .or_else(|| discovered_dll.and_then(|p| p.parent().map(Path::to_path_buf)))
 }
 
 /// Parse named `<profile name="...">` entries from Windower 4's `settings.xml`.
@@ -661,7 +785,7 @@ pub fn discover_windower_profiles(
     windower_path: Option<&str>,
     discovered_hook: Option<&Path>,
 ) -> Vec<String> {
-    let Some(dir) = resolve_tool_dir(windower_path, discovered_hook) else {
+    let Some(dir) = resolve_tool_dir(windower_path, discovered_hook, "Hook.dll") else {
         return Vec::new();
     };
     let settings_path = join_case_insensitive(&dir, OsStr::new("settings.xml"));
@@ -711,7 +835,7 @@ pub fn discover_ashita_inis(
     ashita_path: Option<&str>,
     discovered_dll: Option<&Path>,
 ) -> Vec<String> {
-    let Some(dir) = resolve_tool_dir(ashita_path, discovered_dll) else {
+    let Some(dir) = resolve_tool_dir(ashita_path, discovered_dll, "Ashita.dll") else {
         return Vec::new();
     };
     let cfg_dir = join_case_insensitive(&dir, OsStr::new("config"));
@@ -734,6 +858,17 @@ pub fn discover_ashita_inis(
     inis
 }
 
+pub(crate) fn viewer_dir_or_sibling(ffxi: &str, registered: Option<String>) -> String {
+    if let Some(pol) = registered.filter(|p| !p.trim().is_empty()) {
+        return pol.trim_end_matches('\\').to_string();
+    }
+    let game = Path::new(ffxi);
+    let parent = game.parent().unwrap_or(game);
+    join_case_insensitive(parent, OsStr::new("PlayOnlineViewer"))
+        .to_string_lossy()
+        .into_owned()
+}
+
 #[cfg(windows)]
 fn probe_registry_region(region: Region) -> Option<Installation> {
     let subkeys = [
@@ -750,11 +885,9 @@ fn probe_registry_region(region: Region) -> Option<Installation> {
             crate::winreg::read_hklm_string_trimmed(subkey, "1000", false),
         ) {
             let ffxi_clean = ffxi.trim_end_matches('\\').to_string();
-            let pol_clean = pol_opt
-                .unwrap_or_else(|| ffxi_clean.clone())
-                .trim_end_matches('\\')
-                .to_string();
+            let pol_clean = viewer_dir_or_sibling(&ffxi_clean, pol_opt);
             if Path::new(&ffxi_clean).exists() {
+                let region = viewer_region(Path::new(&pol_clean)).unwrap_or(region);
                 return Some(Installation {
                     id: format!("retail-{}", region.label().to_ascii_lowercase()),
                     name: format!("PlayOnline {} (Retail)", region.label()),

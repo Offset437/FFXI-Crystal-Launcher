@@ -47,6 +47,23 @@ fn attach_dead_writer_host(engine: &Engine, account_id: &str) -> (mpsc::Sender<(
 }
 
 #[test]
+fn incomplete_shared_addons_need_review_without_blocking_launches() {
+    let dir = TestDir::new("addon-review");
+    let mut engine = new_seeded_for_test(&dir);
+    engine.hook_update_tx.send(HookUpdateMsg::WindowerDone {
+        result: Ok(crate::tool_updates::WindowerUpdateReport {
+            summary: "Unable to verify shared libraries".into(),
+            review_addons: true,
+        }),
+        version_label: "4.3".into(),
+        windower_dir: dir.join("Windower4"),
+    }).unwrap();
+    engine.poll_events();
+    assert_eq!(engine.windower_update, HookUpdateState::ReviewAddons);
+    assert!(!engine.windower_update.is_busy());
+}
+
+#[test]
 fn dead_signed_in_and_warm_standby_hosts_fall_back_to_cold_launch_and_presign() {
     let dir = TestDir::new("p1-1-dead-host-fallback");
     let mut engine = new_seeded_for_test(&dir);
@@ -191,7 +208,7 @@ fn poll_updater_drains_terminal_update_rx_before_gating_settled_install_presign(
         .unwrap();
     engine
         .update_status_tx
-        .send((
+        .send(RetailStatusReply::Status(
             inst_id,
             InstallUpdateStatus::UpToDate {
                 pol_ver: "20261022_0".into(),
@@ -302,7 +319,10 @@ fn hook_update_and_crash_relaunches_route_through_prelaunch_update_gate() {
     engine
         .hook_update_tx
         .send(HookUpdateMsg::WindowerDone {
-            result: Ok("Updated".into()),
+            result: Ok(crate::tool_updates::WindowerUpdateReport {
+                summary: "Updated".into(),
+                review_addons: false,
+            }),
             version_label: "4.3".into(),
             windower_dir: dir.join("Windower4"),
         })
@@ -329,6 +349,7 @@ fn hook_update_and_crash_relaunches_route_through_prelaunch_update_gate() {
     );
 
     // 3. Scheduled `pending_crash_relaunches` timer routes through `request_launch_indices`.
+    engine.config.settings.auto_relaunch_crashes = true;
     engine.pending_launch_after_check.clear();
     engine.sessions.entry(acc_id.clone()).or_default().reset_to_ready();
     engine
@@ -587,14 +608,14 @@ fn prefix_target_reattach_metadata_and_wayland_size_only_window_pos() {
 }
 
 #[test]
-fn deep_audit_engine_low_va_reattach_layout_dwords_pool_and_social_exit() {
+fn deep_audit_engine_reattach_layout_dwords_pool_and_social_exit() {
     use crystal_ipc::AssetPoolSize;
 
     let dir = TestDir::new("deep-audit-engine");
     let mut engine = new_seeded_for_test(&dir);
     let acc_id = engine.config.accounts[0].id.clone();
 
-    // 1. P1 #3 & P2 #4: persist & restore `host_low_va_compat` + `attached_hook` across reattach.
+    // 1. P2 #4: persist & restore `attached_hook` across reattach and restart on profile mismatch.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let token = [0x42u8; 32];
@@ -603,7 +624,7 @@ fn deep_audit_engine_low_va_reattach_layout_dwords_pool_and_social_exit() {
         let (mut s, _) = listener.accept().unwrap();
         let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
         crystal_ipc::accept_server_handshake(&mut s, &token).unwrap();
-        // Wait for detach / shutdown command when low_va_compat mismatch tears down the host.
+        // Wait for detach / shutdown command when hook profile mismatch tears down the host.
         let _ = crystal_ipc::read_frame::<_, HostCommand>(&mut s);
     });
     {
@@ -613,21 +634,26 @@ fn deep_audit_engine_low_va_reattach_layout_dwords_pool_and_social_exit() {
         sess.reattach_port = Some(port);
         sess.reattach_token = Some(token_hex.clone());
         sess.host_wrapper = engine.config.installations[0].wrapper;
-        sess.host_low_va_compat = true;
         sess.attached_hook = Some((HookLayer::Windower4, Some("MainProf".into())));
     }
     engine.sync_live_sessions_file();
+    // Legacy beta.6 `live_sessions.json` entries carrying retired `host_low_va_compat` still load.
+    let raw_sessions = std::fs::read_to_string(engine.live_sessions_path()).unwrap();
+    let legacy_sessions = raw_sessions.replacen(
+        "\"host_wrapper\":",
+        "\"host_low_va_compat\": true, \"host_wrapper\":",
+        1,
+    );
+    std::fs::write(engine.live_sessions_path(), legacy_sessions).unwrap();
     engine.sessions.clear();
     engine.reattach_live_sessions();
-    assert!(engine.sessions[&acc_id].host_low_va_compat);
     assert_eq!(
         engine.sessions[&acc_id].attached_hook,
         Some((HookLayer::Windower4, Some("MainProf".into())))
     );
-    // Flip `low_va_compat` to false and call `launch_index`: `low_va_compat_mismatch` MUST detach
+    // Change the Windower profile and call `launch_index`: `attached_hook_mismatch` MUST detach
     // the mismatched host cleanly (instead of reusing it via StartGame).
-    engine.config.accounts[0].windower_profile = Some("MainProf".into());
-    engine.config.settings.low_va_compat = false;
+    engine.config.accounts[0].windower_profile = Some("AltProf".into());
     engine.launch_index(0);
     assert!(!engine.supervisor.has_host(&acc_id));
     fake_host.join().unwrap();
@@ -751,4 +777,72 @@ fn deep_audit_engine_low_va_reattach_layout_dwords_pool_and_social_exit() {
     );
     let _ = engine.supervisor.detach_and_sign_out(&acc_id);
     host2.join().unwrap();
+}
+
+#[test]
+fn reattached_game_records_the_time_before_reopening_the_launcher_once() {
+    let dir = TestDir::new("session-duration");
+    let mut engine = new_seeded_for_test(&dir);
+    engine.config.settings.record_playtime = true;
+    let id = engine.config.accounts[0].id.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = [0x4Du8; 32];
+    let fake_host = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        crystal_ipc::accept_server_handshake(&mut stream, &token).unwrap();
+        let _ = crystal_ipc::read_frame::<_, HostCommand>(&mut stream);
+    });
+
+    let session = engine.sessions.entry(id.clone()).or_default();
+    session.lamp = AccountLamp::Game;
+    session.reattach_port = Some(port);
+    session.reattach_token = Some(crystal_ipc::encode_token_hex(&token));
+    let launch_stamp = crate::util::unix_now_secs() - 900;
+    session.started_unix = Some(launch_stamp);
+    session.started_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(900));
+    engine.sync_live_sessions_file();
+    engine.sessions.clear();
+    engine.reattach_live_sessions();
+    fake_host.join().unwrap();
+    assert!(engine.sessions[&id].reattached);
+    let resumed_stamp = engine.sessions[&id].started_unix;
+
+    let (sender, receiver) = mpsc::channel();
+    engine.evt_rx = receiver;
+    sender
+        .send(SessionEvent {
+            account_id: id,
+            event: HostEvent::Stage(RuntimeStage::Exited { code: 0 }),
+        })
+        .unwrap();
+    engine.poll_host_events(false);
+    let account = &engine.config.accounts[0];
+    assert!(
+        (900..930).contains(&account.playtime_secs),
+        "recorded {}s",
+        account.playtime_secs
+    );
+    assert_eq!(account.sessions_count, 1);
+    assert_eq!(resumed_stamp, Some(launch_stamp));
+}
+
+#[test]
+fn restored_game_start_ignores_impossible_or_legacy_times() {
+    use super::super::launch_ops::restored_game_start;
+    let now = 1_800_000_000;
+    let host_filetime = (11_644_473_600 + now - 1000) * 10_000_000;
+    for saved in [
+        None,
+        Some(0),
+        Some(now + 1),
+        Some(now - 1001),
+        Some(u64::MAX),
+    ] {
+        assert_eq!(restored_game_start(saved, host_filetime, now).0, now);
+    }
+    assert_eq!(
+        restored_game_start(Some(now - 999), host_filetime, now).0,
+        now - 999
+    );
 }

@@ -96,7 +96,10 @@ pub struct EcoController {
     zone_fps_cap: AtomicU16,
     hover_to_peek: AtomicBool,
     trim_ghost_memory: AtomicBool,
-    passthrough_only: AtomicBool,
+    /// True when XIris (D3D12) owns the renderer. Disables Crystal's conflicting D3D8
+    /// renderer features (FFXI native FPS divisor, AF, ultrawide projection, device-lost
+    /// virtualization, and D3D8 VRAM discard) while keeping Eco, 0-GPU, and Ghost working.
+    xiris_renderer: AtomicBool,
     win32_focused: AtomicBool,
     external_focus: AtomicU8,
     hovered: AtomicBool,
@@ -132,7 +135,7 @@ impl EcoController {
             zone_fps_cap: AtomicU16::new(60),
             hover_to_peek: AtomicBool::new(true),
             trim_ghost_memory: AtomicBool::new(true),
-            passthrough_only: AtomicBool::new(false),
+            xiris_renderer: AtomicBool::new(false),
             win32_focused: AtomicBool::new(true),
             external_focus: AtomicU8::new(EXT_FOCUS_UNSET),
             hovered: AtomicBool::new(false),
@@ -228,7 +231,14 @@ impl EcoController {
         self.wake_pacer();
     }
 
-    pub fn set_passthrough_only(&self, enabled: bool) { self.passthrough_only.store(enabled, Ordering::Release); }
+    pub fn set_xiris_renderer(&self, enabled: bool) {
+        self.xiris_renderer.store(enabled, Ordering::Release);
+    }
+    #[cfg(test)]
+    #[inline]
+    pub fn is_xiris_renderer(&self) -> bool {
+        self.xiris_renderer.load(Ordering::Acquire)
+    }
     #[cfg(any(test, all(windows, target_arch = "x86")))]
     pub fn set_focused(&self, focused: bool) {
         let prev = self.win32_focused.swap(focused, Ordering::AcqRel);
@@ -245,9 +255,26 @@ impl EcoController {
             Some(false) => EXT_FOCUS_FALSE,
             Some(true) => EXT_FOCUS_TRUE,
         };
+        if focused == Some(true) {
+            self.clear_summon_grace();
+        }
         if self.external_focus.swap(raw, Ordering::AcqRel) != raw {
             self.wake_pacer();
         }
+    }
+
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    #[inline]
+    pub fn has_external_focus(&self) -> bool {
+        self.external_focus.load(Ordering::Acquire) != EXT_FOCUS_UNSET
+    }
+
+    /// Force the next unfocused `ZeroGpuPeek` frame to execute a real draw so XIris recycles its
+    /// dynamic buffer ring cleanly without issuing a 0-draw `Present` on a visible window.
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    #[inline]
+    pub fn force_next_peek_draw(&self) {
+        self.next_peek_draw_ms.store(1, Ordering::Release);
     }
 
     #[cfg(any(test, all(windows, target_arch = "x86")))]
@@ -260,6 +287,9 @@ impl EcoController {
     #[cfg(any(test, all(windows, target_arch = "x86")))]
     #[inline]
     pub fn in_cutscene(&self) -> bool { self.in_cutscene.load(Ordering::Acquire) }
+
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub(crate) fn in_zone_load(&self) -> bool { self.in_zone_load.load(Ordering::Acquire) }
 
     /// Human-readable active Eco mode summary for D3D8 diagnostics.
     pub fn mode_summary(&self) -> String {
@@ -308,11 +338,11 @@ impl EcoController {
 
     /// Minimum zero-spin inter-frame duration required for `FFXiMain`'s 1 ms `timeGetTime()` loop
     /// to pass iteration 0 without spinning (`17.05 ms` for `divisor=1`, `34.05 ms` for `divisor=2`).
-    /// Returns `None` under XIris passthrough so Crystal never fights `xiris/d3d8.dll`.
+    /// Returns `None` under XIris so Crystal never fights `xiris/d3d8.dll`'s own high-refresh timer.
     #[cfg(any(test, all(windows, target_arch = "x86")))]
     #[inline]
     pub fn native_fps_frame_budget(&self) -> Option<Duration> {
-        if self.passthrough_only.load(Ordering::Acquire) {
+        if self.xiris_renderer.load(Ordering::Acquire) {
             return None;
         }
         match self.native_fps_target_divisor()? {
@@ -349,7 +379,6 @@ impl EcoController {
     pub fn hover_to_peek_enabled(&self) -> bool {
         self.hover_to_peek.load(Ordering::Acquire)
             && self.mode.load(Ordering::Acquire) == MODE_ZERO_GPU
-            && !self.passthrough_only.load(Ordering::Acquire)
     }
 
     /// Rate-limited claim for automatic working-set RAM trimming upon entering Ghost hide.
@@ -423,17 +452,15 @@ impl EcoController {
         self.mode.load(Ordering::Relaxed) == MODE_FULL
             && self.foreground_fps_cap.load(Ordering::Relaxed) == 0
             && self.zone_fps_cap.load(Ordering::Relaxed) == 0
-            && self.native_fps.load(Ordering::Relaxed) == NATIVE_FPS_OFF
+            && (self.xiris_renderer.load(Ordering::Relaxed)
+                || self.native_fps.load(Ordering::Relaxed) == NATIVE_FPS_OFF)
     }
 
     /// True when the configured policy expects GPU draw skipping while unfocused (used for
     /// telemetry summaries and unit tests).
     #[inline]
     pub fn should_skip_gpu_draw(&self) -> bool {
-        if self.passthrough_only.load(Ordering::Acquire)
-            || self.is_focused()
-            || self.auto_login_active.load(Ordering::Acquire)
-        {
+        if self.is_focused() || self.auto_login_active.load(Ordering::Acquire) {
             return false;
         }
         let mode = self.mode.load(Ordering::Acquire);
@@ -449,8 +476,7 @@ impl EcoController {
     /// True when the window should remain hidden off-taskbar (Ghost Box mode while unfocused).
     #[inline]
     pub fn should_hide_window(&self) -> bool {
-        !self.passthrough_only.load(Ordering::Acquire)
-            && !self.is_focused()
+        !self.is_focused()
             && !self.auto_login_active.load(Ordering::Acquire)
             && self.mode.load(Ordering::Acquire) == MODE_GHOST
     }
@@ -466,10 +492,7 @@ impl EcoController {
     /// Pure deterministic frame decision given monotonic `now_ms`.
     #[cfg(any(test, all(windows, target_arch = "x86")))]
     pub fn decide_next_frame_at(&self, now_ms: u64) -> FrameDecision {
-        if self.passthrough_only.load(Ordering::Acquire) {
-            return FrameDecision::new(false, false, None, EcoRuntimeState::Passthrough);
-        }
-
+        let xiris = self.xiris_renderer.load(Ordering::Acquire);
         let focused = self.is_focused();
         let auto_login = self.auto_login_active.load(Ordering::Acquire);
         let mode = self.mode.load(Ordering::Acquire);
@@ -480,7 +503,8 @@ impl EcoController {
         let zone_cap = (zone_raw > 0).then_some(zone_raw);
         let in_zone = self.in_zone_load.load(Ordering::Acquire);
         let in_cs = self.in_cutscene.load(Ordering::Acquire);
-        let cs_30_cap = in_cs
+        let cs_30_cap = !xiris
+            && in_cs
             && matches!(
                 self.native_fps(),
                 NativeFpsMode::Fps60SafeCutscenes | NativeFpsMode::Fps30
@@ -613,8 +637,12 @@ impl EcoController {
         let Some(budget) = self.effective_frame_budget(fps_cap) else {
             return (now, now);
         };
-        let high_refresh_fg =
-            native_min.is_none() && self.is_focused() && fps_cap.is_some_and(|c| c >= 90);
+        // Skip the 1.5 ms busy-spin tail under XIris since `xiris/d3d8.dll` runs its own
+        // high-resolution frame limiter (`[native] fps_limit`) for foreground frames.
+        let high_refresh_fg = !self.xiris_renderer.load(Ordering::Relaxed)
+            && native_min.is_none()
+            && self.is_focused()
+            && fps_cap.is_some_and(|c| c >= 90);
         let target = Self::compute_paced_target(prev_wall, deadline_anchor, budget, native_min);
         let (woke, woken_early) = if let Some(remaining) = target.checked_duration_since(now) {
             if high_refresh_fg {
@@ -853,8 +881,10 @@ mod tests {
     #[test]
     fn summon_grace_holds_ghost_visible_until_cleared() {
         let eco = EcoController::new();
+        assert!(!eco.has_external_focus());
         eco.set_mode(EcoMode::Ghost { target_fps: 10 });
         eco.set_external_focus(Some(false));
+        assert!(eco.has_external_focus());
         assert!(eco.should_hide_window());
         assert!(eco.should_skip_gpu_draw());
 
@@ -867,6 +897,15 @@ mod tests {
         assert!(!eco.is_focused());
         assert!(eco.should_hide_window());
         assert!(eco.should_skip_gpu_draw());
+
+        // Observing real compositor focus (`Some(true)`) clears summon grace immediately so
+        // switching away right afterward takes effect without waiting out the 3 s cap.
+        eco.arm_summon_grace(Duration::from_secs(3));
+        eco.set_external_focus(Some(true));
+        assert!(eco.is_focused());
+        eco.set_external_focus(Some(false));
+        assert!(!eco.is_focused());
+        assert!(eco.should_hide_window());
     }
 
     #[test]
@@ -961,10 +1000,17 @@ mod tests {
         assert_eq!(eco.native_fps_target_divisor(), Some(2));
         assert_eq!(eco.native_fps_frame_budget(), Some(NATIVE_30_FRAME_BUDGET));
 
-        // XIris passthrough disables native_fps_frame_budget so Crystal never fights xiris/d3d8.dll.
-        eco.set_passthrough_only(true);
+        // XIris renderer disables native_fps_frame_budget so Crystal never fights xiris/d3d8.dll,
+        // while keeping Eco/0-GPU/Ghost background frame pacing active.
+        eco.set_xiris_renderer(true);
         assert_eq!(eco.native_fps_frame_budget(), None);
         assert_eq!(eco.effective_frame_budget(None), None);
+        assert!(eco.is_xiris_renderer());
+        eco.set_mode(EcoMode::ZeroGpu { target_fps: 12 });
+        eco.set_focused(false);
+        let d_xiris = eco.decide_next_frame_at(100);
+        assert!(d_xiris.skip_gpu_draw);
+        assert_eq!(d_xiris.fps_cap, Some(12));
     }
 
     #[test]

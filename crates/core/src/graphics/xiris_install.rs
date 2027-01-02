@@ -1,23 +1,26 @@
 //! `XIris` archive staging, Linux/Proton D3D12 shim sync, Windower/Ashita addon sync, and removal.
 
+use super::managed::Action;
 use super::xiris::{
     collect_xiris_candidate_files, fetch_latest_xiris_release, find_xiris_helper,
     find_xiris_unpacked_root, is_allowed_xiris_staged_file, is_safe_relative_path,
-    normalize_manifest_rel, paths_refer_to_same_dir, resolve_manual_xiris_root,
+    is_xiris_template, known_xiris_template, normalize_manifest_rel, paths_refer_to_same_dir,
+    resolve_manual_xiris_root, template_matches,
     resolve_real_subdir_ci, validate_xiris_release, xiris_dir, xiris_fallback_release,
     xiris_installed, xiris_installed_version, XIrisAddonStatus, XIrisInstallOutcome,
     XIrisManifest, XIrisReleaseInfo, MAX_XIRIS_ARCHIVE_BYTES,
 };
 use super::{
-    make_stage_dir, remove_file_or_rename_aside_if_locked, set_host_exec_permissions,
-    sweep_stale_old_host_binaries, write_binary_resilient, write_host_exe_resilient,
+    make_stage_dir, publish_graphics_file, remove_file_or_rename_aside_if_locked,
+    replace_graphics_file, set_host_exec_permissions, sweep_stale_old_host_binaries,
+    write_host_exe_resilient,
 };
 use crate::installer::{download_file_resumable, extract_zip_archive};
 use crate::util::{
     check_zip_archive_safe, is_real_file, is_valid_pe, join_case_insensitive,
-    verify_file_sha256_hex, write_private_atomic,
+    reject_symlink_ancestors_in_root, sha256_file_hex, sha256_hex, verify_file_sha256_hex, write_private_atomic,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -29,6 +32,88 @@ use super::xiris::XIRIS_LINUX_D3D12_SHIM64;
 #[cfg(not(target_os = "windows"))]
 pub(super) const XIRIS_LINUX_D3D12_SHIM32: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/xiris_d3d12_shim32.dll"));
+
+fn is_shader_cache(lower: &str) -> bool {
+    matches!(lower, "shader-cache.bin" | "xiris/cache/shader-cache.bin")
+}
+
+/// Reuse the spelling of manual installations on case-sensitive Wine filesystems.
+fn wrapper_path(dir: &Path, relative: &str) -> io::Result<PathBuf> {
+    let mut path = dir.to_owned();
+    for segment in relative.split('/') {
+        path = join_case_insensitive(&path, segment.as_ref());
+        crate::util::reject_if_symlink(&path)?;
+    }
+    Ok(path)
+}
+
+fn is_release_binary(lower: &str) -> bool {
+    lower != "pol.exe" && (lower.ends_with(".dll") || lower.ends_with(".exe"))
+}
+
+// An explicit XIris install can update writable vendor files. A read-only
+// companion may still share its inode with an older Linux helper copy.
+fn release_binary(path: &Path, bytes: &[u8]) -> io::Result<Action> {
+    super::managed::plan_if(path, &sha256_hex(bytes), |_| true).ok_or_else(|| {
+        io::Error::other("Kept an unreadable, read-only or ambiguous XIris binary. Check the graphics folder.")
+    })
+}
+
+fn install_release_binary(dst: &Path, bytes: &[u8], action: Action) -> io::Result<()> {
+    match action {
+        Action::Current => return verify_file_sha256_hex(dst, &sha256_hex(bytes)),
+        Action::Create => publish_graphics_file(dst, bytes)?,
+        Action::Update(old) => {
+            let unchanged = || Ok(sha256_file_hex(dst)? == old);
+            if let Err(err) = replace_graphics_file(dst, bytes, unchanged) {
+                // A loaded Windows DLL can allow a rename but block replacement.
+                // Recheck before moving it aside. Never clear its read-only attribute.
+                if !cfg!(windows) || !super::is_locked_file_error(&err)
+                    || !matches!(release_binary(dst, bytes)?, Action::Update(hash) if hash == old)
+                {
+                    return Err(err);
+                }
+                let name = dst.file_name().expect("XIris binary").to_string_lossy();
+                let aside = dst.with_file_name(format!("{name}.old-{:016x}", rand::random::<u64>()));
+                crate::util::move_new_file(dst, &aside)?;
+                if let Err(err) = publish_graphics_file(dst, bytes) {
+                    let _ = crate::util::move_new_file(&aside, dst);
+                    return Err(err);
+                }
+                let _ = fs::remove_file(aside);
+            }
+        }
+    }
+    if dst.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+        set_host_exec_permissions(dst);
+    }
+    Ok(())
+}
+
+// Old manifests list only names. They cannot claim arbitrary files in the wrapper
+// folder, in particular a separately installed ReShade proxy or a player's presets.
+fn removable_manifest_file(dir: &Path, manifest: &XIrisManifest, rel: &str) -> Option<PathBuf> {
+    let lower = rel.to_ascii_lowercase();
+    if !is_safe_relative_path(Path::new(rel))
+        || !is_allowed_xiris_staged_file(&lower)
+        || is_shader_cache(&lower)
+    {
+        return None;
+    }
+    let path = dir.join(rel);
+    reject_symlink_ancestors_in_root(dir, &path).ok()?;
+    if is_xiris_template(&lower) {
+        let installed = manifest.addon_sha256.get(&lower)?;
+        if fs::symlink_metadata(&path).ok()?.permissions().readonly()
+            || !template_matches(Some(manifest), &lower, installed)
+        {
+            return None;
+        }
+        verify_file_sha256_hex(&path, installed).ok()?;
+    }
+    let meta = fs::symlink_metadata(&path).ok()?;
+    (meta.is_file() && !(is_release_binary(&lower) && meta.permissions().readonly())).then_some(path)
+}
 
 pub(super) fn stage_xiris_files(
     dir: &Path,
@@ -58,6 +143,10 @@ pub(super) fn stage_xiris_files(
         ));
     }
 
+    if let Some(parent) = dir.parent() {
+        crate::util::reject_if_symlink(parent)?;
+    }
+    reject_symlink_ancestors_in_root(dir, &dir.join("xiris-manifest.json"))?;
     let old_manifest: Option<XIrisManifest> = fs::read_to_string(dir.join("xiris-manifest.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
@@ -67,7 +156,9 @@ pub(super) fn stage_xiris_files(
 
     // Pass 1: Read and PE-validate ALL allowlisted archive payloads BEFORE touching any live file
     // so a corrupt/tampered binary never leaves a mixed-version install on disk.
-    let mut validated_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut validated_files = Vec::new();
+    let mut addon_sha256 = BTreeMap::new();
+    let manual = release.sha256.is_none();
     let mut saw_d3d8 = false;
     let mut saw_helper = false;
     for rel in &rel_files {
@@ -80,7 +171,8 @@ pub(super) fn stage_xiris_files(
         }
         let bytes = fs::read(src_root.join(rel))?;
         let lower = norm.to_ascii_lowercase();
-        if (lower.ends_with(".dll") || lower.ends_with(".exe")) && !is_valid_pe(&bytes) {
+        let binary = is_release_binary(&lower);
+        if binary && !is_valid_pe(&bytes) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Extracted XIris binary '{norm}' failed PE header validation."),
@@ -91,7 +183,22 @@ pub(super) fn stage_xiris_files(
         } else if lower == "xiris-helper.exe" || lower == "xiris/xiris-helper.exe" {
             saw_helper = true;
         }
-        validated_files.push((norm, bytes));
+        let staged_norm = match norm.rsplit_once('/') {
+            Some((dir_part, file_part)) => {
+                let fname = if file_part.eq_ignore_ascii_case("xiris-helper.exe") {
+                    "xiris-helper.exe"
+                } else {
+                    file_part
+                };
+                format!("{}/{fname}", dir_part.to_ascii_lowercase())
+            }
+            None if lower == "d3d8.dll" || lower == "xiris-helper.exe" => lower.clone(),
+            None => norm,
+        };
+        let dst = wrapper_path(dir, &staged_norm)?;
+        let actual = dst.strip_prefix(dir).map_err(io::Error::other)?;
+        let action = binary.then(|| release_binary(&dst, &bytes)).transpose()?;
+        validated_files.push((normalize_manifest_rel(actual), bytes, action));
     }
     if !saw_d3d8 || !saw_helper {
         return Err(io::Error::new(
@@ -106,31 +213,53 @@ pub(super) fn stage_xiris_files(
     sweep_stale_old_host_binaries(&dir.join("xiris"));
     let mut staged_rel_set = BTreeSet::new();
     let mut staged_rel_lower_set = BTreeSet::new();
-    for (norm, bytes) in validated_files {
-        let lower = norm.to_ascii_lowercase();
-        let staged_norm = match norm.rsplit_once('/') {
-            Some((dir_part, file_part)) => {
-                let fname = if file_part.eq_ignore_ascii_case("xiris-helper.exe") {
-                    "xiris-helper.exe"
-                } else {
-                    file_part
-                };
-                format!("{}/{fname}", dir_part.to_ascii_lowercase())
-            }
-            None if lower == "d3d8.dll" || lower == "xiris-helper.exe" => lower.clone(),
-            None => norm,
-        };
+    for (staged_norm, bytes, action) in validated_files {
+        let lower = staged_norm.to_ascii_lowercase();
         let dst = dir.join(Path::new(&staged_norm));
         if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
+            crate::util::create_dirs_confined(dir, parent)?;
         }
-        if lower.ends_with(".dll") || lower.ends_with(".exe") {
-            write_binary_resilient(&dst, &bytes)?;
+        if is_shader_cache(&lower) {
+            if dst.try_exists()? {
+                continue;
+            }
+            publish_graphics_file(&dst, &bytes)?;
+        } else if is_xiris_template(&lower) {
+            // Check the live file immediately before publication. A player may have
+            // edited it while the rest of the archive was being validated.
+            let installed = sha256_hex(&bytes);
+            if manual && !known_xiris_template(&lower, &installed) {
+                // Keep a player's own template on a fresh import. Never adopt it as
+                // stock, replace a destination with it, or sync it into a launch tool.
+                if !dst.try_exists()? {
+                    publish_graphics_file(&dst, &bytes)?;
+                }
+                continue;
+            }
+            if dst.try_exists()? {
+                let current = crate::util::sha256_file_hex(&dst)?;
+                if current != installed {
+                    if !template_matches(old_manifest.as_ref(), &lower, &current) {
+                        continue;
+                    }
+                    if fs::symlink_metadata(&dst)?.permissions().readonly() {
+                        // Retain the baseline for a later retry, but omit the stale file
+                        // from the active list so it cannot downgrade a tool's addon.
+                        addon_sha256.insert(lower, current);
+                        continue;
+                    }
+                    replace_graphics_file(&dst, &bytes, || {
+                        Ok(crate::util::sha256_file_hex(&dst)? == current)
+                    })?;
+                }
+            } else {
+                publish_graphics_file(&dst, &bytes)?;
+            }
+            addon_sha256.insert(lower.clone(), installed);
+        } else if let Some(action) = action {
+            install_release_binary(&dst, &bytes, action)?;
         } else {
             write_private_atomic(&dst, &bytes)?;
-        }
-        if lower == "xiris-helper.exe" || lower == "xiris/xiris-helper.exe" {
-            set_host_exec_permissions(&dst);
         }
         staged_rel_lower_set.insert(lower);
         staged_rel_set.insert(staged_norm);
@@ -139,22 +268,18 @@ pub(super) fn stage_xiris_files(
     // Prune files that belonged to an older XIris release and were dropped/renamed in the new
     // release, without touching user logs (`xiris*.log`), `shader-cache.bin`, or settings.
     // Match case-insensitively on Windows NTFS so filename-casing changes never delete new files.
-    if let Some(prev) = old_manifest {
-        for old_rel in prev.files {
+    if let Some(prev) = &old_manifest {
+        for old_rel in &prev.files {
+            let lower = old_rel.to_ascii_lowercase();
+            if is_xiris_template(&lower) && (manual || addon_sha256.contains_key(&lower)) {
+                continue;
+            }
             let still_present = if cfg!(windows) {
-                staged_rel_lower_set.contains(&old_rel.to_ascii_lowercase())
+                staged_rel_lower_set.contains(&lower)
             } else {
-                staged_rel_set.contains(&old_rel)
+                staged_rel_set.contains(old_rel)
             };
-            if still_present || old_rel.eq_ignore_ascii_case("shader-cache.bin") {
-                continue;
-            }
-            let rel_path = Path::new(&old_rel);
-            if !is_safe_relative_path(rel_path) {
-                continue;
-            }
-            let target = dir.join(rel_path);
-            if is_real_file(&target) {
+            if !still_present && let Some(target) = removable_manifest_file(dir, prev, old_rel) {
                 let _ = remove_file_or_rename_aside_if_locked(&target);
             }
         }
@@ -163,13 +288,17 @@ pub(super) fn stage_xiris_files(
     let host_bytes = fs::read(host_exe)?;
     let dst_host = dir.join("pol.exe");
     write_host_exe_resilient(&dst_host, &host_bytes)?;
-    sync_xiris_linux_helper(dir)?;
+    let linux_sha256 = old_manifest.map(|m| m.linux_sha256).unwrap_or_default();
+    #[cfg(not(windows))]
+    let linux_sha256 = linux::sync(dir, Some(linux_sha256))?;
 
     let manifest = XIrisManifest {
         version: release.tag.clone(),
         asset_name: release.asset_name.clone(),
         sha256: release.sha256.clone(),
         files: staged_rel_set.into_iter().collect(),
+        addon_sha256,
+        linux_sha256,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(io::Error::other)?;
     write_private_atomic(&dir.join("xiris-manifest.json"), &manifest_bytes)?;
@@ -178,6 +307,9 @@ pub(super) fn stage_xiris_files(
 
 fn rescue_subdir_logs(dir: &Path, subdir: &str) {
     let helper_dir = dir.join(subdir);
+    if !crate::util::is_real_dir(&helper_dir) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(&helper_dir) else {
         return;
     };
@@ -193,168 +325,14 @@ fn rescue_subdir_logs(dir: &Path, subdir: &str) {
             continue;
         }
         let dst = dir.join(name);
-        if fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink()) {
-            continue;
-        }
-        if fs::rename(&src, &dst).is_err()
-            && let Ok(bytes) = fs::read(&src)
-        {
-            let _ = write_private_atomic(&dst, &bytes);
-        }
+        // If the same log exists at the root, preserve both originals.
+        let _ = crate::util::move_new_file(&src, &dst);
     }
 }
 
-/// On Linux/Proton, stage our 32-bit `d3d12.dll` shim beside `d3d8.dll` and our 64-bit
-/// `d3d12.dll` shim beside `xiris-helper.exe`:
-/// - Modern `XIris v1.0.9+` layout (`xiris/xiris-helper.exe`): stages 64-bit `d3d12.dll` directly
-///   into `xiris/d3d12.dll` beside upstream 64-bit upscaling/denoiser DLLs and removes any legacy
-///   `linux-helper/` directory.
-/// - Legacy `XIris v1.0.0–v1.0.8` layout (`xiris-helper.exe` at root): stages `linux-helper/`
-///   containing 64-bit `d3d12.dll`, `xiris-helper.exe`, and hardlinked sibling 64-bit helper DLLs.
-fn sync_xiris_linux_helper(dir: &Path) -> io::Result<()> {
-    #[cfg(not(target_os = "windows"))]
-    {
-        use crate::util::sha256_file_hex;
-        use std::os::unix::fs::MetadataExt;
-
-        let nested_helper_dir = dir.join("xiris");
-        let nested_helper = nested_helper_dir.join("xiris-helper.exe");
-        let flat_helper = dir.join("xiris-helper.exe");
-        let has_nested = nested_helper.is_file();
-        let has_flat = flat_helper.is_file();
-        if !has_nested && !has_flat {
-            return Ok(());
-        }
-
-        // Both 32-bit and 64-bit shims speak the paired `Local\CrystalSBM_*` protocol; never stage
-        // a half-installed 32-bit `d3d12.dll` without its 64-bit peer.
-        if XIRIS_LINUX_D3D12_SHIM32.is_empty() || XIRIS_LINUX_D3D12_SHIM64.is_empty() {
-            for stale in [dir.join("d3d12.dll"), nested_helper_dir.join("d3d12.dll")] {
-                if is_real_file(&stale) {
-                    let _ = fs::remove_file(&stale);
-                }
-            }
-            let helper_dir = dir.join("linux-helper");
-            if helper_dir.is_dir() {
-                rescue_subdir_logs(dir, "linux-helper");
-                let _ = fs::remove_dir_all(&helper_dir);
-            }
-            return Ok(());
-        }
-
-        let shim32_dst = dir.join("d3d12.dll");
-        if fs::read(&shim32_dst).ok().as_deref() != Some(XIRIS_LINUX_D3D12_SHIM32) {
-            write_private_atomic(&shim32_dst, XIRIS_LINUX_D3D12_SHIM32)?;
-        }
-
-        if has_nested {
-            let shim64_dst = nested_helper_dir.join("d3d12.dll");
-            if fs::read(&shim64_dst).ok().as_deref() != Some(XIRIS_LINUX_D3D12_SHIM64) {
-                write_private_atomic(&shim64_dst, XIRIS_LINUX_D3D12_SHIM64)?;
-            }
-            let legacy_helper_dir = dir.join("linux-helper");
-            if legacy_helper_dir.is_dir() {
-                rescue_subdir_logs(dir, "linux-helper");
-                let _ = fs::remove_dir_all(&legacy_helper_dir);
-            }
-            return Ok(());
-        }
-
-        let helper_dir = dir.join("linux-helper");
-        fs::create_dir_all(&helper_dir)?;
-
-        let shim64_dst = helper_dir.join("d3d12.dll");
-        if fs::read(&shim64_dst).ok().as_deref() != Some(XIRIS_LINUX_D3D12_SHIM64) {
-            write_private_atomic(&shim64_dst, XIRIS_LINUX_D3D12_SHIM64)?;
-        }
-
-        let helper_bytes = fs::read(&flat_helper)?;
-        let helper_dst = helper_dir.join("xiris-helper.exe");
-        if fs::read(&helper_dst).ok().as_deref() != Some(helper_bytes.as_slice()) {
-            write_private_atomic(&helper_dst, &helper_bytes)?;
-            set_host_exec_permissions(&helper_dst);
-        }
-
-        // Mirror sibling helper DLLs (e.g. AMD FidelityFX FSR/FG, NVIDIA DLSS) beside
-        // `linux-helper/xiris-helper.exe` via zero-overhead hardlinks (size+hash-checked copy fallback).
-        let mut active_helper_dlls = BTreeSet::new();
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let src = entry.path();
-                let Ok(meta) = fs::symlink_metadata(&src) else {
-                    continue;
-                };
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    continue;
-                }
-                let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                let lower = name.to_ascii_lowercase();
-                if !lower.ends_with(".dll") || lower == "d3d8.dll" || lower == "d3d12.dll" {
-                    continue;
-                }
-                if !is_allowed_xiris_staged_file(name) {
-                    continue;
-                }
-                active_helper_dlls.insert(lower);
-                let dst = helper_dir.join(name);
-                let dst_meta = fs::symlink_metadata(&dst).ok();
-                if dst_meta.as_ref().is_some_and(|dm| {
-                    !dm.file_type().is_symlink()
-                        && dm.dev() == meta.dev()
-                        && dm.ino() == meta.ino()
-                }) {
-                    continue;
-                }
-                let tmp_link =
-                    helper_dir.join(format!(".{name}.{:016x}.lnk", rand::random::<u64>()));
-                if fs::hard_link(&src, &tmp_link).is_ok() {
-                    if fs::rename(&tmp_link, &dst).is_err() {
-                        let _ = fs::remove_file(&tmp_link);
-                    }
-                    continue;
-                }
-                let _ = fs::remove_file(&tmp_link);
-                let already_copied = dst_meta.as_ref().is_some_and(|dm| {
-                    !dm.file_type().is_symlink()
-                        && dm.is_file()
-                        && dm.len() == meta.len()
-                        && sha256_file_hex(&dst)
-                            .ok()
-                            .zip(sha256_file_hex(&src).ok())
-                            .is_some_and(|(a, b)| a == b)
-                });
-                if !already_copied {
-                    let bytes = fs::read(&src)?;
-                    write_private_atomic(&dst, &bytes)?;
-                }
-            }
-        }
-
-        // Prune stale companion DLLs inside `linux-helper/` removed by an XIris upgrade.
-        if let Ok(entries) = fs::read_dir(&helper_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                let lower = name.to_ascii_lowercase();
-                if lower.ends_with(".dll")
-                    && lower != "d3d12.dll"
-                    && !active_helper_dlls.contains(&lower)
-                {
-                    let _ = fs::remove_file(&path);
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = dir;
-    }
-    Ok(())
-}
+#[cfg(not(windows))]
+#[path = "xiris_linux.rs"]
+mod linux;
 
 /// Synchronize `pol.exe` inside the isolated `XIris` folder without touching any XIris binaries,
 /// logs, or shader cache.
@@ -362,51 +340,63 @@ pub fn sync_xiris_host(dir: &Path, source_host: &Path) -> io::Result<PathBuf> {
     if !xiris_installed(dir) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "Install XIris in Settings -> Graphics before launching with XIris.",
+            super::WrapperHostIssue::MissingRenderer("XIris"),
         ));
     }
     sweep_stale_old_host_binaries(dir);
-    sync_xiris_linux_helper(dir)?;
-    let dst = dir.join("pol.exe");
-    let expected = fs::read(source_host)?;
-    if fs::read(&dst).ok().as_deref() != Some(expected.as_slice()) {
-        write_host_exe_resilient(&dst, &expected)?;
-    }
-    Ok(dst)
+    #[cfg(not(windows))]
+    linux::sync(dir, None)?;
+    super::sync_host_copy(dir, source_host)
 }
 
-fn copy_lua_files(src_dir: &Path, dst_dir: &Path) -> io::Result<usize> {
-    if !src_dir.is_dir() {
+fn has_xiris_addon(tool_dir: &Path) -> bool {
+    resolve_real_subdir_ci(tool_dir, &["addons", "xiris"])
+        .is_some_and(|(dir, _)| is_real_file(&join_case_insensitive(&dir, "xiris.lua".as_ref())))
+}
+
+fn copy_xiris_addon(dir: &Path, source: &str, tool_dir: &Path) -> io::Result<usize> {
+    let (src, prefix) = resolve_real_subdir_ci(dir, &[source, "xiris"])
+        .filter(|(path, _)| is_real_file(&join_case_insensitive(path, "xiris.lua".as_ref())))
+        .ok_or_else(|| io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("XIris addon missing at '{}/{source}/xiris'", dir.display()),
+        ))?;
+    let is_lua = |rel: &Path| {
+        rel.components().count() == 1 && rel.extension().is_some_and(|e| e.eq_ignore_ascii_case("lua"))
+    };
+    for entry in fs::read_dir(&src)? {
+        let name = entry?.file_name();
+        let rel = normalize_manifest_rel(&prefix.join(&name));
+        if is_lua(Path::new(&name)) && !super::xiris::xiris_addon_template_valid(dir, &rel) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Kept local XIris addon. Could not verify '{rel}' as an unmodified release file."),
+            ));
+        }
+    }
+    if !crate::util::is_real_dir(tool_dir) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("XIris addon files missing at '{}'", src_dir.display()),
+            format!("Expected a real launch tool directory at '{}'", tool_dir.display()),
         ));
     }
-    fs::create_dir_all(dst_dir)?;
-    let mut copied = 0usize;
-    for entry in fs::read_dir(src_dir)? {
-        let entry = entry?;
-        let src_path = entry.path();
-        if !is_real_file(&src_path) {
-            continue;
-        }
-        let Some(name) = src_path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !name.to_ascii_lowercase().ends_with(".lua") {
-            continue;
-        }
-        let bytes = fs::read(&src_path)?;
-        write_private_atomic(&dst_dir.join(name), &bytes)?;
-        copied += 1;
-    }
-    if copied == 0 {
+    let addons = join_case_insensitive(tool_dir, "addons".as_ref());
+    let dst = join_case_insensitive(&addons, "xiris".as_ref());
+    let scope = if source == "windower" { "xiris:windower" } else { "xiris:ashita" };
+    let previous = super::xiris::xiris_legacy_template_hash(&format!("{source}/xiris/xiris.lua"))
+        .map(|digest| {
+            crate::util::addons::Previous::Verified(BTreeMap::from([
+                ("xiris.lua".to_string(), digest.to_owned()),
+            ]))
+        });
+    let report = crate::util::addons::protected_merge(&src, &dst, scope, previous, is_lua)?;
+    if let Some(path) = report.preserved {
         return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("No .lua files found in '{}'", src_dir.display()),
+            io::ErrorKind::AlreadyExists,
+            format!("Kept local XIris addon. Review '{}' before updating.", path.display()),
         ));
     }
-    Ok(copied)
+    Ok(report.copied)
 }
 
 /// Probe whether the XIris settings addon (`addons/xiris/xiris.lua`) is already present in the
@@ -416,10 +406,8 @@ pub fn xiris_addon_status(
     ashita_dir: Option<&Path>,
 ) -> XIrisAddonStatus {
     XIrisAddonStatus {
-        windower_installed: windower_dir
-            .is_some_and(|d| d.join("addons").join("xiris").join("xiris.lua").is_file()),
-        ashita_installed: ashita_dir
-            .is_some_and(|d| d.join("addons").join("xiris").join("xiris.lua").is_file()),
+        windower_installed: windower_dir.is_some_and(has_xiris_addon),
+        ashita_installed: ashita_dir.is_some_and(has_xiris_addon),
     }
 }
 
@@ -439,16 +427,12 @@ pub fn install_xiris_addons(
     }
     let mut installed = Vec::new();
     if let Some(wdir) = windower_dir {
-        let src = dir.join("windower").join("xiris");
-        let dst = wdir.join("addons").join("xiris");
-        copy_lua_files(&src, &dst)?;
-        installed.push("Windower 4 (auto-loaded · //xiris)".to_string());
+        copy_xiris_addon(&dir, "windower", wdir)?;
+        installed.push("Windower 4 (//xiris)".to_string());
     }
     if let Some(adir) = ashita_dir {
-        let src = dir.join("addons").join("xiris");
-        let dst = adir.join("addons").join("xiris");
-        copy_lua_files(&src, &dst)?;
-        installed.push("Ashita v4 (auto-loaded · /xiris)".to_string());
+        copy_xiris_addon(&dir, "addons", adir)?;
+        installed.push("Ashita v4 (/xiris)".to_string());
     }
     if installed.is_empty() {
         return Err(io::Error::new(
@@ -463,25 +447,21 @@ pub(super) fn refresh_existing_xiris_addons(
     dir: &Path,
     windower_dir: Option<&Path>,
     ashita_dir: Option<&Path>,
-) -> Vec<&'static str> {
+) -> (Vec<&'static str>, Vec<String>) {
     let mut refreshed = Vec::new();
-    if let Some(wdir) = windower_dir {
-        let dst = wdir.join("addons").join("xiris");
-        if dst.join("xiris.lua").is_file()
-            && copy_lua_files(&dir.join("windower").join("xiris"), &dst).is_ok()
-        {
-            refreshed.push("Windower 4");
+    let mut warnings = Vec::new();
+    for (tool, source, target) in [
+        ("Windower 4", "windower", windower_dir),
+        ("Ashita v4", "addons", ashita_dir),
+    ] {
+        let Some(target) = target.filter(|d| has_xiris_addon(d)) else { continue };
+        match copy_xiris_addon(dir, source, target) {
+            Ok(0) => {}
+            Ok(_) => refreshed.push(tool),
+            Err(err) => warnings.push(format!("{tool} · {err}")),
         }
     }
-    if let Some(adir) = ashita_dir {
-        let dst = adir.join("addons").join("xiris");
-        if dst.join("xiris.lua").is_file()
-            && copy_lua_files(&dir.join("addons").join("xiris"), &dst).is_ok()
-        {
-            refreshed.push("Ashita v4");
-        }
-    }
-    refreshed
+    (refreshed, warnings)
 }
 
 /// Download, SHA-256 verify, and stage the latest official `XIris` release from
@@ -515,19 +495,31 @@ pub fn install_xiris_with_progress(
         }
     };
 
+    // Beta 6 skipped nested data files. A manual copy can also be missing templates.
+    let needs_data = release.tag.eq_ignore_ascii_case("v1.0.21")
+        && [
+            "xiris/material-labels.bin",
+            "xiris/material-labels-NextHD.bin",
+            "addons/xiris/xiris.lua",
+            "windower/xiris/xiris.lua",
+        ]
+        .iter()
+        .any(|rel| !wrapper_path(&dir, rel).is_ok_and(|path| is_real_file(&path)));
     if already_installed
+        && !needs_data
         && installed_ver
             .as_deref()
             .is_some_and(|v| v.eq_ignore_ascii_case(&release.tag))
     {
         on_progress("Syncing host binary…", 85);
         let _ = sync_xiris_host(&dir, host_exe)?;
-        let refreshed_addons = refresh_existing_xiris_addons(&dir, windower_dir, ashita_dir);
+        let (refreshed_addons, addon_warnings) = refresh_existing_xiris_addons(&dir, windower_dir, ashita_dir);
         on_progress(&format!("XIris {} ready", release.tag), 100);
         return Ok(XIrisInstallOutcome {
             dir,
             version: release.tag,
             refreshed_addons,
+            addon_warnings,
         });
     }
 
@@ -576,18 +568,19 @@ pub fn install_xiris_with_progress(
     stage_xiris_files(&dir, host_exe, &unpacked, &release)?;
     drop(stage);
 
-    let refreshed_addons = refresh_existing_xiris_addons(&dir, windower_dir, ashita_dir);
+    let (refreshed_addons, addon_warnings) = refresh_existing_xiris_addons(&dir, windower_dir, ashita_dir);
     on_progress(&format!("XIris {} ready", release.tag), 100);
     Ok(XIrisInstallOutcome {
         dir,
         version: release.tag,
         refreshed_addons,
+        addon_warnings,
     })
 }
 
 /// Copy safe non-binary user customizations (`lamp-places.txt`, `vr-settings.ini`,
 /// `xiris/settings/*`) from a manual `XIris` directory into Crystal's managed `XIris` folder
-/// without modifying the source folder or following symlinks.
+/// without changing the source, following links, or replacing a player's settings.
 fn copy_manual_xiris_user_files(src_root: &Path, dst_dir: &Path) {
     const MAX_USER_TEXT_BYTES: u64 = 16 * 1024 * 1024;
     const MAX_SETTINGS_FILES: usize = 64;
@@ -600,7 +593,7 @@ fn copy_manual_xiris_user_files(src_root: &Path, dst_dir: &Path) {
             && meta.len() <= MAX_USER_TEXT_BYTES
             && let Ok(bytes) = fs::read(&src)
         {
-            let _ = write_private_atomic(&dst_dir.join(name), &bytes);
+            let _ = publish_graphics_file(&dst_dir.join(name), &bytes);
         }
     }
 
@@ -608,7 +601,9 @@ fn copy_manual_xiris_user_files(src_root: &Path, dst_dir: &Path) {
         && let Ok(entries) = fs::read_dir(&src_settings)
     {
         let dst_settings = dst_dir.join("xiris").join("settings");
-        let _ = fs::create_dir_all(&dst_settings);
+        if crate::util::create_dirs_confined(dst_dir, &dst_settings).is_err() {
+            return;
+        }
         let mut copied = 0usize;
         for entry in entries.flatten() {
             if copied >= MAX_SETTINGS_FILES {
@@ -637,7 +632,7 @@ fn copy_manual_xiris_user_files(src_root: &Path, dst_dir: &Path) {
                 continue;
             }
             if let Ok(bytes) = fs::read(&src_file) {
-                let _ = write_private_atomic(&dst_settings.join(name), &bytes);
+                let _ = publish_graphics_file(&dst_settings.join(name), &bytes);
                 copied += 1;
             }
         }
@@ -667,11 +662,12 @@ pub fn import_xiris_from_dir(
     if paths_refer_to_same_dir(&src_root, &dst_dir) {
         let _ = sync_xiris_host(&dst_dir, host_exe)?;
         let version = xiris_installed_version(data_dir).unwrap_or_else(|| "manual".into());
-        let refreshed_addons = refresh_existing_xiris_addons(&dst_dir, windower_dir, ashita_dir);
+        let (refreshed_addons, addon_warnings) = refresh_existing_xiris_addons(&dst_dir, windower_dir, ashita_dir);
         return Ok(XIrisInstallOutcome {
             dir: dst_dir,
             version,
             refreshed_addons,
+            addon_warnings,
         });
     }
 
@@ -693,11 +689,12 @@ pub fn import_xiris_from_dir(
     };
     stage_xiris_files(&dst_dir, host_exe, &src_root, &release)?;
     copy_manual_xiris_user_files(&src_root, &dst_dir);
-    let refreshed_addons = refresh_existing_xiris_addons(&dst_dir, windower_dir, ashita_dir);
+    let (refreshed_addons, addon_warnings) = refresh_existing_xiris_addons(&dst_dir, windower_dir, ashita_dir);
     Ok(XIrisInstallOutcome {
         dir: dst_dir,
         version: existing_ver,
         refreshed_addons,
+        addon_warnings,
     })
 }
 
@@ -727,30 +724,27 @@ pub fn remove_xiris(data_dir: &Path) -> io::Result<()> {
     if !dir.is_dir() {
         return Ok(());
     }
+    reject_symlink_ancestors_in_root(data_dir, &dir.join("xiris"))?;
+    reject_symlink_ancestors_in_root(&dir, &dir.join("linux-helper"))?;
     sweep_stale_old_host_binaries(&dir);
     sweep_stale_old_host_binaries(&dir.join("xiris"));
     rescue_subdir_logs(&dir, "linux-helper");
     rescue_subdir_logs(&dir, "xiris");
-    if let Ok(raw) = fs::read_to_string(dir.join("xiris-manifest.json"))
-        && let Ok(manifest) = serde_json::from_str::<XIrisManifest>(&raw)
-    {
-        for rel in manifest.files {
-            let rel_low = rel.replace('\\', "/").to_ascii_lowercase();
-            if rel_low == "shader-cache.bin" || rel_low.starts_with("xiris/settings/") {
-                continue;
-            }
-            let p = Path::new(&rel);
-            if is_safe_relative_path(p) {
-                let full = dir.join(p);
-                if is_real_file(&full) {
-                    remove_file_or_rename_aside_if_locked(&full)?;
-                }
+    let manifest = is_real_file(&dir.join("xiris-manifest.json"))
+        .then(|| fs::read(dir.join("xiris-manifest.json")).ok())
+        .flatten()
+        .and_then(|raw| serde_json::from_slice::<XIrisManifest>(&raw).ok());
+    #[cfg(not(windows))]
+    linux::remove(&dir, manifest.as_ref());
+    if let Some(manifest) = manifest {
+        for rel in &manifest.files {
+            if let Some(path) = removable_manifest_file(&dir, &manifest, rel) {
+                remove_file_or_rename_aside_if_locked(&path)?;
             }
         }
     }
     for name in [
         "d3d8.dll",
-        "d3d12.dll",
         "xiris-helper.exe",
         "amd_fidelityfx_denoiser_dx12.dll",
         "amd_fidelityfx_loader_dx12.dll",
@@ -768,7 +762,6 @@ pub fn remove_xiris(data_dir: &Path) -> io::Result<()> {
         "README.md",
         "CHANGELOG.md",
         "CREDITS.md",
-        "xiris/d3d12.dll",
         "xiris/xiris-helper.exe",
         "xiris/amd_fidelityfx_denoiser_dx12.dll",
         "xiris/amd_fidelityfx_loader_dx12.dll",
@@ -780,19 +773,18 @@ pub fn remove_xiris(data_dir: &Path) -> io::Result<()> {
         "xiris/dxcompiler.dll",
         "xiris/dxil.dll",
     ] {
-        let p = dir.join(name);
-        if fs::symlink_metadata(&p).is_ok() {
+        let p = wrapper_path(&dir, name)?;
+        if let Ok(meta) = fs::symlink_metadata(&p)
+            && !(is_release_binary(name) && meta.permissions().readonly())
+        {
             remove_file_or_rename_aside_if_locked(&p)?;
         }
     }
-    let linux_helper = dir.join("linux-helper");
-    if linux_helper.is_dir() {
-        let _ = fs::remove_dir_all(&linux_helper);
-    }
+    let _ = fs::remove_dir(dir.join("linux-helper"));
     // Prune ONLY empty directories bottom-up so user settings under `xiris/settings/` and any
     // other user files survive unharmed.
     for sub in ["xiris", "addons", "windower", "licenses", "shaders"] {
-        remove_empty_dirs_bottom_up(&dir.join(sub));
+        remove_empty_dirs_bottom_up(&join_case_insensitive(&dir, sub.as_ref()));
     }
     let _ = fs::remove_dir(&dir);
     Ok(())

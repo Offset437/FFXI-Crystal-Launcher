@@ -1,3 +1,4 @@
+use crate::runtime::ClosePrompt;
 use crate::theme::SkylineTheme;
 use crate::widgets::{
     action_btn, bold_txt, card, danger_btn, hbetween, hstack, icon, icon_btn, modal_shell,
@@ -53,6 +54,9 @@ pub fn render_connection_activity_modal(
             }
             Some(InstallUpdateStatus::Checking) => {
                 (t("Checking patch server…").into(), false, t("Checking…").into(), true)
+            }
+            Some(InstallUpdateStatus::RegistrationFailed) => {
+                (t("Files verified · Registration failed").into(), true, t("Repair failed").into(), false)
             }
             Some(InstallUpdateStatus::Error(err)) => {
                 (redact_sensitive_text(err, snap), true, t("Check unavailable").into(), false)
@@ -226,25 +230,29 @@ pub fn render_connection_activity_modal(
     )
 }
 
-pub fn render_close_confirm_modal(
+pub(crate) fn render_close_confirm_modal(
     snap: &AppSnapshot,
+    prompt: &ClosePrompt,
     theme: SkylineTheme,
     cx: &mut Context<CrystalApp>,
 ) -> impl IntoElement {
-    let running = snap.running_count;
-    let verifying = snap.update_job.as_ref().is_some_and(|j| j.active);
-    let installing = snap.install_job.as_ref().is_some_and(|j| j.active);
-    let tool_or_prereq = crate::runtime::has_active_tool_or_update_task(snap);
-    let body = if running > 0 && (verifying || installing || tool_or_prereq) {
-        fmt::close_running_and_bg(running)
-    } else if running > 0 {
-        fmt::close_running_only(running)
-    } else if installing {
-        t("An official FFXI download or setup task is in progress. Downloads resume automatically if you close now.").into()
-    } else if tool_or_prereq {
-        t("A prerequisite or launch-tool setup task is currently running. Wait for it to finish or cancel before closing.").into()
-    } else {
-        t("File verification is currently in progress. Wait for it to finish or cancel before closing.").into()
+    let (title, body) = match prompt {
+        ClosePrompt::Waiting { games, .. } if snap.accounts.iter().any(|acc| {
+            acc.shutting_down && games.contains(&acc.id)
+                && acc.telemetry.game_shutdown == Some(crystal_ipc::GameShutdown::Manual)
+        }) => (
+            t("FFXI needs your input"),
+            t("Use the exit menu or type /shutdown in the affected game. Choose “Keep launcher open” to check the accounts.").to_owned(),
+        ),
+        ClosePrompt::Waiting { .. } => (
+            t("Waiting for FFXI to close"),
+            t("FFXI can take 30 seconds to close. Crystal will quit if no other tasks are running. Choose “Keep launcher open” to cancel automatic quit.").to_owned(),
+        ),
+        ClosePrompt::Stopped => (
+            t("Automatic quit stopped"),
+            t("Choose “Keep launcher open” to check any remaining games, or “Close now” to close only Crystal.").to_owned(),
+        ),
+        ClosePrompt::Confirm(_) => (t("Close the launcher?"), crate::runtime::close_confirmation_message(snap)),
     };
 
     modal_shell(
@@ -252,7 +260,7 @@ pub fn render_close_confirm_modal(
         520.0,
         theme,
         cx.listener(|this, _, _, cx| {
-            this.close_confirm_open = false;
+            this.close_prompt = None;
             cx.notify();
         }),
         vstack(18.0)
@@ -279,8 +287,15 @@ pub fn render_close_confirm_modal(
                         vstack(4.0)
                             .flex_1()
                             .min_w_0()
-                            .child(bold_txt(16.0, theme.ink, t("Close the launcher?")))
-                            .child(txt(13.0, theme.sub, body)),
+                            .child(bold_txt(16.0, theme.ink, title))
+                            .child(txt(13.0, theme.sub, body))
+                            .when(snap.has_pending_sign_ins(), |col| {
+                                col.child(txt(
+                                    13.0,
+                                    theme.warn,
+                                    t("Unsaved sign-in changes will be lost on quit."),
+                                ))
+                            }),
                     ),
             )
             .child(
@@ -288,10 +303,10 @@ pub fn render_close_confirm_modal(
                     .flex_wrap()
                     .justify_end()
                     .child(action_btn("close-keep-open", t("Keep launcher open"), false, theme, cx.listener(|this, _, _, cx| {
-                        this.close_confirm_open = false;
+                        this.close_prompt = None;
                         cx.notify();
                     })).whitespace_nowrap())
-                    .when(running > 0, |el| {
+                    .when(matches!(prompt, ClosePrompt::Confirm(_)) && snap.shutdown_all.count > 0, |el| {
                         el.child(action_btn("close-games-quit", t("Close games & quit"), false, theme, cx.listener(|this, _, _, cx| {
                             this.quit_launcher(true, cx);
                         })).whitespace_nowrap())
@@ -305,10 +320,12 @@ pub fn render_close_confirm_modal(
 
 pub fn render_delete_confirm_modal(
     acc: &crystal_core::AccountView,
+    game_open: bool,
     theme: SkylineTheme,
     cx: &mut Context<CrystalApp>,
 ) -> impl IntoElement {
     let idx = acc.index;
+    let id = acc.id.clone();
     modal_shell(
         "delete-confirm",
         430.0,
@@ -321,7 +338,11 @@ pub fn render_delete_confirm_modal(
             .child(
                 vstack(6.0)
                     .child(bold_txt(16.5, theme.ink, fmt::delete_confirm(&acc.display_name)))
-                    .child(txt(13.0, theme.sub, t("This removes its saved sign-in details and launcher choices. Game files and account data folders are kept."))),
+                    .child(txt(13.0, theme.sub, if game_open {
+                        t("Close the game before deleting this account.")
+                    } else {
+                        t("This removes its saved sign-in details and launcher choices. Game files and account data folders are kept.")
+                    })),
             )
             .child(
                 hstack(8.0)
@@ -330,11 +351,21 @@ pub fn render_delete_confirm_modal(
                         this.delete_confirm_idx = None;
                         cx.notify();
                     })))
-                    .child(danger_btn("delete-acc-confirm", t("Delete account"), theme, cx.listener(move |this, _, _, cx| {
+                    .when(!game_open, |el| el.child(danger_btn("delete-acc-confirm", t("Delete account"), theme, cx.listener(move |this, _, _, cx| {
                         this.delete_confirm_idx = None;
-                        this.dispatch(EngineAction::RemoveAccount(idx), cx);
-                        this.close_sheet(cx);
-                    }))),
+                        if this.engine.snapshot().accounts.get(idx).is_some_and(|a| a.id == id) {
+                            this.dispatch(EngineAction::RemoveAccount(idx), cx);
+                        }
+                        if !this.engine.snapshot().accounts.iter().any(|a| a.id == id) {
+                            this.close_sheet(cx);
+                        } else {
+                            this.flash_feedback(
+                                crate::FeedbackTone::Warn,
+                                t("Account kept. Check Home and Logs for details."),
+                                cx,
+                            );
+                        }
+                    })))),
             ),
     )
 }

@@ -8,6 +8,7 @@ use crate::windower_init::{
     ensure_windower_default_files, find_file_case_insensitive, scan_windower_init_loads,
     strip_dll_suffix,
 };
+use crystal_ipc::windower_xml::{self, AutoloadNode, Profile};
 use crystal_ipc::{GraphicsWrapper, LaunchSpec, Region, ServerTarget};
 use std::path::Path;
 
@@ -141,140 +142,36 @@ pub fn strip_xml_comments(xml: &str) -> String {
     out
 }
 
-/// Extract text inside `<tag>...</tag>` (case-insensitive tag match).
-fn extract_tag_value(xml: &str, tag: &str) -> Option<String> {
-    let lower = xml.to_ascii_lowercase();
-    let open = format!("<{}>", tag.to_ascii_lowercase());
-    let close = format!("</{}>", tag.to_ascii_lowercase());
-    let start = lower.find(&open)? + open.len();
-    let end = lower[start..].find(&close)? + start;
-    Some(xml[start..end].trim().to_string())
-}
-
-/// Extract all `<tag>...</tag>` occurrences inside an XML slice.
-fn extract_all_tag_values(xml: &str, tag: &str) -> Vec<String> {
-    let lower = xml.to_ascii_lowercase();
-    let open = format!("<{}>", tag.to_ascii_lowercase());
-    let close = format!("</{}>", tag.to_ascii_lowercase());
-    let mut results = Vec::new();
-    let mut cursor = 0;
-    while let Some(rel_open) = lower[cursor..].find(&open) {
-        let start = cursor + rel_open + open.len();
-        let Some(rel_close) = lower[start..].find(&close) else {
-            break;
-        };
-        let val = xml[start..start + rel_close].trim();
-        if !val.is_empty() {
-            results.push(val.to_string());
-        }
-        cursor = start + rel_close + close.len();
-    }
-    results
-}
-
-fn extract_attr_value<'a>(header: &'a str, attr: &str) -> Option<&'a str> {
-    let lower = header.to_ascii_lowercase();
-    let mut cursor = 0;
-    while let Some(rel) = lower[cursor..].find(attr) {
-        let pos = cursor + rel;
-        let before_ok = pos == 0 || header.as_bytes()[pos - 1].is_ascii_whitespace();
-        let after = &header[pos + attr.len()..];
-        let trimmed = after.trim_start();
-        if before_ok && let Some(after_eq) = trimmed.strip_prefix('=') {
-            let val_start = after_eq.trim_start();
-            if let Some(q) = val_start.chars().next()
-                && (q == '"' || q == '\'')
-            {
-                let rest = &val_start[1..];
-                if let Some(end) = rest.find(q) {
-                    return Some(&rest[..end]);
-                }
-            }
-        }
-        cursor = pos + attr.len();
-    }
-    None
-}
-
-/// Locate both the default `<profile name="">` block and (when requested and non-empty) the
-/// exact case-insensitive named `<profile name="X">` block, handling `<profiles>` tag boundaries
-/// and self-closing `<profile ... />` tags cleanly.
-fn extract_profile_blocks<'a>(
-    xml: &'a str,
-    wanted_name: Option<&str>,
-) -> (Option<&'a str>, Option<(String, &'a str)>) {
-    let lower = xml.to_ascii_lowercase();
-    let mut cursor = 0;
-    let mut default_block: Option<&'a str> = None;
-    let mut named_block: Option<(String, &'a str)> = None;
-    let wanted_norm = wanted_name.map(|s| s.trim()).unwrap_or("");
-
-    while let Some(rel) = lower[cursor..].find("<profile") {
-        let tag_start = cursor + rel;
-        let boundary = lower.as_bytes().get(tag_start + "<profile".len()).copied();
-        if !matches!(boundary, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
-            // Skip `<profiles>` container tags without matching them as `<profile>`.
-            cursor = tag_start + "<profile".len();
-            continue;
-        }
-        let Some(gt_rel) = xml[tag_start..].find('>') else {
-            break;
-        };
-        let header = &xml[tag_start..tag_start + gt_rel + 1];
-        let after_header = tag_start + gt_rel + 1;
-        let is_self_closing = header[..header.len() - 1].trim_end().ends_with('/');
-
-        let (body, next_cursor) = if is_self_closing {
-            ("", after_header)
-        } else {
-            let Some(close_rel) = lower[after_header..].find("</profile>") else {
-                break;
-            };
-            (
-                &xml[after_header..after_header + close_rel],
-                after_header + close_rel + "</profile>".len(),
-            )
-        };
-
-        let name = extract_attr_value(header, "name").unwrap_or("");
-        if name.is_empty() && default_block.is_none() {
-            default_block = Some(body);
-        } else if !wanted_norm.is_empty()
-            && named_block.is_none()
-            && name.eq_ignore_ascii_case(wanted_norm)
-        {
-            named_block = Some((name.to_string(), body));
-        }
-
-        cursor = next_cursor;
-    }
-
-    (default_block, named_block)
+fn settings_text(raw: &str) -> Option<String> {
+    let text = strip_xml_comments(raw);
+    let text = text.trim();
+    (!text.is_empty() && !text.contains('<')).then(|| text.to_string())
 }
 
 /// Overlay all tags present inside one `<profile>` XML body onto `out`, preserving inherited
 /// fields from `<profile name="">` whenever a tag is omitted.
-fn apply_profile_block(out: &mut ParsedWindowerSettings, body: &str) {
-    let tag_num = |name: &str| extract_tag_value(body, name).and_then(|s| s.parse().ok());
-    let tag_bool = |name: &str| extract_tag_value(body, name).map(|v| v.eq_ignore_ascii_case("true"));
+fn apply_profile_block(out: &mut ParsedWindowerSettings, profile: &Profile<'_>) {
+    let read = |name: &str| profile.value(name).and_then(settings_text);
+    let tag_num = |name: &str| read(name).and_then(|s| s.parse().ok());
+    let tag_bool = |name: &str| read(name).map(|v| v.eq_ignore_ascii_case("true"));
 
-    if let Some(v) = extract_tag_value(body, "consolekey").filter(|v| !v.is_empty()) {
+    if let Some(v) = read("consolekey").filter(|v| !v.is_empty()) {
         out.console_key = v;
     }
-    if let Some(v) = extract_tag_value(body, "initcommand").filter(|v| !v.is_empty()) {
+    if let Some(v) = read("initcommand") {
         out.init_command = v;
     }
     if let Some(v) = tag_num("width") { out.width = Some(v); }
     if let Some(v) = tag_num("height") { out.height = Some(v); }
     if let Some(v) = tag_num("uiwidth") { out.ui_width = Some(v); }
     if let Some(v) = tag_num("uiheight") { out.ui_height = Some(v); }
-    if let Some(v) = extract_tag_value(body, "uiscale").and_then(|s| s.parse().ok()) {
+    if let Some(v) = read("uiscale").and_then(|s| s.parse().ok()) {
         out.ui_scale = Some(v);
     }
     if let Some(v) = tag_num("x") { out.x_position = Some(v); }
     if let Some(v) = tag_num("y") { out.y_position = Some(v); }
 
-    if let Some(mode) = extract_tag_value(body, "windowmode") {
+    if let Some(mode) = read("windowmode") {
         out.window_mode = Some(match mode.to_ascii_lowercase().as_str() {
             "fullscreen" => WindowerWindowMode::Fullscreen,
             "borderless" | "borderlesswindowed" => WindowerWindowMode::Borderless,
@@ -294,9 +191,12 @@ pub fn parse_windower_settings_xml(
     raw_xml: &str,
     requested_profile: Option<&str>,
 ) -> ParsedWindowerSettings {
-    let xml = strip_xml_comments(raw_xml);
+    let xml = windower_xml::parse(raw_xml).unwrap_or_default();
     let mut out = ParsedWindowerSettings {
-        branch: extract_tag_value(&xml, "branch").unwrap_or_else(|| "stable".into()),
+        branch: xml
+            .branch
+            .and_then(settings_text)
+            .unwrap_or_else(|| "stable".into()),
         profile_name: requested_profile.unwrap_or("").to_string(),
         console_key: "Insert".into(),
         increase_account_limit: true,
@@ -305,19 +205,25 @@ pub fn parse_windower_settings_xml(
         ..Default::default()
     };
 
-    if let Some(autoload) = extract_tag_value(&xml, "autoload") {
-        out.plugins = extract_all_tag_values(&autoload, "plugin");
-        out.addons = extract_all_tag_values(&autoload, "addon");
+    for node in xml.nodes {
+        match node {
+            AutoloadNode::Plugin(name, _) => out.plugins.extend(settings_text(name)),
+            AutoloadNode::Addon(name, _) => out.addons.extend(settings_text(name)),
+            AutoloadNode::Verbatim(_) => {}
+        }
     }
-
-    let (default_body, named_block) = extract_profile_blocks(&xml, requested_profile);
-    if let Some(def_body) = default_body {
+    if let Some(profile) = xml.profiles.iter().find(|p| p.name().is_empty()) {
         out.profile_name.clear();
-        apply_profile_block(&mut out, def_body);
+        apply_profile_block(&mut out, profile);
     }
-    if let Some((matched_name, named_body)) = named_block {
-        out.profile_name = matched_name;
-        apply_profile_block(&mut out, named_body);
+    if let Some(wanted) = requested_profile.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(profile) = xml
+            .profiles
+            .iter()
+            .find(|p| p.name().eq_ignore_ascii_case(wanted))
+    {
+        out.profile_name = profile.name().to_string();
+        apply_profile_block(&mut out, profile);
     }
 
     out
@@ -411,12 +317,28 @@ impl WindowerDisplaySync {
     }
 }
 
+pub(crate) struct Startup {
+    pub fastcs_with_config: bool,
+    pub check_config_start: bool,
+}
+
+// Check the original profile before init-script filtering, deduplication or
+// implicit LuaCore loading. Leave custom command and plugin sequences alone.
+fn simple_config_start(settings: &ParsedWindowerSettings) -> bool {
+    settings.init_command.is_empty()
+        && matches!(settings.plugins.as_slice(), [first, second]
+            if strip_dll_suffix(first).eq_ignore_ascii_case("Config")
+                && strip_dll_suffix(second).eq_ignore_ascii_case("LuaCore"))
+        && matches!(settings.addons.as_slice(), [addon] if addon.eq_ignore_ascii_case("Sage"))
+}
+
 /// Build a fully populated `WindowerSettingsMmf` and its companion `WindowerDisplaySync`
 /// (retaining raw unmasked `<alwaysenablegamepad>`) from a `LaunchSpec` + Windower's `settings.xml`.
+/// Startup describes the request. It cannot prove the plugins loaded.
 pub fn build_windower_mmf_with_sync(
     spec: &LaunchSpec,
     windower_dir: &Path,
-) -> (Box<WindowerSettingsMmf>, WindowerDisplaySync) {
+) -> (Box<WindowerSettingsMmf>, WindowerDisplaySync, Startup) {
     ensure_windower_default_files(windower_dir);
     let parsed = find_file_case_insensitive(windower_dir, &["settings.xml"])
         .and_then(|xml_path| {
@@ -443,36 +365,21 @@ pub fn build_windower_mmf_with_sync(
             .or_else(|| read_hklm_ffxi_dword(region, key))
             .unwrap_or(default)
     };
-    let cfg_w = cfg_dw("0001", 1280) as i32;
-    let cfg_h = cfg_dw("0002", 720) as i32;
     let cfg_win_mode = cfg_dw("0034", 1);
 
-    let width = spec
-        .virtual_config
-        .window_size
-        .map(|(w, _)| w as i32)
-        .or(parsed.width)
-        .unwrap_or(cfg_w)
-        .max(640);
-    let height = spec
-        .virtual_config
-        .window_size
-        .map(|(_, h)| h as i32)
-        .or(parsed.height)
-        .unwrap_or(cfg_h)
-        .max(480);
+    let cfg = &spec.virtual_config;
+    let (width, height) = cfg.windower_window_size(
+        (parsed.width.map(|w| w as u32), parsed.height.map(|h| h as u32)),
+        cfg.window_size,
+        (cfg_dw("0001", 1280), cfg_dw("0002", 720)),
+    );
+    let (ui_width, ui_height) = cfg.windower_menu_size(
+        (width, height),
+        parsed.ui_width.zip(parsed.ui_height).map(|(w, h)| (w as u32, h as u32)),
+        parsed.ui_scale.unwrap_or(1.0),
+    );
 
-    let (ui_width, ui_height) = match (parsed.ui_width, parsed.ui_height) {
-        (Some(uw), Some(uh)) => (uw, uh),
-        _ => {
-            let scale = parsed.ui_scale.unwrap_or(1.0).clamp(0.5, 4.0);
-            (
-                ((width as f32) / scale).round() as i32,
-                ((height as f32) / scale).round() as i32,
-            )
-        }
-    };
-
+    let check_config_start = simple_config_start(&parsed);
     // Scan `<initcommand>` + `scripts/init.txt` (+ confined `exec` chains) so `scripts/init.txt`
     // is authoritative: preserve exact `<autoload>` order while deduplicating anything loaded in
     // init scripts so packet-hook ordering is never preempted.
@@ -550,10 +457,10 @@ pub fn build_windower_mmf_with_sync(
     write_utf16_field(&mut mmf.console_key, &parsed.console_key);
 
     mmf.region = region.area_code();
-    mmf.width = width;
-    mmf.height = height;
-    mmf.ui_width = ui_width;
-    mmf.ui_height = ui_height;
+    mmf.width = width as i32;
+    mmf.height = height as i32;
+    mmf.ui_width = ui_width as i32;
+    mmf.ui_height = ui_height as i32;
     mmf.x_position = spec
         .virtual_config
         .window_pos
@@ -591,7 +498,9 @@ pub fn build_windower_mmf_with_sync(
 
     let display_sync =
         WindowerDisplaySync::from_mmf_with_raw_gamepad(&mmf, parsed.always_enable_gamepad);
-    (mmf, display_sync)
+    let fastcs = init_loads.loads_addon("FastCS") || addons.iter().any(|a| a.eq_ignore_ascii_case("FastCS"));
+    let config = init_loads.loads_plugin("Config") || plugins.iter().any(|p| p.eq_ignore_ascii_case("Config"));
+    (mmf, display_sync, Startup { fastcs_with_config: fastcs && config, check_config_start })
 }
 
 #[cfg(test)]
@@ -607,9 +516,10 @@ pub mod win32 {
     use crystal_ipc::zeroize_byte_slice;
     use std::ffi::{c_void, CStr};
     use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+    use std::time::Instant;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER,
-        HANDLE, INVALID_HANDLE_VALUE,
+        HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -622,11 +532,161 @@ pub mod win32 {
         CreateEventW, CreateMutexA, GetCurrentProcess, GetCurrentProcessId, ReleaseMutex,
         ResetEvent, WaitForSingleObject,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MsgWaitForMultipleObjectsEx, PeekMessageW, MSG, MWMO_INPUTAVAILABLE, PM_NOREMOVE,
+        PM_NOYIELD, PM_QS_SENDMESSAGE, QS_SENDMESSAGE,
+    };
 
     const CP_ACP: u32 = 0;
     const LOCK_NAME: &[u8] = b"Local\\CrystalWindowerMmfLock\0";
     const WAIT_OBJECT_0: u32 = 0x0000_0000;
     const WAIT_ABANDONED: u32 = 0x0000_0080;
+
+    // When a different UMU container owns the prefix, Wine can deny even a
+    // snapshot of this process. Windower then tries to use a missing module.
+    // Check only the operation it needs. Never inspect another process.
+    fn own_module_list_denied() -> bool {
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Module32First, MODULEENTRY32, TH32CS_SNAPMODULE,
+        };
+
+        // SAFETY: the snapshot is scoped to the current process. The output
+        // buffer has its required size and we close every successful handle.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+            if snapshot == INVALID_HANDLE_VALUE {
+                return GetLastError() == ERROR_ACCESS_DENIED;
+            }
+            let mut entry: MODULEENTRY32 = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<MODULEENTRY32>() as u32;
+            let denied = Module32First(snapshot, &mut entry) == 0 && GetLastError() == ERROR_ACCESS_DENIED;
+            CloseHandle(snapshot);
+            denied
+        }
+    }
+
+    pub(crate) fn check_wine_session(spec: &LaunchSpec) -> Result<(), String> {
+        if spec.hook == crystal_ipc::HookLayer::Windower4
+            && crate::win32_util::win::is_running_under_wine()
+            && spec.hook_dll_path.as_deref().is_some_and(|p| Path::new(p).is_file())
+            // Require two matching denials. Transient loader errors are not a conflict.
+            && (0..2).all(|_| own_module_list_denied())
+        {
+            return Err(crystal_ipc::WINDOWER_WINE_ERROR.into());
+        }
+        Ok(())
+    }
+
+    // On a cold Windows launch the initialization thread can still be
+    // working at ten seconds. Only a private event can wait longer without
+    // holding up clients queued on Windower's shared settings lock.
+    fn signal_budget_ms(private_event: bool, wine: bool) -> u32 {
+        if private_event && !wine { 30_000 } else { 10_000 }
+    }
+
+    #[test]
+    fn only_native_private_windower_startup_gets_the_longer_deadline() {
+        assert_eq!(signal_budget_ms(true, false), 30_000);
+        for (private, wine) in [(true, true), (false, false), (false, true)] {
+            assert_eq!(signal_budget_ms(private, wine), 10_000);
+        }
+    }
+
+    // The game thread is a COM STA. While it waits for Windower, another thread
+    // may itself be waiting on a synchronous call to a window owned by this STA.
+    // Process only sent messages. Do not run the game loop, dequeue posted input
+    // or consume WM_QUIT. A system wake need not be an actual sent message.
+    unsafe fn startup_wait(handle: HANDLE, timeout_ms: u32, wakes: &mut u32) -> Result<u32, u32> {
+        unsafe {
+            let native = !crate::win32_util::win::is_running_under_wine();
+            let started = Instant::now();
+            let mut remaining = timeout_ms;
+            loop {
+                let service_messages = native && remaining > 0;
+                let rc = if service_messages {
+                    MsgWaitForMultipleObjectsEx(1, &handle, remaining, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE)
+                } else {
+                    WaitForSingleObject(handle, remaining)
+                };
+                if rc == WAIT_FAILED {
+                    return Err(GetLastError());
+                }
+                if !service_messages || rc != WAIT_OBJECT_0 + 1 {
+                    return Ok(rc);
+                }
+                *wakes += 1;
+                let mut msg: MSG = std::mem::zeroed();
+                PeekMessageW(
+                    &mut msg, std::ptr::null_mut(), 0, 0,
+                    PM_QS_SENDMESSAGE | PM_NOREMOVE | PM_NOYIELD,
+                );
+                // A sent call may have completed the handshake at the deadline.
+                // Check the handle once with zero wait, without pumping again.
+                remaining = u128::from(timeout_ms).saturating_sub(started.elapsed().as_millis()) as u32;
+            }
+        }
+    }
+
+    #[test]
+    fn startup_wait_distinguishes_signal_timeout_and_wait_failure() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::System::Threading::SetEvent;
+
+        unsafe {
+            let event = CreateEventW(null(), 0, 0, null());
+            assert!(!event.is_null());
+            let mut wakes = 0;
+            assert_eq!(startup_wait(event, 1, &mut wakes), Ok(WAIT_TIMEOUT));
+            assert_ne!(SetEvent(event), 0);
+            assert_eq!(startup_wait(event, 100, &mut wakes), Ok(WAIT_OBJECT_0));
+            assert!(startup_wait(null_mut(), 100, &mut wakes).is_err());
+            CloseHandle(event);
+        }
+    }
+
+    #[test]
+    fn startup_wait_handles_synchronous_calls_without_consuming_posted_messages() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::System::Threading::SetEvent;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, PostMessageW, SendMessageTimeoutW,
+            HWND_MESSAGE, PM_REMOVE, SMTO_BLOCK, WM_APP, WM_NULL,
+        };
+
+        if crate::win32_util::win::is_running_under_wine() {
+            return;
+        }
+        unsafe {
+            // Message-only window, no game, external DLL or visible UI.
+            let hwnd = CreateWindowExW(
+                0, to_wide_nul("STATIC").as_ptr(), null(), 0, 0, 0, 0, 0,
+                HWND_MESSAGE, null_mut(), null_mut(), null(),
+            );
+            assert!(!hwnd.is_null());
+            let event = CreateEventW(null(), 0, 0, null());
+            assert!(!event.is_null());
+            assert_ne!(PostMessageW(hwnd, WM_APP, 0, 0), 0);
+            let (window, signal) = (hwnd as usize, event as usize);
+            let worker = std::thread::spawn(move || {
+                // Only acknowledge readiness after the STA has processed the call.
+                let sent = SendMessageTimeoutW(
+                    window as _, WM_NULL, 0, 0, SMTO_BLOCK, 3000, null_mut(),
+                );
+                sent != 0 && SetEvent(signal as HANDLE) != 0
+            });
+            let mut wakes = 0;
+            let status = startup_wait(event, 5000, &mut wakes);
+            let sent = worker.join().unwrap();
+            let mut msg: MSG = std::mem::zeroed();
+            let posted = PeekMessageW(&mut msg, hwnd, WM_APP, WM_APP, PM_REMOVE);
+            DestroyWindow(hwnd);
+            CloseHandle(event);
+            assert!(sent && wakes > 0);
+            assert_eq!(status, Ok(WAIT_OBJECT_0));
+            assert!(posted != 0 && msg.message == WM_APP);
+        }
+    }
 
     static WINDOWER_REDIRECT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -896,7 +956,7 @@ pub mod win32 {
             hook_dll: &Path,
             mmf: &WindowerSettingsMmf,
             display_sync: WindowerDisplaySync,
-        ) -> Result<(Self, *mut c_void), String> {
+        ) -> Result<(Self, *mut c_void, String), String> {
             let mmf_size = std::mem::size_of::<WindowerSettingsMmf>();
             unsafe {
                 let owner_sec = OwnerOnlySecurity::current_user();
@@ -912,6 +972,8 @@ pub mod win32 {
                     signal_evt: std::ptr::null_mut(),
                 };
                 let redirect_guard = WindowerRedirectGuard::try_install();
+                let mut lock_wakes = 0;
+                let mut lock_ms = 0;
                 let (mmf_name_str, signal_name_str) = if redirect_guard.is_some() {
                     let pid = GetCurrentProcessId();
                     (per_pid_mmf_name(pid), per_pid_signal_name(pid))
@@ -920,14 +982,23 @@ pub mod win32 {
                     if lock.is_null() {
                         return Err("CreateMutexA(Local\\CrystalWindowerMmfLock) failed".into());
                     }
-                    let wait_rc = WaitForSingleObject(lock, 30_000);
-                    if wait_rc != WAIT_OBJECT_0 && wait_rc != WAIT_ABANDONED {
-                        CloseHandle(lock);
-                        return Err(format!(
-                            "Timed out acquiring Local\\CrystalWindowerMmfLock (rc=0x{wait_rc:08X})"
-                        ));
+                    let started = Instant::now();
+                    let result = startup_wait(lock, 30_000, &mut lock_wakes);
+                    lock_ms = started.elapsed().as_millis();
+                    match result {
+                        Ok(WAIT_OBJECT_0 | WAIT_ABANDONED) => cleanup.lock = lock,
+                        other => {
+                            CloseHandle(lock);
+                            let why = match other {
+                                Ok(WAIT_TIMEOUT) => "timeout".into(),
+                                Ok(rc) => format!("unexpected status {rc}"),
+                                Err(error) => format!("Win32 error {error}"),
+                            };
+                            return Err(format!(
+                                "Windower settings lock {why} ({lock_ms} ms, message wakes={lock_wakes})"
+                            ));
+                        }
                     }
-                    cleanup.lock = lock;
                     (
                         WINDOWER_MMF_GLOBAL_NAME.to_string(),
                         WINDOWER_SIGNAL_GLOBAL_NAME.to_string(),
@@ -975,40 +1046,42 @@ pub mod win32 {
                 // `Hook.dll`'s `DllMain` spawns an init thread that reads the MMF asynchronously
                 // AFTER `LoadLibraryExW` returns, installs its detours, and signals the event.
                 cleanup.signal_evt = CreateEventW(sec_ptr, 0, 0, signal_name_w.as_ptr());
-                if !cleanup.signal_evt.is_null() {
-                    let _ = ResetEvent(cleanup.signal_evt);
+                if cleanup.signal_evt.is_null() || ResetEvent(cleanup.signal_evt) == 0 {
+                    return Err(format!("Cannot arm Windower startup event (Win32 error {})", GetLastError()));
                 }
                 if redirect_guard.is_some() {
                     WINDOWER_REDIRECT_ACTIVE.store(true, Ordering::Release);
                 }
 
+                let started = Instant::now();
                 let h_hook = load_dll_altered_search(hook_dll);
-                let mut signal_timed_out = false;
-                if !h_hook.is_null() {
-                    if !cleanup.signal_evt.is_null() {
-                        signal_timed_out = WaitForSingleObject(cleanup.signal_evt, 10_000) != WAIT_OBJECT_0;
-                    } else {
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                    }
+                if h_hook.is_null() {
+                    return Err(format!("LoadLibraryExW('{}') failed", hook_dll.display()));
                 }
+                let load_ms = started.elapsed().as_millis();
+                let started = Instant::now();
+                let mut signal_wakes = 0;
+                let budget = signal_budget_ms(
+                    redirect_guard.is_some(),
+                    crate::win32_util::win::is_running_under_wine(),
+                );
+                let signal = startup_wait(cleanup.signal_evt, budget, &mut signal_wakes);
+                let signal_ms = started.elapsed().as_millis();
+                let mode = if redirect_guard.is_some() { "per-process" } else { "shared" };
 
                 // Disable redirect first, then scrub/unmap MMF and release lock via RAII drop.
                 drop(redirect_guard);
                 drop(cleanup);
 
-                if h_hook.is_null() {
-                    return Err(format!("LoadLibraryExW('{}') failed", hook_dll.display()));
+                let timing = format!(
+                    "MMF={mode}, lock={lock_ms} ms, load={load_ms} ms, signal={signal_ms} ms, message wakes (lock/signal)={lock_wakes}/{signal_wakes}"
+                );
+                match signal {
+                    Ok(WAIT_OBJECT_0) => Ok((Self { display_sync }, h_hook, timing)),
+                    Ok(WAIT_TIMEOUT) => Err(format!("Windower Hook.dll startup timeout ({timing})")),
+                    Ok(rc) => Err(format!("Unexpected Windower Hook.dll wait status {rc} ({timing})")),
+                    Err(error) => Err(format!("Windower Hook.dll wait failed with Win32 error {error} ({timing})")),
                 }
-                if signal_timed_out {
-                    return Err(
-                        "Timed out waiting for Windower Hook.dll (windower.signal-injection) to finish reading settings"
-                            .into(),
-                    );
-                }
-                Ok((
-                    Self { display_sync },
-                    h_hook,
-                ))
             }
         }
     }
@@ -1180,7 +1253,6 @@ mod tests {
                 eco: crystal_ipc::EcoMode::Full,
                 eco_policy: crystal_ipc::EcoPolicy::default(),
                 asset_pool: crystal_ipc::AssetPoolSize::Stock,
-                low_va_compat: false,
                 native_fps: crystal_ipc::NativeFpsMode::Off,
                 anisotropic_filtering: crystal_ipc::AnisoMode::Off,
                 ultrawide_aspect: false,
@@ -1242,7 +1314,6 @@ mod tests {
             eco: crystal_ipc::EcoMode::Full,
             eco_policy: crystal_ipc::EcoPolicy::default(),
             asset_pool: crystal_ipc::AssetPoolSize::Stock,
-            low_va_compat: false,
             native_fps: crystal_ipc::NativeFpsMode::Off,
             anisotropic_filtering: crystal_ipc::AnisoMode::Off,
             ultrawide_aspect: false,
@@ -1335,6 +1406,57 @@ mod tests {
     }
 
     #[test]
+    fn windower_display_choices_preserve_profiles_and_sync_the_client() {
+        let dir = std::env::temp_dir().join(format!("crystal-windower-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml = r#"<settings>
+            <profile name=""><width>1920</width><height>1080</height></profile>
+            <profile name="small"><width>1280</width><height>720</height></profile>
+            <profile name="wide"><width>3440</width><height>1440</height><uiscale>1.25</uiscale></profile>
+            <profile name="fixed"><width>3440</width><height>1440</height><uiwidth>1920</uiwidth><uiheight>1080</uiheight></profile>
+            <profile name="match"><uiwidth>1280</uiwidth><uiheight>720</uiheight></profile>
+            <profile name="auto"><uiwidth>0</uiwidth><uiheight>0</uiheight></profile>
+            <profile name="partial"><uiwidth>0</uiwidth><uiheight>720</uiheight></profile>
+            <profile name="bad"><width>0</width><uiwidth>800</uiwidth><uiheight>2147483647</uiheight><uiscale>NaN</uiscale></profile>
+        </settings>"#;
+        let path = dir.join("settings.xml");
+        std::fs::write(&path, xml).unwrap();
+        let mut spec = make_test_spec(GraphicsWrapper::Native, 3);
+        let saved = Some((1532, 854));
+        spec.virtual_config.window_pos = Some((-1600, 90));
+        for (profile, size, prefer, fit, expected) in [
+            ("", saved, false, false, [1532, 854, 1532, 854]),
+            ("small", saved, false, false, [1532, 854, 1532, 854]),
+            ("small", saved, true, false, [1280, 720, 1280, 720]),
+            ("wide", None, false, true, [3440, 1440, 2752, 1152]),
+            ("fixed", None, false, false, [3440, 1440, 1920, 1080]),
+            ("fixed", saved, false, true, [1532, 854, 1937, 1080]),
+            ("fixed", saved, true, true, [3440, 1440, 2580, 1080]),
+            ("match", saved, true, true, [1920, 1080, 1280, 720]),
+            ("auto", saved, false, false, [1532, 854, 0, 0]),
+            ("auto", saved, true, true, [1920, 1080, 0, 0]),
+            ("partial", None, false, true, [1920, 1080, 0, 720]),
+            ("bad", saved, true, true, [1532, 854, 1532, 854]),
+            ("fixed", saved, false, false, [1532, 854, 1920, 1080]),
+        ] {
+            spec.windower_profile = Some(profile.into());
+            spec.virtual_config.window_size = size;
+            spec.virtual_config.windower_profile_size = prefer;
+            spec.virtual_config.windower_match_menu_aspect = fit;
+            let (mmf, sync, _) = build_windower_mmf_with_sync(&spec, &dir);
+            assert_eq!([mmf.width, mmf.height, mmf.ui_width, mmf.ui_height], expected, "{profile}");
+            assert_eq!((mmf.x_position, mmf.y_position), (-1600, 90));
+            let mut reg = crate::regvirt::VirtualRegistry::from_config(Region::Us, &spec.virtual_config);
+            reg.sync_windower_display(&sync, false);
+            for (key, value) in ["0001", "0002", "0037", "0038"].into_iter().zip(expected) {
+                assert_eq!(reg.get_ffxi_dword(key), (value > 0).then_some(value as u32));
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), xml);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn omitted_windowmode_preserves_borderless_windowed_0034_2_and_display_resync() {
         let dir = std::env::temp_dir().join(format!("crystal-windower-0034-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1346,7 +1468,7 @@ mod tests {
         .unwrap();
 
         let spec = make_test_spec(GraphicsWrapper::Native, 2);
-        let (mmf, sync) = build_windower_mmf_with_sync(&spec, &dir);
+        let (mmf, sync, _) = build_windower_mmf_with_sync(&spec, &dir);
         assert_eq!(mmf.fullscreen, 0);
         assert_eq!(mmf.borderless, 1, "0034 = 2 (Borderless windowed) must map to Borderless");
         assert_eq!(sync.width, 1600);
@@ -1371,6 +1493,76 @@ mod tests {
         assert_eq!(reg.get_ffxi_dword("0034"), Some(2));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_start_depends_only_on_the_requested_startup_sequence() {
+        let dir = std::env::temp_dir().join(format!("crystal-config-plan-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut spec = make_test_spec(GraphicsWrapper::DgVoodoo2, 1);
+        let xml = dir.join("settings.xml");
+        let pair = "<plugin>Config</plugin><plugin>LuaCore</plugin><addon>Sage</addon>";
+        for (startup, init_command, matches) in [
+            (pair, "", true),
+            ("<plugin>config.DLL</plugin><plugin>luacore.dll</plugin><addon>SAGE</addon>", "", true),
+            (pair, "echo hello", false),
+            ("<plugin>LuaCore</plugin><plugin>Config</plugin><addon>Sage</addon>", "", false),
+            ("<plugin>Config</plugin><addon>Sage</addon>", "", false),
+            ("<plugin>LuaCore</plugin><addon>Sage</addon>", "", false),
+            ("<plugin>Config</plugin><plugin>LuaCore</plugin>", "", false),
+            ("<plugin>Config</plugin><plugin>LuaCore</plugin><addon>FastCS</addon>", "", false),
+            (&format!("{pair}<plugin>Config</plugin>"), "", false),
+            (&format!("{pair}<addon>XIris</addon>"), "", false),
+            (&format!("{pair}<addon>Custom</addon>"), "", false),
+        ] {
+            let settings = format!(
+                r#"<settings><autoload>{startup}</autoload><profile name=""><initcommand>{init_command}</initcommand></profile></settings>"#
+            );
+            std::fs::write(&xml, &settings).unwrap();
+            spec.keep_signed_in = false;
+            spec.wrapper = GraphicsWrapper::Native;
+            spec.eco = crystal_ipc::EcoMode::Full;
+            let (full, _, plan) = build_windower_mmf_with_sync(&spec, &dir);
+            assert_eq!(plan.check_config_start, matches, "{settings}");
+            spec.keep_signed_in = true;
+            spec.wrapper = GraphicsWrapper::DgVoodoo2;
+            spec.eco = crystal_ipc::EcoMode::ZeroGpu { target_fps: 15 };
+            let (low, _, plan) = build_windower_mmf_with_sync(&spec, &dir);
+            assert_eq!(plan.check_config_start, matches, "{settings}");
+            assert_eq!(full.init_plugins, low.init_plugins);
+            assert_eq!(full.init_addons, low.init_addons);
+            assert_eq!(std::fs::read_to_string(&xml).unwrap(), settings);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reports_fastcs_and_config_from_the_launch_plan_without_editing_either() {
+        let dir = std::env::temp_dir().join(format!("crystal-fps-plan-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("scripts")).unwrap();
+        let spec = make_test_spec(GraphicsWrapper::Native, 1);
+        let xml = dir.join("settings.xml");
+        let init = dir.join("scripts/init.txt");
+        for (startup, script, expected) in [
+            ("<plugin>CONFIG</plugin><addon>FastCS</addon>", "", true),
+            ("<plugin>Config</plugin>", "lua load fastcs", true),
+            ("<addon>fastcs</addon>", "load Config.dll", true),
+            ("", "load config; lua load fastcs", true),
+            ("<addon>FastCS</addon>", "load ConfigTools", false),
+            ("<plugin>Config</plugin>", "bind f5 lua load FastCS", false),
+            ("", "lua load FastCSPlus; load config", false),
+            ("", "", false),
+        ] {
+            let settings = format!("<settings><autoload>{startup}</autoload></settings>");
+            std::fs::write(&xml, &settings).unwrap();
+            std::fs::write(&init, script).unwrap();
+            let (_, _, scheduled) = build_windower_mmf_with_sync(&spec, &dir);
+            assert_eq!(scheduled.fastcs_with_config, expected, "{startup} / {script}");
+            assert_eq!(std::fs::read_to_string(&xml).unwrap(), settings);
+            assert_eq!(std::fs::read_to_string(&init).unwrap(), script);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1511,7 +1703,7 @@ mod tests {
         let mut spec = make_test_spec(GraphicsWrapper::Native, 3);
         spec.block_unfocused_pad = true;
         spec.virtual_config.pad_mode = Some("1,1,1,1,1,1".into());
-        let (mmf, sync) = build_windower_mmf_with_sync(&spec, &dir);
+        let (mmf, sync, _) = build_windower_mmf_with_sync(&spec, &dir);
         assert_eq!(mmf.always_enable_gamepad, 0);
         assert_eq!(sync.always_enable_gamepad, 1);
 
@@ -1658,4 +1850,67 @@ mod tests {
             CloseHandle(h_map);
         }
     }
+}
+
+#[test]
+fn review_windower_settings_skips_nested_example_and_real_branch_is_preserved() {
+    let xml = concat!(
+        "<settings><example><launcher><branch>template</branch></launcher></example>",
+        "<launcher><branch>stable</branch></launcher>",
+        "<autoload><group><addon>Nested</addon></group><addon>Real</addon></autoload></settings>",
+    );
+    let settings = parse_windower_settings_xml(xml, None);
+    assert_eq!(
+        (settings.branch, settings.addons),
+        ("stable".to_string(), vec!["Real".to_string()])
+    );
+}
+
+#[test]
+fn review_windower_settings_init_templates_and_cdata() {
+    let xml = concat!(
+        "<settings><!-- <addon>Ignored</addon> -->",
+        "<![CDATA[<profile name=''><initcommand>lua load Template</initcommand></profile>",
+        "<autoload><addon>Template</addon></autoload>]]>",
+        "<autoload note='2 > 1'><addon>Real</addon></autoload>",
+        "<profile name=''><initcommand>lua load Desired</initcommand></profile></settings>",
+    );
+    let settings = parse_windower_settings_xml(xml, None);
+    assert_eq!(
+        (settings.init_command, settings.addons),
+        ("lua load Desired".to_string(), vec!["Real".to_string()])
+    );
+}
+
+#[test]
+fn review_windower_settings_comment_control() {
+    let xml = concat!(
+        "<settings><!-- <launcher><branch>ignored</branch></launcher>",
+        "<autoload><addon>Ignored</addon></autoload> -->",
+        "<launcher><branch>preview/local</branch></launcher>",
+        "<autoload><addon>Real</addon></autoload></settings>",
+    );
+    let settings = parse_windower_settings_xml(xml, None);
+    assert_eq!(
+        (settings.branch, settings.addons),
+        ("preview/local".to_string(), vec!["Real".to_string()])
+    );
+}
+
+#[test]
+fn duplicate_autoload_keeps_first_block_and_profile_settings_when_launching() {
+    let xml = concat!(
+        "<settings><launcher><branch>pre<!-- note -->view</branch></launcher>",
+        "<autoload><addon>Gear<!-- note -->Swap</addon></autoload><autoload><addon>Other</addon></autoload>",
+        "<profiles><profile label=\"text name='FOO' > 2\" name='Alt'><width>1280</width></profile>",
+        "<profile name=''><width>1920</width></profile></profiles></settings>",
+    );
+    let default = parse_windower_settings_xml(xml, None);
+    assert_eq!(default.addons, ["GearSwap"]);
+    assert_eq!(default.branch, "preview");
+    assert_eq!(default.width, Some(1920));
+    assert_eq!(
+        parse_windower_settings_xml(xml, Some("Alt")).width,
+        Some(1280)
+    );
 }

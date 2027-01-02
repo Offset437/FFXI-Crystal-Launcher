@@ -14,11 +14,21 @@ use std::sync::atomic::Ordering;
 
 
 impl Engine {
+    fn set_account_hook(&mut self, idx: usize, hook: HookLayer) -> bool {
+        if let Some(acc) = self.config.accounts.get_mut(idx)
+            && acc.hook != hook
+        {
+            acc.hook = hook;
+            self.cancel_queued_launch_on_edit(idx);
+            return true;
+        }
+        false
+    }
+
     pub(super) fn dispatch_secondary(&mut self, action: EngineAction) {
         match action {
             EngineAction::UpdateAccountHook { idx, hook } => {
-                if let Some(acc) = self.config.accounts.get_mut(idx) {
-                    acc.hook = hook;
+                if self.set_account_hook(idx, hook) {
                     self.save_config();
                 }
             }
@@ -27,6 +37,9 @@ impl Engine {
                     acc.windower_profile = profile.filter(|s| !s.trim().is_empty());
                     self.save_config();
                 }
+            }
+            EngineAction::SetAccountWindowerPath { idx, path_index } => {
+                self.set_account_windower_path(idx, path_index);
             }
             EngineAction::SetAccountAshitaIni { idx, ini } => {
                 if let Some(acc) = self.config.accounts.get_mut(idx) {
@@ -40,27 +53,50 @@ impl Engine {
                 pol_id,
                 install_id,
                 target,
-            } => self.update_account_identity(idx, name, pol_id, install_id, target),
+            } => {
+                self.update_account_identity(idx, name, pol_id, install_id, target);
+            }
             EngineAction::SaveAccountCredentials { idx, creds } => {
                 self.save_account_credentials(idx, creds)
             }
-            EngineAction::ClearAccountCredentials(idx) => {
+            EngineAction::DiscardLoginEdits { idx, private } => {
+                if let Some(acc) = self.config.accounts.get(idx)
+                    && self.vault.discard_login_edits(&acc.id, private)
+                {
+                    if private {
+                        self.lsb_state.keep_login_on_reply(&acc.id);
+                    }
+                    self.logs.info("vault", "Discarded unsaved login edits");
+                    if private == acc.target.is_private() {
+                        self.sign_out_idle_host_for_index(idx);
+                    }
+                }
+            }
+            EngineAction::ClearAccountCredentials(idx) | EngineAction::ClearAccountCredentialsFor { idx, .. } => {
                 if let Some(acc) = self.config.accounts.get(idx) {
                     let id = acc.id.clone();
                     let name = acc.name.clone();
-                    self.vault.remove(&id);
-                    if let Err(err) = self.vault.save(&self.data_dir) {
+                    let private = match action {
+                        EngineAction::ClearAccountCredentialsFor { private, .. } => private,
+                        _ => acc.target.is_private(),
+                    };
+                    if private {
+                        self.lsb_state.keep_login_on_reply(&id);
+                    }
+                    if let Err(err) = self.vault.clear_login(&self.data_dir, &id, private) {
                         self.logs.warn(
                             "vault",
                             format!(
-                                "Cleared session credentials for '{name}', but could not update vault on disk: {err}"
+                                "Could not clear the saved login for '{name}': {err}"
                             ),
                         );
                     } else {
                         self.logs
                             .info("vault", format!("Cleared vaulted credentials for '{name}'"));
                     }
-                    self.sign_out_idle_host_for_index(idx);
+                    if private == acc.target.is_private() {
+                        self.sign_out_idle_host_for_index(idx);
+                    }
                 }
             }
             EngineAction::SetAccountAutoLogin { idx, slot } => {
@@ -109,6 +145,19 @@ impl Engine {
                     let (w, h) = size.unwrap_or((0, 0));
                     acc.set_dword_override("0037", w, settings);
                     acc.set_dword_override("0038", h, settings);
+                    self.save_config();
+                }
+            }
+            EngineAction::ToggleWindowerProfileSize(idx) | EngineAction::ToggleWindowerMenuAspect(idx) => {
+                if let Some(acc) = self.config.accounts.get_mut(idx)
+                    && acc.hook == HookLayer::Windower4
+                {
+                    let flag = if matches!(action, EngineAction::ToggleWindowerProfileSize(_)) {
+                        &mut acc.virtual_config.windower_profile_size
+                    } else {
+                        &mut acc.virtual_config.windower_match_menu_aspect
+                    };
+                    *flag = !*flag;
                     self.save_config();
                 }
             }
@@ -196,9 +245,9 @@ impl Engine {
                     .find(|a| a.checked)
                     .map(|a| next_hook(a.hook))
                     .unwrap_or(HookLayer::Windower4);
-                for acc in &mut self.config.accounts {
-                    if acc.checked {
-                        acc.hook = next;
+                for idx in 0..self.config.accounts.len() {
+                    if self.config.accounts[idx].checked {
+                        self.set_account_hook(idx, next);
                     }
                 }
                 self.save_config();
@@ -261,19 +310,20 @@ impl Engine {
             }
             EngineAction::FocusAccount(idx) => self.focus_account(idx),
             EngineAction::AutoTileRunning => self.auto_tile_running(),
-            EngineAction::ShutdownPicked => {
-                let picked_running: Vec<usize> = self
-                    .running_account_indices()
-                    .into_iter()
-                    .filter(|&idx| self.config.accounts.get(idx).is_some_and(|a| a.checked))
+            EngineAction::ShutdownPicked | EngineAction::ShutdownRunning | EngineAction::ShutdownFromTray => {
+                let picked_only = matches!(action, EngineAction::ShutdownPicked);
+                let targets: Vec<_> = self
+                    .shutdown_targets()
+                    .filter(|&(idx, _)| !picked_only || self.config.accounts[idx].checked)
+                    .map(|(idx, s)| (idx, s.shutdown_requested))
                     .collect();
-                for idx in picked_running {
-                    self.shutdown_index(idx);
-                }
-            }
-            EngineAction::ShutdownRunning => {
-                for idx in self.running_account_indices() {
-                    self.shutdown_index(idx);
+                // Only an all-pending group offers Force stop. The tray always says Shut down.
+                let force = !matches!(action, EngineAction::ShutdownFromTray)
+                    && targets.iter().all(|&(_, pending)| pending);
+                for (idx, pending) in targets {
+                    if !pending || force {
+                        self.shutdown_index(idx);
+                    }
                 }
             }
             EngineAction::RelaunchCrashed(account_id) => {
@@ -284,14 +334,7 @@ impl Engine {
                 }
             }
             EngineAction::CancelScheduledRelaunch(account_id) => {
-                if self.pending_crash_relaunches.remove(&account_id).is_some() {
-                    if let Some(entry) = self
-                        .crashed
-                        .iter_mut()
-                        .find(|c| c.account_id == account_id)
-                    {
-                        entry.relaunch_in_secs = None;
-                    }
+                if self.cancel_scheduled_relaunch(&account_id) {
                     let label = self
                         .config
                         .accounts
@@ -312,12 +355,18 @@ impl Engine {
             EngineAction::CreateBackupNow => self.create_backup_now(),
             EngineAction::RestoreBackup(backup_id) => self.restore_backup_action(&backup_id),
             EngineAction::AddAccount(profile) => {
-                self.logs
-                    .info("accounts", format!("Added account '{}'", profile.name));
+                let idx = self.config.accounts.len();
                 self.config.accounts.push(*profile);
-                self.selected_account = self.config.accounts.len().saturating_sub(1);
+                if !self.save_config() {
+                    self.config.accounts.pop();
+                    return;
+                }
+                self.logs.info(
+                    "accounts",
+                    format!("Added account '{}'", self.config.accounts[idx].name),
+                );
+                self.selected_account = idx;
                 self.revalidate_social_account_id();
-                self.save_config();
             }
             EngineAction::AddStarterRetailAccount => self.add_starter_retail_account(),
             EngineAction::VerifyInstall(inst_id) => self.verify_install(&inst_id),
@@ -331,6 +380,7 @@ impl Engine {
             EngineAction::RefreshMonitors => self.refresh_monitors(),
             EngineAction::SetInstallerRegion(region) => {
                 self.installer_region = region;
+                self.installer_region_selected = true;
                 self.refresh_installer_status();
             }
             EngineAction::SetInstallerDir(dir) => {
@@ -349,6 +399,9 @@ impl Engine {
                 );
             }
             EngineAction::SetInstallPrefixDir(dir) => self.set_install_prefix_dir(dir),
+            EngineAction::SetInstallWinePrefix { install_id, path } => {
+                self.set_install_wine_prefix(&install_id, path)
+            }
             EngineAction::StartDownloadOfficialInstaller => {
                 self.start_download_official_installer()
             }
@@ -450,6 +503,15 @@ impl Engine {
                 backup_id,
             } => self.restore_game_settings_backup(account_idx, &backup_id),
             EngineAction::InstallDgVoodoo => self.install_dgvoodoo_action(),
+            // A picker or remove confirmation can outlive the controls that opened it.
+            EngineAction::OpenDgVoodooCpl
+            | EngineAction::RemoveDgVoodoo
+            | EngineAction::ToggleReShade
+            | EngineAction::SetReShadePreset(_)
+            | EngineAction::SetDgVoodooConfig(_)
+                if self.dg_job.as_ref().is_some_and(|job| job.active) => {
+                    self.logs.warn("graphics", "Wait for dgVoodoo2 setup to finish before changing it.");
+                }
             EngineAction::OpenDgVoodooCpl => self.open_dgvoodoo_cpl(),
             EngineAction::RemoveDgVoodoo => self.remove_dgvoodoo_action(),
             EngineAction::OpenDgVoodooFolder => {
@@ -479,11 +541,31 @@ impl Engine {
                 ensure_and_open_dir(&graphics::xiris_dir(&self.data_dir));
             }
             EngineAction::InstallXIrisAddons => self.install_xiris_addons_action(),
+            EngineAction::InstallXIrisReShade(path) => self.change_xiris_reshade(move |data, hash| {
+                graphics::install_xiris_reshade(data, &path, hash).map(Some)
+            }),
+            EngineAction::SetXIrisReShadePreset(path) => self.change_xiris_reshade(move |data, hash| {
+                graphics::apply_xiris_reshade_preset(data, &path, hash).map(|()| None)
+            }),
+            EngineAction::ToggleXIrisReShade => self.change_xiris_reshade(|data, hash| {
+                graphics::toggle_xiris_reshade(data, hash).map(|()| None)
+            }),
+            EngineAction::ToggleReShade | EngineAction::SetReShadePreset(_)
+                if self.reshade_in_use(crystal_ipc::GraphicsWrapper::DgVoodoo2) =>
+            {
+                self.logs.warn("graphics", "Close dgVoodoo2 games and sign out of retained sessions before changing ReShade.");
+            }
             EngineAction::SetReShadePreset(path) => self.set_reshade_preset(&path),
             EngineAction::ToggleReShade => self.toggle_reshade(),
+            EngineAction::CheckReShadeFiles => self.check_reshade_files(),
             EngineAction::SetWindowerPath(raw) => {
                 self.set_custom_hook_path(HookLayer::Windower4, raw)
             }
+            EngineAction::AddWindowerPath {
+                path,
+                assign_to_account,
+            } => self.add_windower_path(path, assign_to_account),
+            EngineAction::RemoveWindowerPath(index) => self.remove_windower_path(index),
             EngineAction::SetAshitaPath(raw) => self.set_custom_hook_path(HookLayer::Ashita4, raw),
             EngineAction::RepairInstall(inst_id) => self.start_retail_job(inst_id, Vec::new(), true),
             EngineAction::LookupMarketQuote { query, stack } => {

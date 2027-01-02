@@ -50,7 +50,11 @@ impl CrystalApp {
         } else {
             28.0
         };
-        let tab_gap = if small {
+        // At the 900 px minimum, full-width window buttons clip the Settings tab.
+        let compact_csd = show_csd_controls && window_width < 1000.0;
+        let tab_gap = if compact_csd {
+            8.0
+        } else if small {
             10.0
         } else if show_pill_labels {
             26.0
@@ -115,6 +119,9 @@ impl CrystalApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(7.0))
+                                    .when(compact_csd && badge.is_some(), |tab| {
+                                        tab.flex_col().justify_center().gap(px(0.0)).line_height(px(16.0))
+                                    })
                                     .whitespace_nowrap()
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -287,6 +294,7 @@ impl CrystalApp {
             )
             .when(!show_csd_controls, |bar| bar.pr(px(12.0)))
             .when(show_csd_controls, |bar| {
+                let caption_width = px(if compact_csd { 32.0 } else { 46.0 });
                 bar.child(div().flex_shrink_0().mx(px(6.0)).w(px(1.0)).h(px(16.0)).bg(theme.line))
                     .child(
                         hstack(0.0)
@@ -300,7 +308,7 @@ impl CrystalApp {
                                     theme.ink2,
                                     None,
                                     |_, window, _| window.minimize_window(),
-                                ))
+                                ).w(caption_width))
                             })
                             .when(can_maximize, |row| {
                                 row.child(caption_btn(
@@ -311,7 +319,7 @@ impl CrystalApp {
                                     theme.ink2,
                                     Some(WindowControlArea::Max),
                                     |_, window, _| window.zoom_window(),
-                                ))
+                                ).w(caption_width))
                             })
                             .child(caption_btn(
                                 "win-close",
@@ -326,7 +334,7 @@ impl CrystalApp {
                                         cx.quit();
                                     }
                                 }),
-                            )),
+                            ).w(caption_width)),
                     )
             })
     }
@@ -445,7 +453,6 @@ fn caption_btn(
     div()
         .id(id)
         .flex_shrink_0()
-        .w(px(46.0))
         .h(px(44.0))
         .flex()
         .items_center()

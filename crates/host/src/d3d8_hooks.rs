@@ -86,7 +86,7 @@ thread_local! {
 
 type SlotHookEntry = (usize, *const c_void, &'static AtomicUsize);
 
-fn inner_device_hooks() -> [SlotHookEntry; 12] {
+fn inner_draw_skip_hooks() -> [SlotHookEntry; 9] {
     [
         (DEV8_SLOT_PRESENT, inner_hook_present as *const c_void, &INNER_ORIG_PRESENT),
         (DEV8_SLOT_COPY_RECTS, inner_hook_copy_rects as *const c_void, &INNER_ORIG_COPY_RECTS),
@@ -97,6 +97,11 @@ fn inner_device_hooks() -> [SlotHookEntry; 12] {
         (DEV8_SLOT_DRAW_INDEXED_PRIMITIVE, inner_hook_draw_indexed_primitive as *const c_void, &INNER_ORIG_DRAW_IDX_PRIM),
         (DEV8_SLOT_DRAW_PRIMITIVE_UP, inner_hook_draw_primitive_up as *const c_void, &INNER_ORIG_DRAW_PRIM_UP),
         (DEV8_SLOT_DRAW_INDEXED_PRIMITIVE_UP, inner_hook_draw_indexed_primitive_up as *const c_void, &INNER_ORIG_DRAW_IDX_PRIM_UP),
+    ]
+}
+
+fn inner_state_hooks() -> [SlotHookEntry; 3] {
+    [
         (DEV8_SLOT_SET_TRANSFORM, inner_hook_set_transform as *const c_void, &INNER_ORIG_SET_TRANSFORM),
         (DEV8_SLOT_SET_TEXTURE_STAGE_STATE, inner_hook_set_texture_stage_state as *const c_void, &INNER_ORIG_SET_TEXTURE_STAGE_STATE),
         (DEV8_SLOT_SET_VERTEX_SHADER, inner_hook_set_vertex_shader as *const c_void, &INNER_ORIG_SET_VERTEX_SHADER),
@@ -121,10 +126,15 @@ fn outer_draw_skip_hooks() -> [SlotHookEntry; 6] {
     ]
 }
 
-fn outer_direct_only_hooks() -> [SlotHookEntry; 5] {
+fn outer_scene_hooks() -> [SlotHookEntry; 2] {
     [
         (DEV8_SLOT_BEGIN_SCENE, hook_begin_scene as *const c_void, &ORIG_BEGIN_SCENE),
         (DEV8_SLOT_END_SCENE, hook_end_scene as *const c_void, &ORIG_END_SCENE),
+    ]
+}
+
+fn outer_state_hooks() -> [SlotHookEntry; 3] {
+    [
         (DEV8_SLOT_SET_TRANSFORM, hook_set_transform as *const c_void, &ORIG_SET_TRANSFORM),
         (DEV8_SLOT_SET_TEXTURE_STAGE_STATE, hook_set_texture_stage_state as *const c_void, &ORIG_SET_TEXTURE_STAGE_STATE),
         (DEV8_SLOT_SET_VERTEX_SHADER, hook_set_vertex_shader as *const c_void, &ORIG_SET_VERTEX_SHADER),
@@ -136,8 +146,10 @@ fn is_our_device_slot_hook(slot: usize, addr: usize) -> bool {
     let matches = |list: &[SlotHookEntry]| list.iter().any(|&(s, f, _)| s == slot && f as usize == addr);
     matches(&outer_always_hooks())
         || matches(&outer_draw_skip_hooks())
-        || matches(&outer_direct_only_hooks())
-        || matches(&inner_device_hooks())
+        || matches(&outer_scene_hooks())
+        || matches(&outer_state_hooks())
+        || matches(&inner_draw_skip_hooks())
+        || matches(&inner_state_hooks())
 }
 
 #[inline]
@@ -147,8 +159,10 @@ fn is_our_d3d8_hook_fn(addr: usize) -> bool {
         || addr == hook_create_device as *const c_void as usize
         || matches(&outer_always_hooks())
         || matches(&outer_draw_skip_hooks())
-        || matches(&outer_direct_only_hooks())
-        || matches(&inner_device_hooks())
+        || matches(&outer_scene_hooks())
+        || matches(&outer_state_hooks())
+        || matches(&inner_draw_skip_hooks())
+        || matches(&inner_state_hooks())
 }
 
 unsafe fn patch_device_table(dev: *mut c_void, hooks: &[SlotHookEntry]) {
@@ -488,15 +502,18 @@ unsafe extern "system" fn hook_create_device(
         let outer_mod_name = module_path_and_basename(outer_mod)
             .map(|(_, b)| b)
             .unwrap_or_else(|| "unknown".into());
-        let passthrough = gfx_state().is_some_and(|s| s.is_passthrough_only());
-        let is_proxy = !passthrough && !d3d8_mod.is_null() && outer_mod != d3d8_mod;
+        let xiris = gfx_state().is_some_and(|s| s.is_xiris_renderer());
+        let is_proxy = !d3d8_mod.is_null() && outer_mod != d3d8_mod;
 
         let mut hooked_inner = false;
         if is_proxy
             && let Some(real_dev) = find_wrapped_real_d3d8_device(dev, d3d8_mod)
             && *(real_dev as *const usize) != outer_vtbl
         {
-            patch_device_table(real_dev, &inner_device_hooks());
+            patch_device_table(real_dev, &inner_draw_skip_hooks());
+            if !xiris {
+                patch_device_table(real_dev, &inner_state_hooks());
+            }
             INNER_REAL_DEVICE.store(real_dev as usize, Ordering::Release);
             hooked_inner = true;
         }
@@ -509,13 +526,11 @@ unsafe extern "system" fn hook_create_device(
         }
 
         patch_device_table(dev, &outer_always_hooks());
-        if passthrough {
-            FAST_FRAME_SKIP.store(false, Ordering::Release);
-            FAST_ALLOW_BLACK_CLEAR.store(false, Ordering::Release);
-        } else {
-            patch_device_table(dev, &outer_draw_skip_hooks());
-            if !hooked_inner {
-                patch_device_table(dev, &outer_direct_only_hooks());
+        patch_device_table(dev, &outer_draw_skip_hooks());
+        if !hooked_inner {
+            patch_device_table(dev, &outer_scene_hooks());
+            if !xiris {
+                patch_device_table(dev, &outer_state_hooks());
             }
         }
         hr

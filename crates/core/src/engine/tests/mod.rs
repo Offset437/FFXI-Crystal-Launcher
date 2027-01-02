@@ -7,12 +7,16 @@ use super::launch_ops::{
 use super::totp_pacing::claim_fresh_totp_at;
 use super::types::TotpClaim;
 mod b2_fixes;
+mod beta7_install;
 mod b5_fixes;
+mod graphics_guards;
 mod migrations;
 mod private_lsb;
 mod runtime;
+mod shutdown;
 mod sweep_r2;
 mod totp_pacing;
+mod xiris_reshade;
 mod wave1_fixes;
 
 use super::*;
@@ -117,6 +121,8 @@ pub(super) fn make_creds(
         se_password: se_password.into(),
         pol_password: pol_password.into(),
         totp_secret: totp.map(str::to_string),
+        lsb_totp_secret: None,
+        legacy_totp_secret: None,
         lsb_username: String::new(),
         lsb_password: String::new(),
     }
@@ -247,6 +253,17 @@ fn layout_undo_companions_game_settings_and_dgvoodoo_gating() {
     });
     assert!(engine.vault.is_session_only("main"));
     assert!(!dir.join("vault.bin").exists());
+    let pending = engine.snapshot();
+    assert!(pending.has_pending_sign_ins());
+    assert!(pending.accounts[0].credentials.pending);
+    assert!(!pending.accounts[0].has_saved_credentials);
+    assert!(!pending.accounts[1].credentials.pending);
+
+    engine.dispatch(EngineAction::UnlockVault);
+    let saved = engine.snapshot();
+    assert!(saved.vault_error.is_none());
+    assert!(!saved.has_pending_sign_ins());
+    assert!(saved.accounts[0].has_saved_credentials);
 }
 
 #[test]

@@ -17,7 +17,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 pub(super) enum HookManagerWorkerMsg {
     CatalogFetched(Result<(), String>),
-    WindowerInstallDone { kind: HookItemKind, name: String, result: Result<(), String> },
+    WindowerInstallDone { kind: HookItemKind, name: String, result: Result<Option<String>, String> },
     GithubInspected(Result<GithubInspectReport, String>),
     GithubInstallDone {
         tool: HookManagerTool,
@@ -288,10 +288,19 @@ impl Engine {
                 HookManagerWorkerMsg::WindowerInstallDone { kind, name, result } => {
                     self.hook_mgr.busy_item = None;
                     match result {
-                        Ok(()) => {
+                        Ok(note) => {
                             self.hook_mgr.sync_inspect_installed_flag(HookManagerTool::Windower4, kind, &name, true);
-                            self.logs.info("hooks", format!("Installed Windower {} '{name}'", kind.label()));
-                            self.hook_mgr.set_notice(true, format!("Installed and enabled {} '{name}'.", kind.label()));
+                            let mut message = if self.config.settings.windower_prefer_init_txt {
+                                format!("Installed {} '{name}'. Autoload is managed in init.txt.", kind.label())
+                            } else {
+                                format!("Installed and enabled {} '{name}'.", kind.label())
+                            };
+                            if let Some(note) = note {
+                                message.push(' ');
+                                message.push_str(&note);
+                            }
+                            self.logs.info("hooks", format!("Windower 4: {message}"));
+                            self.hook_mgr.set_notice(true, message);
                         }
                         Err(err) => {
                             self.logs.warn("hooks", format!("Install Windower {} '{name}' failed: {err}", kind.label()));
@@ -503,7 +512,7 @@ impl Engine {
                 let _ = tx.send(HookManagerWorkerMsg::WindowerInstallDone {
                     kind: HookItemKind::Plugin,
                     name: "LuaCore".into(),
-                    result,
+                    result: result.map(|_| None),
                 });
             })
         {
@@ -544,8 +553,8 @@ impl Engine {
                         &dir,
                         &name,
                         prefer_init_txt,
-                    ),
-                    HookItemKind::Addon => hook_manager::install_windower_addon_with_opts(
+                    ).map(|_| None),
+                    HookItemKind::Addon => hook_manager::install_windower_addon_report(
                         &dir,
                         &name,
                         prefer_init_txt,
@@ -610,10 +619,11 @@ impl Engine {
                     let rebound_val = (!p.is_empty()).then(|| p.clone());
                     let mut rebound = false;
                     for acc in &mut self.config.accounts {
-                        if acc
-                            .windower_profile
-                            .as_deref()
-                            .is_some_and(|cur| cur.eq_ignore_ascii_case(old))
+                        if Self::account_uses_windower_dir(acc, &dir)
+                            && acc
+                                .windower_profile
+                                .as_deref()
+                                .is_some_and(|cur| cur.eq_ignore_ascii_case(old))
                         {
                             acc.windower_profile = rebound_val.clone();
                             rebound = true;
@@ -639,7 +649,12 @@ impl Engine {
             Ok(()) => {
                 let mut cleared = false;
                 for acc in &mut self.config.accounts {
-                    if acc.windower_profile.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&trimmed)) {
+                    if Self::account_uses_windower_dir(acc, &dir)
+                        && acc
+                            .windower_profile
+                            .as_deref()
+                            .is_some_and(|p| p.eq_ignore_ascii_case(&trimmed))
+                    {
                         acc.windower_profile = None;
                         cleared = true;
                     }
@@ -651,6 +666,26 @@ impl Engine {
                 self.refresh_hook_manager_cache();
             }
             Err(err) => self.hook_mgr.set_notice(false, err),
+        }
+    }
+
+    fn account_uses_windower_dir(
+        acc: &crate::config::AccountProfile,
+        target_dir: &std::path::Path,
+    ) -> bool {
+        match acc
+            .windower_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => true,
+            Some(raw) => super::hook_updates::windower_dir_from_path(raw).is_some_and(|d| {
+                super::hook_updates::windower_path_eq(
+                    &d.to_string_lossy(),
+                    &target_dir.to_string_lossy(),
+                )
+            }),
         }
     }
 
@@ -722,7 +757,13 @@ impl Engine {
             (HookManagerTool::Ashita4, HookItemKind::Addon) => {
                 let cfg = find_case_insensitive_dir(&root, "config").unwrap_or_else(|| root.join("config"));
                 let ca = find_case_insensitive_dir(&cfg, "addons").unwrap_or_else(|| cfg.join("addons"));
-                Some(find_case_insensitive_dir(&ca, &name).unwrap_or_else(|| ca.join(&name)))
+                find_case_insensitive_dir(&ca, &name)
+                    .or_else(|| {
+                        find_case_insensitive_dir(&root, "addons")
+                            .and_then(|a| find_case_insensitive_dir(&a, &name))
+                            .and_then(|d| find_case_insensitive_dir(&d, "data"))
+                    })
+                    .or_else(|| Some(ca.join(&name)))
             }
             (HookManagerTool::Ashita4, HookItemKind::Plugin | HookItemKind::PolPlugin) => {
                 let cfg = find_case_insensitive_dir(&root, "config").unwrap_or_else(|| root.join("config"));

@@ -1,8 +1,8 @@
 use super::updates_tools::probe_install_versions;
 use super::Engine;
-use crate::config::Installation;
+use crate::config::{Installation, LauncherConfig};
 use crate::discovery::{
-    discover_environment_with_hints, discover_monitors,
+    discover_environment_in, discover_monitors, DiscoveredEnvironment,
     probe_game_compat_for_install, unique_install_id,
 };
 use crate::import::{
@@ -17,8 +17,24 @@ use std::path::{Path, PathBuf};
 
 use super::import_merge::{
     apply_bundle_to_state, normalize_proton_runner_override, rebind_placeholder_retail_accounts,
-    resolve_custom_game_dirs,
+    resolve_custom_game_dirs, same_install_dir, set_install_region,
 };
+
+pub(super) fn primary_wine_installation(config: &LauncherConfig) -> Option<&Installation> {
+    config.installations.iter()
+        .filter(|i| i.wine_prefix.is_some())
+        // Keep the first unlocked installation, or the first private one as a fallback.
+        .min_by_key(|i| i.patch_locked)
+}
+
+pub(super) fn discover_for_profile(data_dir: &Path, config: &LauncherConfig) -> DiscoveredEnvironment {
+    let hint = config.settings.install_prefix_dir.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let prefix = primary_wine_installation(config).and_then(|i| i.wine_prefix.as_deref());
+    discover_environment_in(data_dir, prefix, hint.as_slice())
+}
 
 impl Engine {
     pub(super) fn refresh_install_metadata(&mut self) {
@@ -42,32 +58,63 @@ impl Engine {
     }
 
     pub(super) fn primary_wine_prefix_and_proton(&self) -> (Option<String>, Option<String>) {
-        self.config
-            .installations
-            .iter()
-            .find(|i| !i.patch_locked && i.wine_prefix.is_some())
-            .or_else(|| {
-                self.config
-                    .installations
-                    .iter()
-                    .find(|i| i.wine_prefix.is_some())
-            })
+        primary_wine_installation(&self.config)
             .map(|i| (i.wine_prefix.clone(), i.proton_path.clone()))
             .unwrap_or((None, None))
     }
 
+    pub(super) fn warn_live_install_change(&self) {
+        self.logs.warn(
+            "discovery",
+            crate::t("Close the game before changing its installation or runtime."),
+        );
+    }
+
+    // Discovery and imports can reuse a missing folder or rebind an account.
+    // Retain the links and paths that are still in use across those merges.
+    fn running_installs(&self) -> Vec<(String, Installation)> {
+        self.config
+            .accounts
+            .iter()
+            .filter(|a| self.account_using_install(&a.id))
+            .filter_map(|a| {
+                self.config
+                    .installations
+                    .iter()
+                    .find(|i| i.id == a.install_id)
+                    .map(|i| (a.id.clone(), i.clone()))
+            })
+            .collect()
+    }
+
+    fn keep_running_installs(&mut self, running: Vec<(String, Installation)>) {
+        let mut changed = false;
+        for (id, original) in running {
+            if let Some(acc) = self.config.accounts.iter_mut().find(|a| a.id == id)
+                && acc.install_id != original.id
+            {
+                acc.install_id.clone_from(&original.id);
+                changed = true;
+            }
+            if let Some(inst) = self
+                .config
+                .installations
+                .iter_mut()
+                .find(|i| i.id == original.id)
+                && *inst != original
+            {
+                *inst = original;
+                changed = true;
+            }
+        }
+        if changed {
+            self.warn_live_install_change();
+        }
+    }
+
     pub(super) fn discover_installs(&mut self) {
-        let prefix_hints: Vec<PathBuf> = self
-            .config
-            .settings
-            .install_prefix_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .into_iter()
-            .collect();
-        self.discovered = discover_environment_with_hints(&prefix_hints);
+        let running = self.running_installs();
+        self.discovered = discover_for_profile(&self.data_dir, &self.config);
         self.monitors = discover_monitors();
         self.refresh_hook_profiles();
         self.refresh_installer_status();
@@ -77,7 +124,7 @@ impl Engine {
                 .config
                 .installations
                 .iter()
-                .any(|e| e.ffxi_dir.eq_ignore_ascii_case(&inst.ffxi_dir))
+                .any(|e| same_install_dir(&e.ffxi_dir, &inst.ffxi_dir))
             {
                 let mut inst = inst.clone();
                 let base = if inst.id.trim().is_empty() { "retail" } else { inst.id.trim() };
@@ -86,7 +133,10 @@ impl Engine {
                 added += 1;
             }
         }
+        let corrected =
+            super::import_merge::correct_browsed_eu(&mut self.config.installations, &self.logs);
         let rebound = rebind_placeholder_retail_accounts(&mut self.config, &self.logs);
+        self.keep_running_installs(running);
         self.refresh_install_metadata();
         self.spawn_retail_update_checks();
         self.refresh_fs_probe_cache();
@@ -101,13 +151,13 @@ impl Engine {
                 self.discovered.ashita_dll.is_some()
             ),
         );
-        if added > 0 || rebound > 0 {
+        if added > 0 || rebound > 0 || corrected {
             self.save_config();
         }
     }
 
     pub(super) fn set_custom_game_dir(&mut self, raw_path: PathBuf) {
-        match resolve_custom_game_dirs(&raw_path) {
+        match resolve_custom_game_dirs(&raw_path, &self.config.installations) {
             Ok((ffxi_path, pol_path, region, wine_prefix)) => {
                 let ffxi_str = ffxi_path.to_string_lossy().into_owned();
                 let pol_str = pol_path.to_string_lossy().into_owned();
@@ -116,15 +166,44 @@ impl Engine {
                 } else {
                     GraphicsWrapper::DxvkD3d8
                 };
-                if let Some(existing) = self.config.installations.iter_mut().find(|i| {
-                    i.ffxi_dir.eq_ignore_ascii_case(&ffxi_str)
-                        || (!i.patch_locked && !Path::new(&i.ffxi_dir).is_dir())
+                let previous_prefix = primary_wine_installation(&self.config)
+                    .and_then(|i| i.wine_prefix.clone());
+                // Downloads repairs the first retail installation. Prefer an exact match
+                // over a missing placeholder, including when browsing a secondary install.
+                let running = self.running_installs();
+                let installs = &mut self.config.installations;
+                let matches = |i: &Installation| same_install_dir(&i.ffxi_dir, &ffxi_str);
+                if installs.iter().any(|i| i.patch_locked && matches(i)) {
+                    self.logs.warn("discovery", "This game folder belongs to a patch-locked installation.");
+                    return;
+                }
+                let matching = installs.iter().position(matches);
+                if let Some(index) = matching.or_else(|| {
+                    installs.iter().position(|i| {
+                        !i.patch_locked
+                            && !Path::new(&i.ffxi_dir).is_dir()
+                            && !running.iter().any(|(_, active)| active.id == i.id)
+                    })
                 }) {
-                    existing.ffxi_dir = ffxi_str.clone();
-                    existing.pol_dir = pol_str.clone();
-                    existing.region = region;
-                    if wine_prefix.is_some() {
+                    let mut existing = installs.remove(index);
+                    let reused = matching.is_none().then(|| existing.id.clone());
+                    if matching.is_none() || !Path::new(&existing.ffxi_dir).is_dir() {
+                        existing.ffxi_dir = ffxi_str.clone();
                         existing.wine_prefix = wine_prefix;
+                    } else if existing.wine_prefix.is_none() {
+                        existing.wine_prefix = wine_prefix;
+                    }
+                    if !same_install_dir(&existing.pol_dir, &pol_str)
+                        || !Path::new(&existing.pol_dir).is_dir()
+                    {
+                        existing.pol_dir = pol_str.clone();
+                    }
+                    set_install_region(&mut existing, region);
+                    installs.insert(0, existing);
+                    // A missing placeholder can retain account links, but the replacement
+                    // folder must not inherit a different client's repair failure.
+                    if let Some(id) = reused {
+                        self.clear_install_result(&id);
                     }
                 } else {
                     let id = format!(
@@ -152,6 +231,23 @@ impl Engine {
                     );
                 }
                 let _ = rebind_placeholder_retail_accounts(&mut self.config, &self.logs);
+                self.keep_running_installs(running);
+                let prefix = primary_wine_installation(&self.config)
+                    .and_then(|i| i.wine_prefix.as_deref());
+                self.discovered.refresh_managed_tools(
+                    &self.data_dir,
+                    prefix,
+                    previous_prefix.as_deref(),
+                );
+                self.refresh_hook_profiles();
+                // Browse only changes the default. Keep explicit choices and active jobs.
+                if !self.installer_region_selected
+                    && !self.install_job.as_ref().is_some_and(|job| job.active)
+                    && self.installer_region != region
+                {
+                    self.installer_region = region;
+                    self.refresh_installer_status();
+                }
                 self.refresh_install_metadata();
                 self.refresh_fs_probe_cache();
                 self.save_config();
@@ -194,7 +290,6 @@ impl Engine {
         }
     }
 
-    #[cfg(any(not(target_os = "windows"), test))]
     pub(super) fn resolve_prefix_target_install_idx(&self) -> Option<usize> {
         self.config
             .accounts
@@ -209,41 +304,70 @@ impl Engine {
             .or_else(|| (!self.config.installations.is_empty()).then_some(0))
     }
 
-    pub(super) fn set_install_prefix_dir(&mut self, dir: Option<String>) {
-        let normalized = dir
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        self.config.settings.install_prefix_dir = normalized;
-        self.refresh_installer_status();
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            let override_prefix = self.config.settings.install_prefix_dir.clone();
-            let target_idx = self.resolve_prefix_target_install_idx();
-            if let Some(inst) = target_idx.and_then(|i| self.config.installations.get_mut(i)) {
-                inst.wine_prefix = override_prefix.or_else(|| {
-                    (!inst.ffxi_dir.is_empty())
-                        .then(|| crate::winreg::find_wine_prefix_root(Path::new(&inst.ffxi_dir)))
-                        .flatten()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .or_else(|| {
-                            self.installer_status
-                                .linux_prefix
-                                .as_ref()
-                                .map(|p| p.to_string_lossy().into_owned())
-                        })
-                });
+    pub(super) fn automatic_wine_prefix(&self, idx: usize) -> Option<String> {
+        let inst = self.config.installations.get(idx)?;
+        #[cfg(not(windows))]
+        for dir in [&inst.ffxi_dir, &inst.pol_dir] {
+            if let Some(pfx) = crate::winreg::find_wine_prefix_root(Path::new(dir)) {
+                return Some(pfx.to_string_lossy().into_owned());
             }
         }
+        // Steam can keep the game in common/ and its Proton prefix in compatdata/.
+        self.discovered
+            .installations
+            .iter()
+            .find(|i| i.ffxi_dir == inst.ffxi_dir)
+            .and_then(|i| i.wine_prefix.clone())
+    }
 
-        self.save_config();
+    pub(super) fn set_install_wine_prefix(&mut self, install_id: &str, path: Option<String>) {
+        let Some(idx) = self
+            .config
+            .installations
+            .iter()
+            .position(|i| i.id == install_id)
+        else {
+            return;
+        };
+        if self
+            .config
+            .accounts
+            .iter()
+            .any(|a| a.install_id == install_id && self.account_using_install(&a.id))
+        {
+            self.warn_live_install_change();
+            return;
+        }
+        let previous = primary_wine_installation(&self.config).and_then(|i| i.wine_prefix.clone());
+        self.config.installations[idx].wine_prefix = path
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty())
+            .or_else(|| self.automatic_wine_prefix(idx));
+        let prefix = primary_wine_installation(&self.config).and_then(|i| i.wine_prefix.as_deref());
+        self.discovered
+            .refresh_managed_tools(&self.data_dir, prefix, previous.as_deref());
+        self.refresh_hook_profiles();
         self.refresh_install_metadata();
         self.refresh_fs_probe_cache();
+        self.save_config();
+    }
+
+    pub(super) fn set_install_prefix_dir(&mut self, dir: Option<String>) {
+        if self.install_job.as_ref().is_some_and(|job| {
+            job.active && job.stage == crate::installer::InstallStage::RunningSetup
+        }) {
+            self.logs.warn("installer", "Wait for setup to finish before changing the install folder.");
+            return;
+        }
+        self.config.settings.install_prefix_dir = dir
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self.save_config();
+        self.discover_installs();
         if let Some(ref pfx) = self.installer_status.linux_prefix {
             self.logs
                 .info("installer", format!("Install folder set to {}", pfx.display()));
         }
-        self.discover_installs();
     }
 
     pub(super) fn import_from_playonline_action(
@@ -330,9 +454,20 @@ impl Engine {
 
     pub(super) fn apply_import_bundle(&mut self, bundle: ImportBundle) {
         let source = bundle.source_name;
+        let before = self.vault.clone();
+        let previous = self.config.clone();
+        let running = self.running_installs();
         let summary = apply_bundle_to_state(&mut self.config, &mut self.vault, bundle);
-        if summary.replaced_starter {
-            self.selected_account = 0;
+        self.keep_running_installs(running);
+        if !self.save_config() {
+            // Never save a password against an ID whose profile did not commit.
+            self.config = previous;
+            self.vault = before;
+            self.logs.warn(
+                "import",
+                "Import cancelled. Could not save account settings.",
+            );
+            return;
         }
         self.config.settings.language.activate();
         if summary.hotkeys_updated {
@@ -342,18 +477,18 @@ impl Engine {
         if summary.enable_start_with_windows {
             let _ = windows_desktop::set_start_with_windows(true);
             self.config.settings.start_with_windows = windows_desktop::starts_with_windows();
+            self.save_config();
         }
 
         self.refresh_hook_profiles();
         self.revalidate_social_account_id();
-        self.save_config();
         self.refresh_fs_probe_cache();
         if self.vault.access_error.is_some() {
             self.logs.warn(
                 "vault",
                 "Credential vault is locked/unavailable — kept imported credentials in session memory until unlocked",
             );
-        } else if let Err(err) = self.vault.save(&self.data_dir) {
+        } else if let Err(err) = self.vault.save_import(&self.data_dir, before) {
             self.logs
                 .error("vault", format!("Failed to save imported vault: {err}"));
         }
@@ -369,7 +504,7 @@ impl Engine {
             self.logs.info(
                 "import",
                 format!(
-                    "Imported from {source} (read-only): {} added, {} updated, {} group(s), {} TOTP sealed in OS vault",
+                    "Imported from {source} (read-only): {} added, {} updated, {} group(s), {} authenticator key(s) in source",
                     summary.added, summary.updated, summary.groups_added, summary.totp_count
                 ),
             );

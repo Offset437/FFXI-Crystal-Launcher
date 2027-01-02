@@ -78,9 +78,21 @@ pub fn feedback_for_action(
         }
         EngineAction::ApplyEcoToAll(mode) => Some((
             FeedbackTone::Saved,
-            format!("Applied {} to {}", mode.label(), plural(account_count)),
+            if crystal_core::is_japanese() {
+                format!("{account_count} アカウントに「{}」を適用しました", t(mode.label()))
+            } else {
+                format!("Applied {} to {}", mode.label(), plural(account_count))
+            },
         )),
-        EngineAction::ResetGlobalGraphicsDefaults
+        EngineAction::ApplyLauncherUpdate => Some((FeedbackTone::Info, t("Applying…").into())),
+        EngineAction::SetDgVoodooConfig(Some(_)) => {
+            Some((FeedbackTone::Saved, t("Imported dgVoodoo.conf").into()))
+        }
+        EngineAction::RemoveDgVoodoo => {
+            Some((FeedbackTone::Info, t("Removed managed dgVoodoo2 files").into()))
+        }
+        EngineAction::SetDgVoodooConfig(None)
+        | EngineAction::ResetGlobalGraphicsDefaults
         | EngineAction::ResetGlobalSoundDefaults
         | EngineAction::ResetAccountGraphicsDefaults(_)
         | EngineAction::ResetAccountSoundDefaults(_)
@@ -102,15 +114,13 @@ pub fn feedback_for_action(
         EngineAction::UpdateAccountIdentity { .. } | EngineAction::SaveAccountCredentials { .. } => {
             Some((FeedbackTone::Saved, t("Account saved").into()))
         }
-        EngineAction::ClearAccountCredentials(_) => {
+        EngineAction::DiscardLoginEdits { .. } => {
+            Some((FeedbackTone::Info, t("Edits discarded. Saved login unchanged.").into()))
+        }
+        EngineAction::ClearAccountCredentials(_) | EngineAction::ClearAccountCredentialsFor { .. } => {
             Some((FeedbackTone::Info, t("Cleared saved credentials").into()))
         }
-        EngineAction::SetLowVaCompat(true) => Some((
-            FeedbackTone::Info,
-            t("32-bit tool compatibility ON (< 2 GiB)").into(),
-        )),
-        EngineAction::SetLowVaCompat(false)
-        | EngineAction::ToggleTheme
+        EngineAction::ToggleTheme
         | EngineAction::TogglePrivacy
         | EngineAction::ToggleDiscordRpc
         | EngineAction::ToggleGlobalHotkeys
@@ -125,6 +135,7 @@ pub fn feedback_for_action(
         | EngineAction::ToggleMuteBgBoxes
         | EngineAction::SetEcoPolicy(_)
         | EngineAction::SetAssetPool(_)
+        | EngineAction::RemoveBeta6PoolCap
         | EngineAction::SetAccountAssetPool { .. }
         | EngineAction::SetNativeFps(_)
         | EngineAction::SetAnisoMode(_)
@@ -150,6 +161,9 @@ pub fn feedback_for_action(
         | EngineAction::ToggleAccountMuteBg(_)
         | EngineAction::UpdateAccountHook { .. }
         | EngineAction::SetAccountWindowerProfile { .. }
+        | EngineAction::SetAccountWindowerPath { .. }
+        | EngineAction::AddWindowerPath { .. }
+        | EngineAction::RemoveWindowerPath(_)
         | EngineAction::SetAccountAshitaIni { .. }
         | EngineAction::SetAccountAutoLogin { .. }
         | EngineAction::SetAccountPreSignIn { .. }
@@ -336,8 +350,9 @@ pub fn resolve_feedback_after_dispatch(
     Some(candidate)
 }
 
-/// Renders the compact bottom-right Skyline transient save/action feedback pill.
-pub fn render_feedback_toast(msg: &str, tone: FeedbackTone, theme: SkylineTheme) -> Div {
+/// Keep feedback on the backdrop so it never hides the account editor's actions.
+pub fn render_feedback_toast(msg: &str, tone: FeedbackTone, theme: SkylineTheme, sheet_open: bool) -> Div {
+    let inset = if sheet_open { crate::sheet::ACCOUNT_SHEET_WIDTH } else { 0.0 };
     let (accent, icon_path) = match tone {
         FeedbackTone::Saved => (theme.ok, "icons/check.svg"),
         FeedbackTone::Info => (theme.ice, "icons/check.svg"),
@@ -345,19 +360,23 @@ pub fn render_feedback_toast(msg: &str, tone: FeedbackTone, theme: SkylineTheme)
     };
     div()
         .absolute()
-        .right(px(20.0))
+        .left(px(20.0))
+        .right(px(20.0 + inset))
         .bottom(px(20.0))
+        .flex()
+        .justify_end()
         .child(
             hstack(8.0)
+                .min_w_0()
                 .px(px(13.0))
                 .py(px(7.0))
-                .rounded(px(999.0))
+                .rounded(px(17.0))
                 .border_1()
                 .border_color(accent.opacity(0.55))
                 .bg(theme.rail)
                 .shadow_md()
                 .child(icon(icon_path, 13.0, 13.0, accent).flex_shrink_0())
-                .child(bold_txt(12.5, theme.ink, msg.to_string()).whitespace_nowrap()),
+                .child(bold_txt(12.5, theme.ink, msg.to_string()).min_w_0()),
         )
 }
 
@@ -417,13 +436,6 @@ mod tests {
                 None,
             ),
             Some((FeedbackTone::Saved, "Saved".into()))
-        );
-        assert_eq!(
-            feedback_for_action(&EngineAction::SetLowVaCompat(true), 2, None),
-            Some((
-                FeedbackTone::Info,
-                "32-bit tool compatibility ON (< 2 GiB)".into(),
-            ))
         );
         // Navigation, selection, launch, and internal capture suspend remain quiet.
         assert_eq!(feedback_for_action(&EngineAction::SelectAccount(1), 2, None), None);

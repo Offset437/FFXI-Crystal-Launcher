@@ -66,9 +66,50 @@ use std::fs;
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     }
 
+pub(crate) fn synthetic_pe32_with_exports(exports: &[&str]) -> Vec<u8> {
+    let mut buf = vec![0u8; 0x1000];
+    buf[0..2].copy_from_slice(b"MZ");
+    buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    let pe = 0x80usize;
+    buf[pe..pe + 4].copy_from_slice(b"PE\0\0");
+    buf[pe + 4..pe + 6].copy_from_slice(&0x014Cu16.to_le_bytes()); // i386
+    buf[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+    let opt_size = 224u16;
+    buf[pe + 20..pe + 22].copy_from_slice(&opt_size.to_le_bytes());
+    let opt = pe + 24;
+    buf[opt..opt + 2].copy_from_slice(&0x010Bu16.to_le_bytes()); // PE32
+    // NumberOfRvaAndSizes = 16
+    buf[opt + 92..opt + 96].copy_from_slice(&16u32.to_le_bytes());
+    // Export directory at RVA 0x1000 (file offset 0x400)
+    buf[opt + 96..opt + 100].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[opt + 100..opt + 104].copy_from_slice(&0x200u32.to_le_bytes());
+    // Section header: VSize=0x400, VAddr=0x1000, RawSize=0x400, RawPtr=0x400
+    let sec = opt + opt_size as usize;
+    buf[sec..sec + 6].copy_from_slice(b".edata");
+    buf[sec + 8..sec + 12].copy_from_slice(&0x400u32.to_le_bytes());
+    buf[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[sec + 16..sec + 20].copy_from_slice(&0x400u32.to_le_bytes());
+    buf[sec + 20..sec + 24].copy_from_slice(&0x400u32.to_le_bytes());
+
+    let exp = 0x400usize;
+    buf[exp + 24..exp + 28].copy_from_slice(&(exports.len() as u32).to_le_bytes());
+    let names_off = exp + 0x40;
+    let names_rva = 0x1040u32;
+    buf[exp + 32..exp + 36].copy_from_slice(&names_rva.to_le_bytes());
+    let mut str_off = names_off + exports.len() * 4 + 8;
+    for (i, sym) in exports.iter().enumerate() {
+        let sym_rva = 0x1000u32 + (str_off - exp) as u32;
+        buf[names_off + i * 4..names_off + i * 4 + 4].copy_from_slice(&sym_rva.to_le_bytes());
+        buf[str_off..str_off + sym.len()].copy_from_slice(sym.as_bytes());
+        buf[str_off + sym.len()] = 0;
+        str_off += sym.len() + 1;
+    }
+    buf
+}
+
     type TestZipEntry<'a> = (&'a str, &'a [u8], u16, u32, Option<u32>, Option<&'a str>);
 
-    fn build_test_zip(entries: &[TestZipEntry<'_>]) -> Vec<u8> {
+    pub(crate) fn build_test_zip(entries: &[TestZipEntry<'_>]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut cd = Vec::new();
         for &(cd_name, payload, version_made_by, external_attrs, declared_uncomp, lfh_name_override) in

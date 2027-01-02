@@ -10,6 +10,7 @@ use crate::win32_util::x86::{GetSystemInfo, RawSystemInfo};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
 /// `{6F1D2B60-D5A0-11CF-BFC7-444553540000}` — DirectInput `GUID_SysMouse`.
 const GUID_SYS_MOUSE: ComGuid =
@@ -56,7 +57,6 @@ static ORIG_GAMEPAD_GET_DEVICE_STATE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_DEVICE_DATA: AtomicUsize = AtomicUsize::new(0);
 static AUTO_LOGIN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static AUTO_LOGIN_STALLED: AtomicBool = AtomicBool::new(false);
-static LOGWINDO_PTR_VA: AtomicUsize = AtomicUsize::new(0);
 static MAX_USER_VA: OnceLock<usize> = OnceLock::new();
 
 fn max_user_address() -> usize {
@@ -72,22 +72,13 @@ fn max_user_address() -> usize {
     })
 }
 
-/// True while Auto-Login timed out on a lobby screen and `logwindo` (in-game chat window)
-/// has not yet opened manually.
+/// Telemetry only reads the latch. Live menu pointers belong to the game thread.
 pub fn is_stalled_outside_game() -> bool {
-    if !AUTO_LOGIN_STALLED.load(Ordering::Acquire) {
-        return false;
-    }
-    let log_va = LOGWINDO_PTR_VA.load(Ordering::Acquire);
-    if log_va != 0 && unsafe { open_menu(log_va).is_some() } {
-        // Player manually passed the modal and entered Vana'diel — clear the stall latch!
-        AUTO_LOGIN_STALLED.store(false, Ordering::Release);
-        return false;
-    }
-    true
+    AUTO_LOGIN_STALLED.load(Ordering::Acquire)
 }
 
 struct ActiveDriver {
+    game_thread: u32,
     machine: AutoLoginMachine,
     menus: MenuPointers,
     gfx: Arc<GfxRuntimeState>,
@@ -103,13 +94,12 @@ pub struct AutoLoginGuard {
 
 impl Drop for AutoLoginGuard {
     fn drop(&mut self) {
-        AUTO_LOGIN_ACTIVE.store(false, Ordering::Release);
-        AUTO_LOGIN_STALLED.store(false, Ordering::Release);
-        LOGWINDO_PTR_VA.store(0, Ordering::Release);
-        self.gfx.eco.set_auto_login_active(false);
         if let Ok(mut guard) = DRIVER.lock() {
             *guard = None;
         }
+        AUTO_LOGIN_ACTIVE.store(false, Ordering::Release);
+        AUTO_LOGIN_STALLED.store(false, Ordering::Release);
+        self.gfx.eco.set_auto_login_active(false);
     }
 }
 
@@ -120,10 +110,10 @@ pub fn arm(
     gfx: Arc<GfxRuntimeState>,
     emit_stage: Arc<dyn Fn(RuntimeStage) + Send + Sync>,
 ) -> AutoLoginGuard {
-    LOGWINDO_PTR_VA.store(menus.logwindo, Ordering::Release);
     AUTO_LOGIN_STALLED.store(false, Ordering::Release);
     if let Ok(mut guard) = DRIVER.lock() {
         *guard = Some(ActiveDriver {
+            game_thread: unsafe { GetCurrentThreadId() },
             machine: AutoLoginMachine::new(target_slot_1_based),
             menus,
             gfx: gfx.clone(),
@@ -388,15 +378,11 @@ unsafe fn dispatch_get_device_state(
             return hr;
         }
 
-        if !AUTO_LOGIN_ACTIVE.load(Ordering::Acquire) || cb_data != 256 || lpv_data.is_null() {
+        if cb_data != 256
+            || lpv_data.is_null()
+            || (!AUTO_LOGIN_ACTIVE.load(Ordering::Acquire) && !is_stalled_outside_game())
+        {
             return hr;
-        }
-
-        // Any non-`DI_OK` return (`DIERR_INPUTLOST`, `DIERR_NOTACQUIRED`, or `S_FALSE`) must
-        // zero the 256-byte key state table and normalize to `DI_OK` while Auto-Login drives taps.
-        if hr != 0 {
-            std::ptr::write_bytes(lpv_data as *mut u8, 0, 256);
-            hr = 0;
         }
 
         let mut injected_key = None;
@@ -405,7 +391,22 @@ unsafe fn dispatch_get_device_state(
 
         if let Ok(mut guard) = DRIVER.try_lock()
             && let Some(drv) = guard.as_mut()
+            && drv.game_thread == GetCurrentThreadId()
         {
+            // After timeout, observe manual entry without normalizing or injecting input.
+            // The same lock also protects disarm, so no menu read outlives the driver.
+            if !drv.machine.is_active() {
+                if is_stalled_outside_game() && open_menu(drv.menus.logwindo).is_some() {
+                    AUTO_LOGIN_STALLED.store(false, Ordering::Release);
+                }
+                return hr;
+            }
+
+            // Normalize non-DI_OK keyboard state only while Auto-Login drives taps.
+            if hr != 0 {
+                std::ptr::write_bytes(lpv_data as *mut u8, 0, 256);
+                hr = 0;
+            }
             let screen = read_screen(&drv.menus);
             let (key, stage) = drv.machine.on_frame(screen);
             injected_key = key;
@@ -414,6 +415,7 @@ unsafe fn dispatch_get_device_state(
                 stage_cb = Some(drv.emit_stage.clone());
             }
             if !drv.machine.is_active() {
+                // Publish timeout before Eco releases telemetry's other InGame gate.
                 if drv.machine.timed_out() {
                     AUTO_LOGIN_STALLED.store(true, Ordering::Release);
                 }
@@ -478,5 +480,91 @@ unsafe extern "system" fn hook_get_device_data(
             return 0; // Suppress unfocused device-teardown / S_FALSE overflow churn while Auto-Login drives input.
         }
         hr
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "system" fn sample(_: *mut c_void, len: u32, data: *mut c_void) -> i32 {
+        unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0x5a, len as usize) };
+        1 // S_FALSE distinguishes pass-through from active Auto-Login's DI_OK normalization.
+    }
+
+    fn keyboard() -> (i32, [u8; 256]) {
+        let mut keys = [0; 256];
+        let hr = unsafe {
+            dispatch_get_device_state(
+                sample as *const () as usize,
+                std::ptr::null_mut(),
+                256,
+                keys.as_mut_ptr().cast(),
+            )
+        };
+        (hr, keys)
+    }
+
+    #[test]
+    fn manual_entry_after_timeout_is_observed_only_by_the_game_keyboard() {
+        let gfx = Arc::new(GfxRuntimeState::new(Arc::new(crate::eco::EcoController::new())));
+        let primitive = [0u32; 28];
+        let controller = [0usize, 0, primitive.as_ptr() as usize];
+        let log = std::cell::Cell::new(0usize);
+        let menus = MenuPointers { logwindo: log.as_ptr() as usize, ..Default::default() };
+        let stages = Arc::new(Mutex::new(Vec::new()));
+        let start = || {
+            let events = stages.clone();
+            arm(1, menus, gfx.clone(), Arc::new(move |s| events.lock().unwrap().push(s)))
+        };
+        let until_last_frame = || {
+            log.set(0);
+            let guard = start();
+            for _ in 1..AutoLoginMachine::MAX_STALLED_FRAMES {
+                assert_eq!(keyboard(), (0, [0; 256]));
+            }
+            assert!(gfx.eco.is_auto_login_active());
+            assert!(!is_stalled_outside_game());
+            guard
+        };
+        let guard = until_last_frame();
+        assert_eq!(keyboard(), (0, [0; 256]));
+        assert!(!gfx.eco.is_auto_login_active());
+        assert!(is_stalled_outside_game());
+        let original = (1, [0x5a; 256]);
+        assert_eq!(keyboard(), original);
+        log.set(controller.as_ptr() as usize);
+        assert!(is_stalled_outside_game());
+        assert_eq!(std::thread::spawn(keyboard).join().unwrap(), original);
+        {
+            let _busy = DRIVER.lock().unwrap();
+            assert_eq!(keyboard(), original);
+        }
+        assert!(is_stalled_outside_game());
+        assert_eq!(keyboard(), original);
+        assert!(!is_stalled_outside_game());
+        assert_eq!(keyboard(), original);
+        assert!(stages.lock().unwrap().is_empty());
+        drop(guard);
+
+        // Exiting the game while stalled must retire the driver and its latch.
+        let guard = until_last_frame();
+        assert_eq!(keyboard(), (0, [0; 256]));
+        assert!(is_stalled_outside_game());
+        drop(guard);
+        assert!(!is_stalled_outside_game());
+        assert!(DRIVER.lock().unwrap().is_none());
+        assert_eq!(keyboard(), original);
+
+        // Normal entry on the last frame wins over timeout and emits one stage.
+        let _next = until_last_frame();
+        log.set(controller.as_ptr() as usize);
+        assert_eq!(std::thread::spawn(keyboard).join().unwrap(), original);
+        assert!(gfx.eco.is_auto_login_active());
+        assert_eq!(keyboard(), (0, [0; 256]));
+        assert!(!gfx.eco.is_auto_login_active());
+        assert!(!is_stalled_outside_game());
+        assert_eq!(keyboard(), original);
+        assert!(matches!(stages.lock().unwrap().as_slice(), [RuntimeStage::InGame { .. }]));
     }
 }

@@ -28,6 +28,9 @@ pub const PAD_RT: u32 = 1 << 17;
 pub struct GamepadSnapshot {
     pub connected: bool,
     pub slot: u32,
+    /// In-memory event number and node inode, independent of order within the scan.
+    #[cfg(target_os = "linux")]
+    pub evdev_node: (u32, u64),
     pub is_playstation: bool,
     pub kind_label: Option<&'static str>,
     pub battery: Option<&'static str>,
@@ -628,7 +631,7 @@ mod linux_evdev {
     use std::fs::{self, File};
     use std::io::Write;
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -781,6 +784,7 @@ mod linux_evdev {
 
     struct OpenPad {
         slot: u32,
+        node: (u32, u64),
         path: PathBuf,
         file: File,
         has_abs: bool,
@@ -904,6 +908,7 @@ mod linux_evdev {
             .enumerate()
             .map(|(i, c)| OpenPad {
                 slot: i as u32,
+                node: (c.event_idx, c.file.metadata().map_or(0, |m| m.ino())),
                 path: c.path,
                 file: c.file,
                 has_abs: c.has_abs,
@@ -1001,6 +1006,7 @@ mod linux_evdev {
         Some(GamepadSnapshot {
             connected: true,
             slot: pad.slot,
+            evdev_node: pad.node,
             is_playstation: pad.is_playstation,
             kind_label: Some(pad.kind_label),
             battery: None,
@@ -1034,6 +1040,44 @@ mod linux_evdev {
         nums
     }
 
+    // Re-rank a newly connected physical pad even when four virtual relays are open.
+    // A full set should never re-arm the fast retry interval on the same topology.
+    fn needs_scan(count: usize, changed: bool, retries: u8, missing: bool) -> bool {
+        count == 0 || changed || retries > 0 || (count < 4 && missing)
+    }
+
+    #[test]
+    fn full_gamepad_list_rechecks_changes_and_stops_when_settled() {
+        assert!(needs_scan(4, true, 0, false));
+        assert!(needs_scan(4, false, 1, false));
+        assert!(!needs_scan(4, false, 0, false));
+        assert!(!needs_scan(4, false, 0, true));
+        assert!(needs_scan(3, false, 0, true));
+    }
+
+    /// An evdev endpoint can briefly return ENODEV without its event number disappearing.
+    /// Retry only previously live nodes that are still present but could not be reopened.
+    fn update_missing(missing: &mut Vec<u32>, devices: &[u32], opened: impl Iterator<Item = u32>) {
+        if missing.is_empty() {
+            return;
+        }
+        missing.retain(|n| devices.contains(n));
+        for n in opened {
+            missing.retain(|&lost| lost != n);
+        }
+    }
+
+    #[test]
+    fn gamepad_retries_only_still_present_failed_nodes() {
+        let mut missing = vec![4, 7];
+        update_missing(&mut missing, &[2, 4, 7, 8], [2, 8].into_iter());
+        assert_eq!(missing, [4, 7]);
+        update_missing(&mut missing, &[2, 4, 7, 8], [2, 4, 8].into_iter());
+        assert_eq!(missing, [7]);
+        update_missing(&mut missing, &[2, 4, 8], [2, 4, 8].into_iter());
+        assert!(missing.is_empty());
+    }
+
     /// Background 125 Hz evdev reader holding persistent fds (no syscalls on the UI thread).
     fn cached_state() -> &'static Mutex<CachedPadState> {
         static STATE: OnceLock<Mutex<CachedPadState>> = OnceLock::new();
@@ -1045,9 +1089,10 @@ mod linux_evdev {
                     let mut pads: Vec<OpenPad> = Vec::new();
                     let mut last_scan: Option<Instant> = None;
                     let mut last_devices: Vec<u32> = Vec::new();
-                    let mut acl_retries_left: u8 = 0;
+                    let mut retries_left: u8 = 0;
+                    let mut missing = Vec::new();
                     loop {
-                        let scan_interval = if acl_retries_left > 0 {
+                        let scan_interval = if retries_left > 0 {
                             Duration::from_millis(250)
                         } else if pads.is_empty() {
                             Duration::from_millis(1200)
@@ -1059,16 +1104,22 @@ mod linux_evdev {
                             let devices = event_device_fingerprint();
                             let dev_changed = devices != last_devices;
                             if dev_changed {
-                                acl_retries_left = 8;
+                                retries_left = 8;
                             }
-                            if pads.is_empty() || (pads.len() < 4 && (dev_changed || acl_retries_left > 0)) {
+                            if needs_scan(
+                                pads.len(),
+                                dev_changed,
+                                retries_left,
+                                !missing.is_empty(),
+                            ) {
                                 let (scanned, saw_eacces) = scan_gamepads();
+                                update_missing(&mut missing, &devices, scanned.iter().map(|p| p.node.0));
                                 pads = scanned;
                                 last_devices = devices;
-                                if saw_eacces && acl_retries_left > 0 {
-                                    acl_retries_left -= 1;
+                                if (saw_eacces || !missing.is_empty()) && retries_left > 0 {
+                                    retries_left -= 1;
                                 } else {
-                                    acl_retries_left = 0;
+                                    retries_left = 0;
                                 }
                             }
                         }
@@ -1082,18 +1133,19 @@ mod linux_evdev {
                             if let Some(snap) = read_snapshot(pad) {
                                 if count < snaps.len() {
                                     snaps[count] = snap;
-                                    paths[count] = Some(pad.path.clone());
+                                    paths[pad.slot as usize] = Some(pad.path.clone());
                                     count += 1;
                                 }
                                 combined_mask |= snap.buttons_mask;
                             } else {
+                                missing.push(pad.node.0);
                                 disconnected = true;
                             }
                         }
                         if disconnected {
                             pads.clear();
                             last_devices.clear();
-                            acl_retries_left = 0;
+                            retries_left = 0;
                             last_scan = None;
                         }
 

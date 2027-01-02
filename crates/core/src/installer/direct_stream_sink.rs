@@ -9,16 +9,17 @@ use super::cab_lzx::CabExtractTarget;
 use super::cab_stream::{feed_cab_file_to_pool, CabWorkerPool, StreamingCabFeeder};
 use super::direct_cli::{write_progress_step, DirectInstallSpec};
 use super::direct_install::{
-    plan_msi_vs_polp, precreate_confined_target_dirs, DirectExtractOutput,
+    plan_msi_vs_polp, precreate_confined_target_dirs, CabTotals, DirectExtractOutput,
 };
 use super::direct_pipelines::{
-    is_safe_single_filename, map_polp_err, merge_sibling_results, DoneGuard, DoneSignal,
+    is_safe_single_filename, map_polp_err, merge_sibling_results, validate_extracted_msis_registration,
+    DoneGuard, DoneSignal,
 };
 use super::fxpk_tar::{stream_fxpk_to_sink, FxpkByteSource, MultiPartReader, OfficialManifest};
 use super::http_fxpk_stream::HttpFxpkStreamReader;
 use super::msi_cfb::{MsiDatabase, ParsedMsiPackage};
 use super::tar::TarSink;
-use super::{InstallerError, IO_BUF_BYTES};
+use super::{InstallerError, ProgressBytes, IO_BUF_BYTES};
 use crate::updater::{run_polp_direct_work, DirectManifestSnapshot};
 use crate::util::{format_bytes, reject_if_symlink};
 use std::collections::{HashMap, HashSet};
@@ -41,12 +42,12 @@ enum ActiveTarEntry {
 }
 
 struct DirectInstallTarSink<'a> {
-    pol_dir: PathBuf,
-    ffxi_dir: PathBuf,
+    spec: &'a DirectInstallSpec,
     stage_dir: PathBuf,
     stage_created: bool,
     need_dx_redist: bool,
     cab_pool: Arc<CabWorkerPool>,
+    cab_totals: CabTotals,
     pol_snap: Option<&'a DirectManifestSnapshot>,
     ffxi_snap: Option<&'a DirectManifestSnapshot>,
     polp_tx: Option<Sender<(bool, Vec<usize>)>>,
@@ -303,8 +304,16 @@ impl TarSink for DirectInstallTarSink<'_> {
             ActiveTarEntry::MsiBuffer { is_pol: true, buf } => {
                 let mut db = MsiDatabase::from_bytes(buf)?;
                 let pkg = db.parse_package()?;
-                let (targets, indices) = plan_msi_vs_polp(&pkg, &self.pol_dir, self.pol_snap)?;
-                precreate_confined_target_dirs(&self.pol_dir, &targets)?;
+                // Check each MSI before extracting its CABs. The other MSI may arrive later.
+                validate_extracted_msis_registration(
+                    self.spec,
+                    &pkg,
+                    self.ffxi_pkg.as_ref().unwrap_or(&ParsedMsiPackage::default()),
+                )?;
+                let (targets, indices) = plan_msi_vs_polp(
+                    &pkg, &self.spec.pol_dir, self.pol_snap.map_or(&[], |s| &s.manifest), &mut self.cab_totals,
+                )?;
+                precreate_confined_target_dirs(&self.spec.pol_dir, &targets)?;
                 if let Some(ref tx) = self.polp_tx {
                     let _ = tx.send((true, indices.clone()));
                 }
@@ -333,8 +342,15 @@ impl TarSink for DirectInstallTarSink<'_> {
             ActiveTarEntry::MsiBuffer { is_pol: false, buf } => {
                 let mut db = MsiDatabase::from_bytes(buf)?;
                 let pkg = db.parse_package()?;
-                let (targets, indices) = plan_msi_vs_polp(&pkg, &self.ffxi_dir, self.ffxi_snap)?;
-                precreate_confined_target_dirs(&self.ffxi_dir, &targets)?;
+                validate_extracted_msis_registration(
+                    self.spec,
+                    self.pol_pkg.as_ref().unwrap_or(&ParsedMsiPackage::default()),
+                    &pkg,
+                )?;
+                let (targets, indices) = plan_msi_vs_polp(
+                    &pkg, &self.spec.ffxi_dir, self.ffxi_snap.map_or(&[], |s| &s.manifest), &mut self.cab_totals,
+                )?;
+                precreate_confined_target_dirs(&self.spec.ffxi_dir, &targets)?;
                 if let Some(ref tx) = self.polp_tx {
                     let _ = tx.send((false, indices.clone()));
                 }
@@ -382,9 +398,7 @@ where
     F: FnMut(u8, &str, &str, u64, u64) + Send,
 {
     let reader = MultiPartReader::open(fxpk_parts)?;
-    let total_uncomp = manifest
-        .map(|m| m.total_uncompressed_size)
-        .unwrap_or(6_800_000_000);
+    let total_uncomp = manifest.map_or(0, |m| m.total_uncompressed_size);
     let expected_sha256 = manifest.map(|m| m.archive_sha256.as_str());
     let shared_abort = Arc::new(AtomicBool::new(cancel.load(Ordering::Relaxed)));
     install_streaming_from_reader(
@@ -475,7 +489,6 @@ where
 
     let (polp_tx, polp_rx) = std::sync::mpsc::channel::<(bool, Vec<usize>)>();
     let pf_ref = spec.progress_file.as_deref();
-    let total_est = total_uncomp.max(1);
     let cab_bytes_done = Arc::new(AtomicU64::new(0));
     let cab_files_done = Arc::new(AtomicUsize::new(0));
     let poll_cancel = |flag: &AtomicBool| {
@@ -504,12 +517,12 @@ where
     ));
 
     let mut sink = DirectInstallTarSink {
-        pol_dir: spec.pol_dir.clone(),
-        ffxi_dir: spec.ffxi_dir.clone(),
+        spec,
         stage_dir: stage_dir.clone(),
         stage_created: false,
         need_dx_redist,
         cab_pool: Arc::clone(&cab_pool),
+        cab_totals: CabTotals::default(),
         pol_snap,
         ffxi_snap,
         polp_tx: Some(polp_tx),
@@ -596,9 +609,8 @@ where
                         return;
                     }
                     last_prog_emit = Instant::now();
-                    let pct = (6 + ((uncomp_done.saturating_mul(78)) / total_est).min(78)) as u8;
                     let files_now = cab_files_ref.load(Ordering::Relaxed);
-                    let (step, detail, done_b, total_b) =
+                    let (step, bytes, speed) =
                         if let (Some(dl_atom), Some(dl_tot)) = (&online_downloaded, online_total) {
                             let dl_now = dl_atom.load(Ordering::Relaxed).min(dl_tot);
                             let dt = started_at.elapsed().as_secs_f64();
@@ -610,28 +622,20 @@ where
                             };
                             (
                                 "Streaming & installing PlayOnline & FINAL FANTASY XI…",
-                                format!(
-                                    "{} / {}{speed} · {files_now} files installed",
-                                    format_bytes(dl_now),
-                                    format_bytes(dl_tot)
-                                ),
-                                dl_now,
-                                dl_tot,
+                                ProgressBytes::new(dl_now, dl_tot),
+                                speed,
                             )
                         } else {
                             (
                                 "Installing PlayOnline & FINAL FANTASY XI…",
-                                format!(
-                                    "{} / {} · {files_now} files installed",
-                                    format_bytes(uncomp_done),
-                                    format_bytes(total_est)
-                                ),
-                                uncomp_done,
-                                total_est,
+                                ProgressBytes::new(uncomp_done, total_uncomp),
+                                String::new(),
                             )
                         };
-                    on_progress(pct, step, &detail, done_b, total_b);
-                    write_progress_step(pf_ref, pct, step, &detail, done_b, total_b);
+                    let pct = bytes.percent(6, 84);
+                    let detail = format!("{files_now} files installed{speed}");
+                    on_progress(pct, step, &detail, bytes.done, bytes.total);
+                    write_progress_step(pf_ref, pct, step, &detail, bytes.done, bytes.total);
                 },
                 guard.sink,
             );
@@ -643,13 +647,11 @@ where
         };
         let pool_res = cab_pool.finish_with_progress(|bytes_now, files_now| {
             poll_cancel(&abort_s);
-            let pct = (84 + ((files_now.min(66_000) * 8) / 66_000)) as u8;
-            let detail = format!(
-                "Unpacking game files… {files_now} files installed ({})",
-                format_bytes(bytes_now)
-            );
-            on_progress(pct, "Finishing game file extraction…", &detail, bytes_now, total_est);
-            write_progress_step(pf_ref, pct, "Finishing game file extraction…", &detail, bytes_now, total_est);
+            let bytes = ProgressBytes::new(bytes_now, sink.cab_totals.bytes);
+            let pct = bytes.percent(84, 92);
+            let detail = format!("{files_now} files installed");
+            on_progress(pct, "Finishing game file extraction…", &detail, bytes_now, bytes.total);
+            write_progress_step(pf_ref, pct, "Finishing game file extraction…", &detail, bytes_now, bytes.total);
         });
         if pool_res.is_err() {
             abort_s.store(true, Ordering::Relaxed);

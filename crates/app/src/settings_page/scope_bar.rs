@@ -52,6 +52,17 @@ pub(crate) fn is_asset_pool_overridden(acc: &AccountView, global_pool: AssetPool
     effective_asset_pool_override(acc.asset_pool, global_pool).is_some()
 }
 
+pub(super) fn live_asset_pool_account<'a>(
+    accounts: &'a [AccountView],
+    selected: Option<&'a AccountView>,
+) -> Option<&'a AccountView> {
+    selected
+        .map_or(accounts, std::slice::from_ref)
+        .iter()
+        .filter(|a| a.lamp == crystal_core::AccountLamp::Game && a.telemetry.asset_pool_mib > 0)
+        .max_by_key(|a| (a.telemetry.asset_pool_verified, a.telemetry.asset_pool_mib))
+}
+
 /// Returns `true` when the `"Reset to global"` scope button should be interactive.
 pub(crate) const fn can_reset_scope_to_global(custom_n: usize) -> bool {
     custom_n > 0
@@ -136,7 +147,7 @@ pub(crate) fn resolution_conflict_badge(
         let shown = display_profile_name(prof, privacy_mode);
         Some((
             format!("Overridden by Windower profile '{shown}' ({pw}×{ph})"),
-            true,
+            !diag.windower_profile_size,
         ))
     } else {
         None
@@ -159,6 +170,13 @@ pub(crate) fn menu_scale_conflict_badge(
     diag: &AccountOverrideDiagnostics,
     privacy_mode: bool,
 ) -> Option<String> {
+    if let (Some((mw, mh)), Some((w, h))) = (diag.windower_fixed_menu, diag.windower_window_size) {
+        return Some(format!(
+            "{} {mw}×{mh} · {} {w}×{h}",
+            t("Windower menu"),
+            t("Window resolution"),
+        ));
+    }
     diag.windower_controls_menu_scale
         .as_ref()
         .map(|(scale, prof)| {
@@ -302,6 +320,15 @@ pub(crate) fn render_scope_bar(
     let acc_picker_open = !effective_global && open_dd == Some(SettingsDropdown::AccountProfile);
     let copy_open = !effective_global && copy_menu_open && snap.accounts.len() > 1;
     let scope = kind.copy_scope();
+    let custom_label = |count: usize| {
+        if kind == ScopeBarKind::Controller {
+            t("Custom").to_owned()
+        } else if crystal_core::is_japanese() {
+            format!("個別設定 {count} 件")
+        } else {
+            format!("{count} custom")
+        }
+    };
 
     let subtitle = if effective_global {
         t("Global defaults apply to every account unless overridden in an individual account profile.")
@@ -355,12 +382,7 @@ pub(crate) fn render_scope_bar(
                             let multi = snap.accounts.len() > 1;
                             let active = !effective_global;
                             let status_pill = if custom_n > 0 {
-                                let label = if kind == ScopeBarKind::Controller {
-                                    t("Custom").to_string()
-                                } else {
-                                    format!("{custom_n} custom")
-                                };
-                                pill_badge(label, theme.ice_hi, false)
+                                pill_badge(custom_label(custom_n), theme.ice_hi, false)
                                     .bg(theme.badge)
                                     .border_1()
                                     .border_color(theme.ice.opacity(0.45))
@@ -437,18 +459,11 @@ pub(crate) fn render_scope_bar(
                                                     kind,
                                                 );
                                                 let label = if cn > 0 {
-                                                    if kind == ScopeBarKind::Controller {
-                                                        format!("{} · Custom", cand.display_name)
-                                                    } else {
-                                                        format!(
-                                                            "{} · {cn} custom",
-                                                            cand.display_name
-                                                        )
-                                                    }
+                                                    format!("{} · {}", cand.display_name, custom_label(cn))
                                                 } else if kind == ScopeBarKind::Controller {
                                                     cand.display_name.clone()
                                                 } else {
-                                                    format!("{} · Using global", cand.display_name)
+                                                    format!("{} · {}", cand.display_name, t("Using global"))
                                                 };
                                                 menu_check_item(
                                                     SharedString::from(format!(

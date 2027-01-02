@@ -2,6 +2,207 @@ use super::*;
 use crate::util::TestDir;
 
     #[test]
+    fn direct_setup_localizes_the_steps_before_and_after_extracting() {
+        use crate::locale::{status::translate_job_step, with_test_japanese};
+        let messages = [
+            "Starting install…",
+            "Starting 1-click streaming PlayOnline & FFXI install…",
+            "Starting fast direct PlayOnline & FFXI install…",
+            "Review the Windows prompt for Crystal Launcher. Live updates require an internet connection.",
+            "Checking latest Square Enix manifests…",
+            "Comparing official installer baseline against live PlayOnline & FFXI servers",
+            "Registering PlayOnline & FINAL FANTASY XI…",
+            "Writing 32-bit registry, COM classes, TypeLibs, and verifying DirectPlay / DirectX",
+            "Install cancelled", "Install failed", "Install complete",
+        ];
+        for msg in messages {
+            with_test_japanese(false, || assert_eq!(translate_job_step(msg), msg));
+            with_test_japanese(true, || assert!(!translate_job_step(msg).is_ascii(), "{msg}"));
+        }
+    }
+
+    #[test]
+    fn offline_setup_never_infers_patch_success_from_exit_code_or_stale_progress() {
+        use super::direct_cli::DirectProgressWire as Progress;
+        use crate::locale::{status::translate_job_step, with_test_japanese};
+
+        let offline = "Run an update to finish patching PlayOnline and FFXI.";
+        let online = "Installed & patched to POL 1 · FFXI 2 (3 live updates applied)";
+        let mut last = Progress {
+            percent: 100, step: "Install complete".into(), detail: offline.into(),
+            bytes_done: 0, bytes_total: 0, error: None, done: true,
+        };
+        assert_eq!(Progress::setup_summary(Some(last.clone())), offline);
+        last.detail = online.into();
+        assert_eq!(Progress::setup_summary(Some(last.clone())), online);
+        let unknown = Progress::setup_summary(None);
+        assert_eq!(unknown, "Check for PlayOnline and FFXI updates.");
+        last.done = false;
+        assert_eq!(Progress::setup_summary(Some(last.clone())), unknown);
+        last.done = true;
+        last.error = Some("Failed".into());
+        assert_eq!(Progress::setup_summary(Some(last)), unknown);
+        with_test_japanese(true, || {
+            assert_eq!(translate_job_step("Official setup completed"), "公式セットアップが完了しました");
+            assert!(translate_job_step(offline).contains("更新を実行"));
+            assert!(translate_job_step(&unknown).contains("更新を確認"));
+            assert!(translate_job_step(online).contains("POL 1 · FFXI 2、更新 3 件"));
+        });
+    }
+
+    #[test]
+    fn eu_viewer_omits_only_the_empty_drm_key_before_validation() {
+        use super::direct_reg::{build_registration_plan_from_msis, validate_registration_plan_for_apply, RegistrationPlan};
+        use super::msi_cfb::{MsiRegRow, ParsedMsiPackage};
+
+        let mut viewer = ParsedMsiPackage::default();
+        viewer.registry.push(MsiRegRow {
+            root: 2,
+            key: r"Software\Microsoft\Cryptography\DRM_RNG".into(),
+            name: String::new(),
+            value: String::new(),
+        });
+        let empty = ParsedMsiPackage::default();
+        let plan = |region, pol: &ParsedMsiPackage, game: &ParsedMsiPackage| {
+            build_registration_plan_from_msis(
+                region, pol, game, r"C:\Game\PlayOnlineViewer", r"C:\Game\FINAL FANTASY XI",
+                Vec::new(), None,
+            )
+        };
+        let eu = plan(Region::Eu, &viewer, &empty);
+        assert!(eu.reg_entries.is_empty());
+        validate_registration_plan_for_apply(&eu).unwrap();
+
+        for bad in [
+            plan(Region::Us, &viewer, &empty),
+            plan(Region::Jp, &viewer, &empty),
+            plan(Region::Eu, &empty, &viewer),
+        ] {
+            assert!(validate_registration_plan_for_apply(&bad).is_err());
+        }
+        let mut raw = eu;
+        raw.reg_entries = plan(Region::Us, &viewer, &empty).reg_entries;
+        let decoded: RegistrationPlan = serde_json::from_slice(&serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert!(validate_registration_plan_for_apply(&decoded).is_err());
+        viewer.registry[0].value = "data".into();
+        assert!(validate_registration_plan_for_apply(&plan(Region::Eu, &viewer, &empty)).is_err());
+    }
+
+    #[test]
+    fn full_install_seeds_only_missing_player_settings() {
+        use super::direct_reg::{build_registration_plan_from_msis, render_wine_reg_text};
+        use super::direct_reg_apply::render_wine_reg_for_prefix;
+        use super::msi_cfb::{MsiRegRow, ParsedMsiPackage};
+
+        let row = |root, key: &str, name: &str, value: &str| MsiRegRow {
+            root, key: key.into(), name: name.into(), value: value.into(),
+        };
+        for (region, branch, vendor, interface) in [
+            (Region::Us, "PlayOnlineUS", "SquareEnix", "001b1394"),
+            (Region::Eu, "PlayOnlineEU", "SquareEnix", "001b1394"),
+            (Region::Jp, "PlayOnline", "Square", "01234567"),
+        ] {
+            let base = format!(r"Software\{branch}");
+            let game = format!(r"{base}\{vendor}\FinalFantasyXI");
+            let viewer = format!(r"{base}\{vendor}\PlayOnlineViewer");
+            let mut pol = ParsedMsiPackage::default();
+            pol.registry.extend([
+                row(2, &viewer, "FirstBootPlayMovie", "#0"),
+                row(2, &format!(r"{viewer}\Settings"), "WindowW", "#640"),
+                row(2, &format!(r"{viewer}\Settings\Controler"), "Cancel", "#2"),
+                row(1, &format!(r"Software\Microsoft\{branch}"), "pol_shortcut", "#1"),
+                row(2, &format!(r"{base}\Interface"), "1000", interface),
+                row(2, &format!(r"{base}\InstallFolder"), "1000", "[INSTALLFOLDER_NOSLASH]"),
+            ]);
+            let mut ffxi = ParsedMsiPackage::default();
+            ffxi.registry.extend([
+                row(2, &game.to_ascii_uppercase(), "0034", "#1"),
+                row(2, &game, "0022", "#1"),
+                row(2, &game, "bFirst", "#x00"),
+                row(1, r"Software\SquareEnix\FINAL FANTASY XI", "StartMenuShortcutsInstalled", "#1"),
+                row(2, &format!(r"{base}\InstallFolder"), "0001", "[INSTALLFOLDER_NOSLASH]"),
+                row(2, &format!("{game}Other"), "0034", "#3"),
+            ]);
+            let plan = build_registration_plan_from_msis(
+                region, &pol, &ffxi, r"C:\New\PlayOnlineViewer", r"C:\New\FINAL FANTASY XI",
+                Vec::new(), None,
+            );
+            for entry in &plan.reg_entries {
+                let registration = entry.name == "1000" || entry.key.ends_with("Other");
+                assert_eq!(entry.overwrite, registration, "{region:?} {entry:?}");
+            }
+            assert_eq!(plan.deferred_install_folders.len(), 2);
+            assert!(plan.deferred_install_folders.iter().all(|e| e.overwrite));
+            let fresh = render_wine_reg_text(&plan).unwrap();
+            assert!(fresh.contains("\"0034\"=dword:00000001"));
+            assert!(fresh.contains("\"bFirst\"=hex:00"));
+            assert!(fresh.contains("\"Cancel\"=dword:00000002"));
+            assert!(fresh.contains("\"pol_shortcut\"=dword:00000001"));
+
+            for (arch, folder) in [("win32", ""), ("win64", "pfx")] {
+                let prefix = TestDir::new("msi-settings");
+                let dir = prefix.join(folder);
+                std::fs::create_dir_all(dir.join("drive_c")).unwrap();
+                assert_eq!(render_wine_reg_for_prefix(&plan, &prefix, false).unwrap(), fresh);
+                let wow = if arch == "win32" { "" } else { "Wow6432Node\\" };
+                let root = format!(r"software\{wow}{branch}");
+                let system = format!(
+                    "#arch={arch}\n[{root}\\{vendor}\\FinalFantasyXI]\n\
+                     \"0034\"=dword:00000002\n\"BFIRST\"=hex:01\n\
+                     [{root}\\{vendor}\\PlayOnlineViewer\\Settings\\Controler]\n\"cancel\"=dword:00000000\n\
+                     [{root}\\InstallFolder]\n\"0001\"=\"old\"\n[{root}\\Interface]\n\"1000\"=\"old\"\n"
+                );
+                let user = format!(
+                    "[Software\\Microsoft\\{branch}]\n\"POL_SHORTCUT\"=dword:00000000\n\
+                     [Software\\SquareEnix\\FINAL FANTASY XI]\n\"StartMenuShortcutsInstalled\"=dword:00000000\n"
+                );
+                std::fs::write(dir.join("system.reg"), system.replace('\\', "\\\\")).unwrap();
+                std::fs::write(dir.join("user.reg"), user.replace('\\', "\\\\")).unwrap();
+                let import = render_wine_reg_for_prefix(&plan, &prefix, false).unwrap();
+                assert_eq!(import.contains("Wow6432Node"), arch == "win64");
+                assert!(!import.contains("\"0034\"=dword:00000001"));
+                assert!(import.contains("\"0034\"=dword:00000003"));
+                for name in ["bFirst", "Cancel", "pol_shortcut", "StartMenuShortcutsInstalled"] {
+                    assert!(!import.contains(&format!("\"{name}\"=")));
+                }
+                assert!(import.contains("\"0022\"=dword:00000001"));
+                assert!(import.contains("\"WindowW\"=dword:00000280"));
+                let product = format!("\"1000\"=\"{interface}\"");
+                assert!(import.contains(&product));
+                assert!(import.contains(r#""0001"="C:\\New\\FINAL FANTASY XI""#));
+                // A running wineserver may have values absent from this snapshot.
+                let active = render_wine_reg_for_prefix(&plan, &prefix, true).unwrap();
+                assert!(!active.contains("\"WindowW\"="));
+                assert!(!active.contains("\"0022\"="));
+                assert!(active.contains(&product));
+                assert!(active.contains(r#""0001"="C:\\New\\FINAL FANTASY XI""#));
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_wine_registry_is_not_a_fresh_install() {
+        use super::direct_reg::build_registration_plan_from_msis;
+        use super::direct_reg_apply::render_wine_reg_for_prefix;
+        use super::msi_cfb::{MsiRegRow, ParsedMsiPackage};
+        let mut pol = ParsedMsiPackage::default();
+        pol.registry.push(MsiRegRow {
+            root: 1, key: r"Software\Microsoft\PlayOnlineEU".into(),
+            name: "pol_shortcut".into(), value: "#1".into(),
+        });
+        let plan = build_registration_plan_from_msis(
+            Region::Eu, &pol, &ParsedMsiPackage::default(), r"C:\New\PlayOnlineViewer",
+            r"C:\New\FINAL FANTASY XI", Vec::new(), None,
+        );
+        for file in ["system.reg", "user.reg"] {
+            let prefix = TestDir::new("msi-read-error");
+            std::fs::create_dir(prefix.join(file)).unwrap();
+            let error = render_wine_reg_for_prefix(&plan, &prefix, false).unwrap_err();
+            assert!(error.to_string().contains(file));
+        }
+    }
+
+    #[test]
     fn direct_reg_parses_msi_value_types_and_renders_wow6432_wine_reg() {
         use super::direct_reg::{
             build_repair_registration_plan, parse_msi_reg_value, render_wine_reg_text, RegValueKind,
@@ -52,24 +253,34 @@ use crate::util::TestDir;
         // Verify RE-confirmed JP & EU App.PolAppCom CLSIDs (pol.exe VA 0x4BC918).
         let mut jp_inst = inst.clone();
         jp_inst.region = Region::Jp;
+        assert_eq!(build_repair_registration_plan(&jp_inst).interface_value("1000"), Some("01234567"));
         assert!(render_wine_reg_text(&build_repair_registration_plan(&jp_inst))
             .unwrap()
             .contains("{1BD94C71-26E5-42C3-8A8A-8D4F004A309E}"));
         let mut eu_inst = inst;
         eu_inst.region = Region::Eu;
+        assert_eq!(build_repair_registration_plan(&eu_inst).interface_value("1000"), Some("001b1394"));
         assert!(render_wine_reg_text(&build_repair_registration_plan(&eu_inst))
             .unwrap()
             .contains("{2A670579-4385-4592-925B-50434026C86C}"));
 
         // `overwrite: false` must preserve pre-existing Wine system.reg entries.
         use super::direct_reg::{
-            parse_existing_wine_system_reg, render_wine_reg_text_filtered,
+            parse_existing_wine_reg, render_wine_reg_text_filtered,
             validate_registration_plan_for_apply, RegEntry, RegRoot,
         };
         let existing_sys = "[Software\\\\Wow6432Node\\\\PlayOnlineUS\\\\Interface] 1700000000\n\"1000\"=\"custom\"\n";
-        let existing = parse_existing_wine_system_reg(existing_sys);
+        let existing = parse_existing_wine_reg(existing_sys, "HKEY_LOCAL_MACHINE");
         let filtered = render_wine_reg_text_filtered(&plan, Some(&existing)).unwrap();
         assert!(!filtered.contains("\"1000\"=\"001b1394\""));
+
+        let prefix = TestDir::new("active-repair");
+        let repair = || super::direct_reg_apply::render_wine_reg_for_prefix(&plan, &prefix, true).unwrap();
+        let active = repair();
+        assert!(active.contains("\"1000\"=\"001b1394\""));
+        assert!(!active.contains("\"0034\"="));
+        std::fs::write(prefix.join("system.reg"), existing_sys).unwrap();
+        assert!(!repair().contains("\"1000\"=\"001b1394\""));
 
         // Security allowlist rejects arbitrary HKLM Run keys, shell verbs, injections, and bad ACL dirs.
         let mut bad_run = plan.clone();
@@ -498,7 +709,7 @@ use crate::util::TestDir;
     fn b5_installer_regions_compatdata_win32_arch_and_interface_fallback() {
         use super::direct_cli::{default_direct_install_dirs, region_install_subdir};
         use super::direct_reg::{
-            is_wine_system_reg_win32, parse_existing_wine_system_reg,
+            is_wine_system_reg_win32, parse_existing_wine_reg,
             render_wine_reg_text_filtered_arch,
         };
 
@@ -570,7 +781,7 @@ use crate::util::TestDir;
             b"\"\n[Software\\\\Wow6432Node\\\\PlayOnlineUS\\\\Square\\\\FinalFantasyXI]\n\"0001\"=dword:00000500\n",
         );
         let lossy = String::from_utf8_lossy(&raw_sys_reg);
-        let existing = parse_existing_wine_system_reg(&lossy);
+        let existing = parse_existing_wine_reg(&lossy, "HKEY_LOCAL_MACHINE");
         assert!(existing.contains(&(
             "hkey_local_machine\\software\\wow6432node\\playonlineus\\square\\finalfantasyxi".into(),
             "0001".into()
@@ -615,7 +826,7 @@ use crate::util::TestDir;
         use super::direct_install::effective_dx_redist_dir;
         use super::direct_reg::{
             build_repair_registration_plan, render_wine_reg_text,
-            validate_registration_plan_for_apply,
+            validate_registration_plan_for_apply, RegValueKind,
         };
         use super::direct_stream_sink::{
             external_media_cab_names, verify_all_declared_cabs_arrived,
@@ -663,8 +874,8 @@ use crate::util::TestDir;
         // all regions, passes allowlist validation, and resolves inferred Wine prefix when None.
         for (region, exp_contents_clsid, exp_contents_dll) in [
             (Region::Jp, "{B61D1955-FDFF-44B0-BB43-E096F752FDD6}", "PolContents.dll"),
-            (Region::Us, "{3FC1EF9A-F346-413C-BB47-ED6F9A4BD52F}", "polcontentsINT.dll"),
-            (Region::Eu, "{62021866-976B-49A3-A18B-7A44869008A2}", "PolContents.dll"),
+            (Region::Us, "{62021866-976B-49A3-A18B-7A44869008A2}", "PolContents.dll"),
+            (Region::Eu, "{3FC1EF9A-F346-413C-BB47-ED6F9A4BD52F}", "polcontentsINT.dll"),
         ] {
             let inst = crate::config::Installation {
                 id: "rep".into(),
@@ -700,8 +911,19 @@ use crate::util::TestDir;
             assert!(reg_txt.contains("SOFTWARE\\Classes\\POLCore.POLCoreCom\\CLSID"));
             assert!(reg_txt.contains("SOFTWARE\\Classes\\POLCore.POLCoreCom\\CurVer"));
             assert!(reg_txt.contains("SOFTWARE\\Classes\\FFXi.FFXiEntry\\CurVer"));
-            assert!(reg_txt.contains(exp_contents_clsid));
-            assert!(reg_txt.contains(exp_contents_dll));
+            let inproc = format!(r"CLSID\{exp_contents_clsid}\InprocServer32");
+            let suffix = format!(r"\viewer\contents\{exp_contents_dll}");
+            assert!(plan.reg_entries.iter().any(|entry| {
+                entry.key == inproc && entry.name.is_empty()
+                    && matches!(&entry.value, RegValueKind::Sz(path) if path.ends_with(&suffix))
+            }));
+            assert!(plan.reg_entries.iter().any(|entry| {
+                entry.key == r"PolContents.PolContentsCom\CLSID"
+                    && matches!(&entry.value, RegValueKind::Sz(id) if id == exp_contents_clsid)
+            }));
+            if region == Region::Eu {
+                assert!(!reg_txt.contains("{62021866-976B-49A3-A18B-7A44869008A2}"));
+            }
         }
 
         // P2 #21: Windows UAC elevation gates strictly on access denied / permission errors,

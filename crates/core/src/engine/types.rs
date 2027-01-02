@@ -109,6 +109,10 @@ pub struct AccountOverrideDiagnostics {
     pub windower_overrides_res: Option<(u32, u32, String)>,
     pub windower_overrides_mode: Option<(String, String)>,
     pub windower_controls_menu_scale: Option<(f32, String)>,
+    pub windower_profile_size: bool,
+    pub windower_match_menu_aspect: bool,
+    pub windower_window_size: Option<(u32, u32)>,
+    pub windower_fixed_menu: Option<(u32, u32)>,
     pub dgvoodoo_forced_resolution: Option<String>,
     pub saved_window_size_override: Option<(u32, u32)>,
     pub xiris_bypasses_crystal_gfx: bool,
@@ -173,6 +177,7 @@ pub enum EngineAction {
     ToggleMuteBgBoxes,
     SetEcoPolicy(EcoPolicy),
     SetAssetPool(AssetPoolSize),
+    RemoveBeta6PoolCap,
     SetAccountAssetPool {
         idx: usize,
         pool: Option<AssetPoolSize>,
@@ -252,6 +257,7 @@ pub enum EngineAction {
     ToggleAccountMuteBg(usize),
     UpdateAccountHook { idx: usize, hook: HookLayer },
     SetAccountWindowerProfile { idx: usize, profile: Option<String> },
+    SetAccountWindowerPath { idx: usize, path_index: Option<usize> },
     SetAccountAshitaIni { idx: usize, ini: Option<String> },
     UpdateAccountIdentity {
         idx: usize,
@@ -265,12 +271,16 @@ pub enum EngineAction {
         creds: AccountCredentials,
     },
     ClearAccountCredentials(usize),
+    ClearAccountCredentialsFor { idx: usize, private: bool },
+    DiscardLoginEdits { idx: usize, private: bool },
     SetAccountAutoLogin { idx: usize, slot: Option<u8> },
     SetAccountPreSignIn { idx: usize, mode: Option<bool> },
     ToggleAccountIdleGuard(usize),
     ToggleAccountPadBlock(usize),
     SetAccountResolution { idx: usize, width: u32, height: u32 },
     SetAccountMenuResolution { idx: usize, size: Option<(u32, u32)> },
+    ToggleWindowerProfileSize(usize),
+    ToggleWindowerMenuAspect(usize),
     ResetAccountGraphicsDefaults(usize),
     ResetAccountSoundDefaults(usize),
     SetAccountPortrait { idx: usize, portrait: Option<String> },
@@ -284,7 +294,6 @@ pub enum EngineAction {
     ApplyAccountSettingsToAll { source_idx: usize, scope: CopySettingsScope },
     CopyAccountSettingsFrom { target_idx: usize, source_idx: usize, scope: CopySettingsScope },
     ApplyEcoToAll(EcoMode),
-    SetLowVaCompat(bool),
     SetHotkeyCaptureSuspended(bool),
     SyncCrystalDisplayToWindowerProfile { account_idx: usize },
     SetInstallWrapper { install_id: String, wrapper: GraphicsWrapper },
@@ -311,6 +320,7 @@ pub enum EngineAction {
     AutoTileRunning,
     ShutdownPicked,
     ShutdownRunning,
+    ShutdownFromTray,
     RelaunchCrashed(String),
     CancelScheduledRelaunch(String),
     DismissCrash(String),
@@ -330,6 +340,10 @@ pub enum EngineAction {
     SetInstallerRegion(Region),
     SetInstallerDir(Option<String>),
     SetInstallPrefixDir(Option<String>),
+    SetInstallWinePrefix {
+        install_id: String,
+        path: Option<String>,
+    },
     StartDownloadOfficialInstaller,
     StartExtractOfficialInstaller,
     StartRunOfficialSetup,
@@ -397,9 +411,18 @@ pub enum EngineAction {
     RemoveXIris,
     OpenXIrisFolder,
     InstallXIrisAddons,
+    InstallXIrisReShade(PathBuf),
+    SetXIrisReShadePreset(PathBuf),
+    ToggleXIrisReShade,
     SetReShadePreset(PathBuf),
     ToggleReShade,
+    CheckReShadeFiles,
     SetWindowerPath(Option<String>),
+    AddWindowerPath {
+        path: String,
+        assign_to_account: Option<usize>,
+    },
+    RemoveWindowerPath(usize),
     SetAshitaPath(Option<String>),
     RepairInstall(String),
     LookupMarketQuote {
@@ -482,7 +505,13 @@ pub struct AccountView {
     pub target: ServerTarget,
     pub install_id: String,
     pub hook: HookLayer,
+    /// Recorded for an attached game. Its next launch can have different settings.
+    pub launched_with: Option<(HookLayer, GraphicsWrapper)>,
     pub windower_profile: Option<String>,
+    pub windower_path: Option<String>,
+    pub windower_path_index: Option<usize>,
+    pub windower_profiles: Vec<String>,
+    pub windower_hook_available: bool,
     pub ashita_ini: Option<String>,
     pub portrait: Option<String>,
     pub eco: EcoMode,
@@ -509,11 +538,13 @@ pub struct AccountView {
     pub last_played: Option<String>,
     pub session_elapsed_label: Option<String>,
     pub session_started_clock: Option<String>,
+    pub credentials: crate::vault::CredentialStatus,
     pub has_saved_credentials: bool,
     pub has_totp: bool,
     pub lsb_cert_fingerprint: Option<String>,
     pub lamp: AccountLamp,
     pub status_text: String,
+    pub can_shutdown: bool,
     pub shutting_down: bool,
     pub pre_signing_in: bool,
     pub needs_otp: bool,
@@ -532,21 +563,38 @@ pub struct LastUpdateResult {
     pub completed_at: String,
 }
 
+/// A second shutdown request forces only clients already asked to close.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ShutdownTargets {
+    pub count: usize,
+    pub all_pending: bool,
+}
+
+impl ShutdownTargets {
+    pub(super) fn include(&mut self, pending: bool) {
+        self.all_pending = pending && (self.count == 0 || self.all_pending);
+        self.count += 1;
+    }
+}
+
 /// Read-only snapshot of the entire launcher state — UIs are pure functions of `AppSnapshot`.
 #[derive(Debug, Clone)]
 pub struct AppSnapshot {
     pub settings: AppSettings,
     pub default_ffxi_dwords: BTreeMap<String, u32>,
-    pub low_va_compat: bool,
     pub windower_prefer_init_txt: bool,
     pub clock: VanaClock,
     pub accounts: Vec<AccountView>,
     pub groups: Vec<AccountGroup>,
     pub installations: Vec<Installation>,
+    pub system_install_idx: Option<usize>,
+    pub system_prefix_custom: bool,
     pub selected_account: usize,
     pub picked_count: usize,
     pub picked_running_count: usize,
     pub running_count: usize,
+    pub shutdown_all: ShutdownTargets,
+    pub shutdown_picked: ShutdownTargets,
     pub signing_in_count: usize,
     pub signed_in_count: usize,
     pub all_picked_running: bool,
@@ -566,7 +614,6 @@ pub struct AppSnapshot {
     pub ashita_detected: bool,
     pub ashita_resolved_path: Option<String>,
     pub ashita_update: HookUpdateState,
-    pub windower_profiles: Vec<String>,
     pub ashita_inis: Vec<String>,
     pub monitors: Vec<MonitorInfo>,
     pub linux_compositor: Option<LinuxCompositor>,
@@ -590,6 +637,7 @@ pub struct AppSnapshot {
     pub vault_error: Option<String>,
     pub can_undo_layout: bool,
     pub dgvoodoo_installed: bool,
+    pub dgvoodoo_newer_config: bool,
     pub dg_job: Option<DgVoodooProgress>,
     pub xiris_installed: bool,
     pub xiris_version: Option<String>,
@@ -597,7 +645,10 @@ pub struct AppSnapshot {
     pub xiris_job: Option<DgVoodooProgress>,
     pub xiris_update: XIrisUpdateState,
     pub xiris_addons: XIrisAddonStatus,
-    pub reshade_preset_staged: bool,
+    pub xiris_reshade: crate::graphics::XIrisReShadeState,
+    pub dg_reshade: crate::graphics::ReShadeState,
+    pub xiris_preset: crate::graphics::ReShadePreset,
+    pub dg_preset: crate::graphics::ReShadePreset,
     pub discord_status: DiscordStatus,
     pub market_searching: bool,
     pub market_search: Option<Result<MarketSearchResult, String>>,
@@ -610,12 +661,24 @@ pub struct AppSnapshot {
     pub logs: Vec<LogEntry>,
 }
 
+impl AppSnapshot {
+    pub fn has_pending_sign_ins(&self) -> bool {
+        self.accounts.iter().any(|a| a.credentials.pending)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PendingPresign {
     pub(super) idx: usize,
     pub(super) due: Instant,
     pub(super) auto_presign: bool,
     pub(super) anchor_wait_started: Option<Instant>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingColdLaunch {
+    pub(super) account_id: String,
+    pub(super) waiting_since: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -627,10 +690,12 @@ pub(super) struct LiveSession {
     pub(super) signed_in: bool,
     pub(super) pre_signing_in: bool,
     pub(super) pending_start_after_signin: bool,
+    /// An edited login must not inherit the running game's PlayOnline session.
+    pub(super) sign_out_after_game: bool,
     pub(super) bootstrapped_with_ashita: bool,
     pub(super) attached_hook: Option<(HookLayer, Option<String>)>,
+    pub(super) attached_windower_path: Option<String>,
     pub(super) host_wrapper: GraphicsWrapper,
-    pub(super) host_low_va_compat: bool,
     pub(super) telemetry: Telemetry,
     pub(super) started_at: Option<Instant>,
     pub(super) started_unix: Option<u64>,
@@ -639,6 +704,7 @@ pub(super) struct LiveSession {
     pub(super) launch_mode_tag: &'static str,
     pub(super) logged_d3d_milestone: bool,
     pub(super) shutdown_requested: bool,
+    pub(super) countdown_failure: Option<String>,
     pub(super) auto_relaunch_times: Vec<Instant>,
     pub(super) consecutive_auth_failures: u8,
     pub(super) disconnect_backoff_streak: u8,
@@ -651,6 +717,8 @@ pub(super) struct LiveSession {
     pub(super) reattached: bool,
     pub(super) supports_eco_policy: bool,
     pub(super) external_live: bool,
+    pub(super) external_window: Option<crate::discovery::ExternalWindow>,
+    pub(super) external_manual: bool,
     pub(super) last_pushed_focus: Option<Option<bool>>,
     pub(super) deferred_sqex_otp_bucket_key: Option<String>,
     pub(super) waiting_sqex_auth: bool,
@@ -663,10 +731,30 @@ impl LiveSession {
             || (self.lamp == AccountLamp::Working && !self.pre_signing_in)
     }
 
+    pub(super) fn is_game_error(&self) -> bool {
+        self.lamp == AccountLamp::Error
+            && !self.parked
+            && !self.signed_in
+            && !self.pre_signing_in
+            && !self.needs_otp
+            && !self.external_live
+    }
+
     pub(super) fn is_wrapper_missing_error(&self) -> bool {
         self.lamp == AccountLamp::Error
             && self.status_text.starts_with("Install ")
             && self.status_text.ends_with(" in Settings -> Graphics")
+    }
+
+    pub(super) fn begin_private_launch(&mut self, wrapper: GraphicsWrapper) {
+        self.reset_to_ready();
+        // Authentication and cold-prefix waits already hold the selected host path.
+        self.host_wrapper = wrapper;
+        self.shutdown_requested = false;
+        self.launch_started_at = Some(Instant::now());
+        self.launch_mode_tag = "private-lsb";
+        self.lamp = AccountLamp::Working;
+        self.status_text = "Authenticating…".into();
     }
 
     pub(super) fn reset_to_ready(&mut self) {
@@ -691,10 +779,11 @@ impl Default for LiveSession {
             signed_in: false,
             pre_signing_in: false,
             pending_start_after_signin: false,
+            sign_out_after_game: false,
             bootstrapped_with_ashita: false,
             attached_hook: None,
+            attached_windower_path: None,
             host_wrapper: GraphicsWrapper::Native,
-            host_low_va_compat: false,
             telemetry: Telemetry::default(),
             started_at: None,
             started_unix: None,
@@ -703,6 +792,7 @@ impl Default for LiveSession {
             launch_mode_tag: "cold",
             logged_d3d_milestone: false,
             shutdown_requested: false,
+            countdown_failure: None,
             auto_relaunch_times: Vec::new(),
             consecutive_auth_failures: 0,
             disconnect_backoff_streak: 0,
@@ -715,6 +805,8 @@ impl Default for LiveSession {
             reattached: false,
             supports_eco_policy: true,
             external_live: false,
+            external_window: None,
+            external_manual: false,
             last_pushed_focus: None,
             deferred_sqex_otp_bucket_key: None,
             waiting_sqex_auth: false,
@@ -740,13 +832,17 @@ pub(super) struct LiveSessionRecord {
     #[serde(default)]
     pub(super) attached_hook: Option<(HookLayer, Option<String>)>,
     #[serde(default)]
+    pub(super) attached_windower_path: Option<String>,
+    #[serde(default)]
     pub(super) host_wrapper: GraphicsWrapper,
     #[serde(default)]
-    pub(super) host_low_va_compat: bool,
-    #[serde(default)]
     pub(super) started_clock: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) started_unix: Option<u64>,
     #[serde(default)]
     pub(super) signed_in: bool,
+    #[serde(default)]
+    pub(super) sign_out_after_game: bool,
 }
 
 pub(super) enum SocialWorkerResult {
@@ -772,12 +868,12 @@ pub(super) enum HookUpdateMsg {
         step: String,
     },
     WindowerDone {
-        result: Result<String, String>,
+        result: Result<crate::tool_updates::WindowerUpdateReport, String>,
         version_label: String,
         windower_dir: PathBuf,
     },
     AshitaDone {
-        result: Result<PathBuf, String>,
+        result: Result<(PathBuf, String), String>,
         version_label: String,
     },
 }
@@ -793,6 +889,7 @@ pub(super) fn scrub_hook_update_state(
     match state {
         HookUpdateState::NotInstalled => HookUpdateState::NotInstalled,
         HookUpdateState::Checking => HookUpdateState::Checking,
+        HookUpdateState::ReviewAddons => HookUpdateState::ReviewAddons,
         HookUpdateState::UpToDate { version_label } => HookUpdateState::UpToDate {
             version_label: scrub(version_label),
         },

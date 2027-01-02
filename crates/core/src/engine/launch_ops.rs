@@ -1,20 +1,24 @@
 use super::types::{AccountLamp, LiveSessionRecord};
 use super::Engine;
-use crate::config::{AccountProfile, Installation, LauncherConfig};
-use crate::discovery::{
-    close_live_ffxi_window_for_account, has_live_ffxi_window_for_account,
-    MonitorInfo,
-};
+use crate::config::{AccountProfile, Installation};
+use crate::discovery::{probe_external_game, ExternalWindow, MonitorInfo};
 #[cfg(not(target_os = "windows"))]
 use crate::runner;
 use crate::supervisor::{ReattachTarget, SupervisorError};
-use crystal_ipc::{HostCommand, LaunchSpec};
+use crystal_ipc::{HookLayer, HostCommand, LaunchSpec};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const PRESIGN_SYN_SPACING_MS: u64 = 75;
 
+impl super::LiveSession {
+    pub(super) fn managed_windower_game(&self) -> bool {
+        !self.external_live
+            && (self.is_live_game() || self.is_game_error())
+            && matches!(self.attached_hook, Some((HookLayer::Windower4, _)))
+    }
+}
 
 impl Engine {
     /// Send `HostCommand::Launch` to a live warm-standby host, or cleanly detach and fall back to
@@ -86,13 +90,212 @@ impl Engine {
         sent
     }
 
-    pub(super) fn shutdown_index(&mut self, idx: usize) {
-        let Some(acc) = self.config.accounts.get(idx).cloned() else {
-            return;
+    // A renamed/duplicate account or a managed sibling must never be closed
+    // through a title. Wine host PIDs cannot be compared with Linux PIDs.
+    fn external_target(
+        &self,
+        acc: &AccountProfile,
+        s: &super::LiveSession,
+    ) -> Option<ExternalWindow> {
+        let window = s.external_window?;
+        if !s.external_live
+            || s.external_manual
+            || (!cfg!(windows)
+                && (s.shutdown_requested || self.config.settings.close_games_instantly))
+            || self.config.accounts.iter().any(|other| {
+                other.id != acc.id && other.name.trim().eq_ignore_ascii_case(acc.name.trim())
+            })
+        {
+            return None;
+        }
+        let hosts = self.supervisor.active_count();
+        if hosts > 0
+            && (!cfg!(windows)
+                || self
+                    .sessions
+                    .iter()
+                    .filter(|(id, other)| {
+                        other.host_pid != 0
+                            && other.host_pid != window.pid
+                            && self.supervisor.has_host(id)
+                    })
+                    .count()
+                    != hosts)
+        {
+            return None;
+        }
+        Some(window)
+    }
+
+    pub(super) fn external_game_probe(
+        &self,
+        acc: &AccountProfile,
+    ) -> crate::discovery::ExternalProbe {
+        probe_external_game(self.linux_compositor, &acc.name, |window, title| {
+            self.external_sibling(acc, window, title)
+        })
+    }
+
+    pub(super) fn external_sibling(
+        &self,
+        acc: &AccountProfile,
+        window: ExternalWindow,
+        title: &str,
+    ) -> bool {
+        let title = title.trim();
+        let exact = title.eq_ignore_ascii_case(acc.name.trim());
+        if self.sessions.iter().any(|(id, other)| {
+            id != &acc.id
+                && ((exact && other.external_live && other.external_window == Some(window))
+                    || (cfg!(windows)
+                        && other.host_pid == window.pid
+                        && other.host_start_time == window.started
+                        && self.supervisor.has_host(id)))
+        }) {
+            return true;
+        }
+        // Only a single verified process reaches this point. A complete, unique
+        // sibling label can rule out a prefix match. Never infer a new close target.
+        if title.is_empty() || exact {
+            return false;
+        }
+        let mut others =
+            self.config.accounts.iter().filter(|other| {
+                other.id != acc.id && other.name.trim().eq_ignore_ascii_case(title)
+            });
+        let Some(other) = others.next() else {
+            return false;
         };
-        let mut was_queued = self.cancel_pending_totp_queues(idx, &acc.id)
-            || self.cancel_pending_lsb_launch(&acc.id);
-        let mut removed_deferred_launch = false;
+        others.next().is_none()
+            && !self.supervisor.has_host(&other.id)
+            && self
+                .sessions
+                .get(&other.id)
+                .is_none_or(|s| !s.external_live || s.external_window == Some(window))
+            && (acc.pol_id.trim().is_empty()
+                || !acc.pol_id.trim().eq_ignore_ascii_case(other.pol_id.trim()))
+    }
+
+    pub(super) fn detect_external_game(&mut self, acc: &AccountProfile) -> bool {
+        if self.supervisor.has_host(&acc.id) {
+            return false;
+        }
+        let probe = self.external_game_probe(acc);
+        if !probe.detected {
+            return false;
+        }
+        let sess = self.sessions.entry(acc.id.clone()).or_default();
+        sess.lamp = AccountLamp::Game;
+        sess.external_live = true;
+        sess.external_window = probe.window;
+        sess.external_manual = false;
+        sess.shutdown_requested = false;
+        sess.status_text = "In game (detected)".into();
+        sess.started_at = Some(Instant::now());
+        sess.started_unix = Some(crate::util::unix_now_secs());
+        sess.started_clock = Some(chrono::Local::now().format("%H:%M").to_string());
+        self.logs.info(
+            "engine",
+            format!("Detected live FFXI window for '{}' — skipping pre-sign-in to protect active session", acc.name),
+        );
+        true
+    }
+
+    // A disconnected game may still have a host waiting at a dialog. Keep it
+    // reachable for shutdown without treating it as running for layout or play.
+    pub(super) fn shutdown_targets(&self) -> impl Iterator<Item = (usize, &super::LiveSession)> {
+        self.config
+            .accounts
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, acc)| {
+                let session = self.sessions.get(&acc.id)?;
+                let eligible = match session.lamp {
+                    // Queued game launches can still be cancelled before a host exists.
+                    AccountLamp::Working => {
+                        !session.pre_signing_in
+                            && (!session.shutdown_requested
+                                || (session.managed_windower_game()
+                                    && self.supervisor.has_host(&acc.id)))
+                    }
+                    AccountLamp::Game if session.external_live => {
+                        self.external_target(acc, session).is_some()
+                    }
+                    AccountLamp::Game => self.supervisor.has_host(&acc.id),
+                    _ => session.is_game_error() && self.supervisor.has_host(&acc.id),
+                };
+                eligible.then_some((idx, session))
+            })
+    }
+
+    pub fn game_quit_scope(&self) -> super::GameQuitScope {
+        super::GameQuitScope(
+            self.shutdown_targets()
+                .map(|(idx, s)| {
+                    let id = &self.config.accounts[idx].id;
+                    let host = self
+                        .supervisor
+                        .lock_hosts()
+                        .ok()
+                        .and_then(|hosts| hosts.get(id).map(|host| host.session_id));
+                    (
+                        id.clone(),
+                        host,
+                        s.external_window.filter(|_| s.external_live),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Wait for Windower's logout countdown or a verified external window.
+    /// A pending close must never be upgraded to Force stop by the quit dialog.
+    pub fn begin_game_quit(&mut self) -> Option<Vec<String>> {
+        if !self.shutdown_targets().any(|(idx, s)| {
+            s.external_live
+                || (s.managed_windower_game()
+                    && self.supervisor.has_host(&self.config.accounts[idx].id))
+        }) {
+            return None;
+        }
+        // The engine keeps polling during logout. A crashed sibling has no live
+        // host to close, but its retry must not open a new game while quitting.
+        self.cancel_all_scheduled_relaunches();
+        let targets: Vec<_> = self
+            .shutdown_targets()
+            .map(|(idx, s)| (idx, s.external_live, s.shutdown_requested))
+            .collect();
+        let mut games = Vec::with_capacity(targets.len());
+        for (idx, external, pending) in targets {
+            let id = &self.config.accounts[idx].id;
+            if external || self.supervisor.has_host(id) {
+                games.push(id.clone());
+            }
+            if !pending {
+                self.request_shutdown(idx, false);
+            }
+        }
+        Some(games)
+    }
+
+    /// Wait for host events, including the final Exited or SignedIn state. A target
+    /// still in game after its request was cleared has cancelled or refused shutdown.
+    pub fn pending_quit_games(&self, games: &[String]) -> Option<usize> {
+        let mut pending = 0;
+        for id in games {
+            let Some(s) = self.sessions.get(id) else { continue };
+            if s.shutdown_requested {
+                pending += 1;
+            } else if s.is_live_game() || s.is_game_error() {
+                return None;
+            }
+        }
+        Some(pending)
+    }
+
+    fn cancel_launch_waits(&mut self, idx: usize, id: &str) -> bool {
+        let mut removed_deferred_launch = self.cancel_scheduled_relaunch(id);
+        removed_deferred_launch |= self.cancel_pending_lsb_launch(id);
         self.pending_launch_after_check.retain(|_, (queued, _)| {
             let before = queued.len();
             queued.retain(|&i| i != idx);
@@ -114,7 +317,49 @@ impl Engine {
         if self.pending_hook_update_launches.len() < before_hooks {
             removed_deferred_launch = true;
         }
-        was_queued |= removed_deferred_launch;
+        let before_cold = self.pending_cold_launches.len();
+        self.pending_cold_launches
+            .retain(|p| p.account_id != id);
+        if self.pending_cold_launches.len() < before_cold {
+            removed_deferred_launch = true;
+        }
+        removed_deferred_launch
+    }
+
+    /// A different target invalidates a prepared launch. Only cancel queued work:
+    /// never send a stop command or disturb an already running game.
+    pub(super) fn cancel_queued_launch_on_edit(&mut self, idx: usize) {
+        let Some(id) = self.config.accounts.get(idx).map(|a| a.id.clone()) else {
+            return;
+        };
+        if self.cancel_launch_waits(idx, &id)
+            && let Some(session) = self.sessions.get_mut(&id)
+            && session.lamp == AccountLamp::Working
+            && !session.external_live
+            && !session.pre_signing_in
+        {
+            if session.signed_in {
+                session.lamp = AccountLamp::SignedIn;
+                session.status_text = "Signed in".into();
+            } else {
+                session.lamp = AccountLamp::Ready;
+                session.status_text = "Ready".into();
+            }
+            self.logs
+                .info("engine", "Cancelled queued launch after an account change");
+        }
+    }
+
+    pub(super) fn shutdown_index(&mut self, idx: usize) {
+        self.request_shutdown(idx, true);
+    }
+
+    fn request_shutdown(&mut self, idx: usize, allow_external_force: bool) {
+        let Some(acc) = self.config.accounts.get(idx).cloned() else {
+            return;
+        };
+        let mut was_queued = self.cancel_pending_totp_queues(idx, &acc.id);
+        was_queued |= self.cancel_launch_waits(idx, &acc.id);
         let (freed_bucket, was_in_flight) = self
             .sessions
             .get(&acc.id)
@@ -159,40 +404,33 @@ impl Engine {
         if !self.supervisor.has_host(&acc.id)
             && self.sessions.get(&acc.id).is_some_and(|s| s.external_live)
         {
-            let closed = close_live_ffxi_window_for_account(
-                self.linux_compositor,
-                &acc.name,
-                force_now,
-            );
-            if force_now || !closed {
-                if let Some(s) = self.sessions.get_mut(&acc.id) {
-                    s.external_live = false;
-                    s.shutdown_requested = false;
-                    s.reattach_port = None;
-                    s.lamp = AccountLamp::Ready;
-                    s.status_text = "Ready".into();
-                    s.started_at = None;
-                    s.started_clock = None;
+            let closed = self
+                .sessions
+                .get(&acc.id)
+                .and_then(|s| self.external_target(&acc, s))
+                .is_some_and(|w| {
+                    w.close(
+                        self.linux_compositor,
+                        &acc.name,
+                        allow_external_force && force_now,
+                    )
+                });
+            if let Some(s) = self.sessions.get_mut(&acc.id) {
+                // Only the poller may declare the game gone. A failed operation
+                // never arms a later Force stop or binds a replacement window.
+                s.shutdown_requested = closed;
+                s.external_manual = !closed;
+                s.status_text = if closed {
+                    "Shutting down…"
+                } else {
+                    "Use /shutdown in FFXI"
                 }
-                self.logs.info(
+                .into();
+            }
+            if !closed {
+                self.logs.warn(
                     "engine",
-                    if closed {
-                        format!("Force-stopped detected FFXI window for '{}'", acc.name)
-                    } else {
-                        format!("Detected FFXI window for '{}' is already closed", acc.name)
-                    },
-                );
-            } else {
-                if let Some(s) = self.sessions.get_mut(&acc.id) {
-                    s.shutdown_requested = true;
-                    s.status_text = "Shutting down…".into();
-                }
-                self.logs.info(
-                    "engine",
-                    format!(
-                        "Closing detected FFXI window for '{}' (click Force stop to kill immediately)",
-                        acc.name
-                    ),
+                    "Could not confirm the detected window. Use /shutdown in FFXI.",
                 );
             }
             self.sync_live_sessions_file();
@@ -205,18 +443,32 @@ impl Engine {
             HostCommand::Shutdown
         };
         let sent_ok = self.supervisor.send(&acc.id, cmd).is_ok();
-        if !sent_ok {
-            let _ =
-                close_live_ffxi_window_for_account(self.linux_compositor, &acc.name, force_now);
+        // A failed host command grants no authority over another game with
+        // a similar title. Leave the session attached until its exit event.
+        if !sent_ok
+            && let Some(s) = self.sessions.get_mut(&acc.id)
+            && (s.lamp == AccountLamp::Game || s.is_game_error())
+        {
+            s.shutdown_requested = false;
+            s.status_text = "Use /shutdown in FFXI".into();
+            self.logs.warn(
+                "engine",
+                "Could not reach the game host. Use /shutdown in FFXI.",
+            );
+            return;
         }
         if let Some(s) = self.sessions.get_mut(&acc.id) {
             s.shutdown_requested = true;
-            s.reattach_port = None;
-            s.reattach_token = None;
+            // The host can ask for manual shutdown even during character selection.
+            let countdown = !force_now && sent_ok && s.managed_windower_game();
+            if !countdown {
+                s.reattach_port = None;
+                s.reattach_token = None;
+            }
             s.deferred_sqex_otp_bucket_key = None;
             s.waiting_sqex_auth = false;
             s.totp_auth_in_flight = false;
-            if force_now || !sent_ok || s.lamp != AccountLamp::Game {
+            if force_now || !sent_ok || (!countdown && s.lamp != AccountLamp::Game && !s.is_game_error()) {
                 s.parked = false;
                 s.signed_in = false;
                 s.pre_signing_in = false;
@@ -248,7 +500,8 @@ impl Engine {
             .iter()
             .filter_map(|(acc_id, s)| {
                 let is_signed_in = s.signed_in || s.lamp == AccountLamp::SignedIn;
-                if (!s.is_live_game() && !is_signed_in) || s.shutdown_requested {
+                let keep_countdown = s.shutdown_requested && s.managed_windower_game();
+                if !keep_countdown && ((!s.is_live_game() && !is_signed_in) || s.shutdown_requested) {
                     return None;
                 }
                 let port = s.reattach_port?;
@@ -266,10 +519,12 @@ impl Engine {
                     start_time: s.host_start_time,
                     bootstrapped_with_ashita: s.bootstrapped_with_ashita,
                     attached_hook: s.attached_hook.clone(),
+                    attached_windower_path: s.attached_windower_path.clone(),
                     host_wrapper: s.host_wrapper,
-                    host_low_va_compat: s.host_low_va_compat,
                     started_clock: s.started_clock.clone(),
-                    signed_in: is_signed_in && !s.is_live_game(),
+                    started_unix: s.started_unix,
+                    signed_in: is_signed_in && !s.is_live_game() && !s.sign_out_after_game,
+                    sign_out_after_game: s.sign_out_after_game,
                 })
             })
             .collect();
@@ -328,20 +583,21 @@ impl Engine {
                     let sess = self.sessions.entry(rec.account_id).or_default();
                     sess.bootstrapped_with_ashita = rec.bootstrapped_with_ashita;
                     sess.attached_hook = rec.attached_hook;
+                    sess.attached_windower_path = rec.attached_windower_path;
                     sess.host_wrapper = rec.host_wrapper;
-                    sess.host_low_va_compat = rec.host_low_va_compat;
                     sess.reattach_port = Some(rec.reattach_port);
                     sess.reattach_token = Some(auth_token.to_string());
                     sess.host_pid = rec.pid;
                     sess.host_start_time = rec.start_time;
                     sess.reattached = true;
+                    sess.sign_out_after_game = rec.sign_out_after_game;
                     // Wait for `HostEvent::Hello { supports_eco_policy, .. }` before pushing newer
                     // `SetEcoPolicy` / `SetMuteInBackground` frames so older live `pol.exe` hosts
                     // don't disconnect on unrecognized JSON command variants.
                     sess.supports_eco_policy = false;
                     sess.external_live = false;
                     sess.last_pushed_focus = None;
-                    if rec.signed_in {
+                    if rec.signed_in && !rec.sign_out_after_game {
                         sess.lamp = AccountLamp::SignedIn;
                         sess.signed_in = true;
                         sess.status_text = "Signed in".into();
@@ -350,7 +606,13 @@ impl Engine {
                     } else {
                         sess.lamp = AccountLamp::Game;
                         sess.status_text = "In game".into();
-                        sess.started_at = Some(Instant::now());
+                        let (stamp, started) = restored_game_start(
+                            rec.started_unix,
+                            rec.start_time,
+                            crate::util::unix_now_secs(),
+                        );
+                        sess.started_unix = Some(stamp);
+                        sess.started_at = Some(started);
                         sess.started_clock = rec
                             .started_clock
                             .or_else(|| Some(chrono::Local::now().format("%H:%M").to_string()));
@@ -365,27 +627,8 @@ impl Engine {
         // Layer 2 safety net: detect any already-open FFXI window matching a configured account
         // name (e.g. launched externally or by a pre-reattach host) so auto pre-sign-in won't
         // log in a second time and disconnect the live character.
-        let comp = self.linux_compositor;
         for acc in self.config.accounts.clone() {
-            if self.supervisor.has_host(&acc.id) {
-                continue;
-            }
-            if has_live_ffxi_window_for_account(comp, &acc.name) {
-                let sess = self.sessions.entry(acc.id.clone()).or_default();
-                sess.lamp = AccountLamp::Game;
-                sess.status_text = "In game (detected)".into();
-                sess.external_live = true;
-                sess.started_at = Some(Instant::now());
-                sess.started_unix = Some(crate::util::unix_now_secs());
-                sess.started_clock = Some(chrono::Local::now().format("%H:%M").to_string());
-                self.logs.info(
-                    "engine",
-                    format!(
-                        "Detected live FFXI window for '{}' — skipping pre-sign-in to protect active session",
-                        acc.name
-                    ),
-                );
-            }
+            self.detect_external_game(&acc);
         }
     }
 
@@ -411,22 +654,26 @@ pub(super) fn prepare_wire_spec(
     spec
 }
 
-pub(super) fn record_account_playtime(
-    config: &mut LauncherConfig,
-    data_dir: &Path,
-    account_id: &str,
-    elapsed: u64,
-) {
-    if !config.settings.record_playtime {
-        return;
+/// Instant cannot be serialized. Recover the original game clock once on
+/// reattachment, then keep using monotonic elapsed time until the host exits.
+pub(super) fn restored_game_start(
+    saved: Option<u64>,
+    host_filetime: u64,
+    now_secs: u64,
+) -> (u64, Instant) {
+    // pol.exe reports creation time as a Windows FILETIME, including under Wine.
+    // An older record may have no process timestamp or no game timestamp.
+    let earliest = (host_filetime / 10_000_000).saturating_sub(11_644_473_600);
+    let now = Instant::now();
+    if let Some(stamp) = saved
+        && stamp > 0
+        && stamp >= earliest
+        && stamp <= now_secs
+        && let Some(started) = now.checked_sub(std::time::Duration::from_secs(now_secs - stamp))
+    {
+        return (stamp, started);
     }
-    let now_stamp = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
-    if let Some(acc) = config.accounts.iter_mut().find(|a| a.id == account_id) {
-        acc.playtime_secs = acc.playtime_secs.saturating_add(elapsed);
-        acc.sessions_count = acc.sessions_count.saturating_add(1);
-        acc.last_played = Some(now_stamp);
-    }
-    let _ = config.save(data_dir);
+    (now_secs, now)
 }
 
 pub(super) fn resolve_hook_dll_path(raw: Option<&str>, dll_name: &str) -> Option<PathBuf> {
@@ -441,20 +688,9 @@ pub(super) fn resolve_hook_dll_path(raw: Option<&str>, dll_name: &str) -> Option
     {
         return Some(p.to_path_buf());
     }
-    let dll_os = std::ffi::OsStr::new(dll_name);
-    if p.is_dir() {
-        let found = crate::util::join_case_insensitive(p, dll_os);
-        if found.is_file() {
-            return Some(found);
-        }
-    }
-    if let Some(parent) = p.parent() {
-        let found = crate::util::join_case_insensitive(parent, dll_os);
-        if found.is_file() {
-            return Some(found);
-        }
-    }
-    None
+    let dir = crate::discovery::configured_tool_dir(trimmed, dll_name)?;
+    let found = crate::util::join_case_insensitive(&dir, std::ffi::OsStr::new(dll_name));
+    found.is_file().then_some(found)
 }
 
 pub(super) fn extract_pol_error_codes(text: &str) -> Vec<u32> {
@@ -526,6 +762,13 @@ pub(super) fn reason_indicates_auth_refusal(reason: &str) -> bool {
 /// `FFXI-3001`, `POL-0011`, R0 drop, connection timeout) that should reconnect with backoff.
 pub(super) fn reason_indicates_network_disconnect(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
+    // Older hosts reported local Windower startup failures as "Timed out".
+    // They should use the ordinary failure policy, not network retries.
+    if lower.starts_with("timed out waiting for windower hook.dll (windower.signal-injection)")
+        || lower.starts_with(r"timed out acquiring local\crystalwindowermmflock (rc=")
+    {
+        return false;
+    }
     if [
         "ffxi-4001",
         "ffxi-3001",

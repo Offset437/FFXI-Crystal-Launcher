@@ -18,6 +18,52 @@ fn fake_pe_with_version(a: u16, b: u16, c: u16, d: u16) -> Vec<u8> {
 }
 
 #[test]
+fn only_pristine_unconfigured_session_helpers_are_hidden() {
+    let root = TestDir::new("exit-inventory");
+    let helper = |i| {
+        let name = format!("CrystalExit{i:016x}");
+        let dir = root.join("addons").join(&name);
+        fs::create_dir_all(&dir).unwrap();
+        let source = if i % 3 == 0 {
+            crystal_ipc::WINDOWER_CONFIG_EXIT_SCRIPT
+        } else {
+            crystal_ipc::WINDOWER_EXIT_SCRIPT
+        };
+        fs::write(dir.join(format!("{name}.lua")), source).unwrap();
+        (dir, name)
+    };
+    let visible = || scan_windower_inventory(&root).0.into_iter()
+        .filter(|item| item.kind == HookItemKind::Addon)
+        .map(|item| item.name).collect::<Vec<_>>();
+    for i in 0..6 {
+        let (dir, _) = helper(i);
+        if i == 0 || i == 3 {
+            fs::write(dir.join("config"), if i == 0 { b"?" } else { b"+" }).unwrap();
+        }
+        if i % 2 == 1 {
+            fs::write(dir.join("shutdown"), b"?1800000000").unwrap();
+        }
+    }
+    assert!(visible().is_empty());
+    let (dir, edited) = helper(6);
+    fs::write(dir.join(format!("{edited}.lua")), b"-- player edit").unwrap();
+    let (dir, extended) = helper(8);
+    fs::create_dir(dir.join("data")).unwrap();
+    let (dir, changed_marker) = helper(12);
+    fs::write(dir.join("config"), b"+edited").unwrap();
+    let (dir, extra_marker) = helper(13);
+    fs::write(dir.join("config"), b"?").unwrap();
+    let (_, saved) = helper(9);
+    fs::create_dir(root.join("scripts")).unwrap();
+    fs::write(root.join("scripts/init.txt"), format!("lua load {saved}\r\n")).unwrap();
+    let names = visible();
+    assert_eq!(names.len(), 5, "{names:?}");
+    for name in [edited, extended, changed_marker, extra_marker, saved] {
+        assert!(names.contains(&name));
+    }
+}
+
+#[test]
 fn safe_hook_item_name_rejects_traversal_devices_and_metacharacters() {
     for good in ["LuaCore", "DistancePlus", "findAll", "my-addon_2", "xiris", "v1.2_plug"] {
         assert!(is_safe_hook_item_name(good), "expected valid name: {good}");
@@ -59,6 +105,36 @@ fn safe_hook_item_name_rejects_traversal_devices_and_metacharacters() {
         assert!(!is_valid_ashita_boot_ini(dev_ini), "expected rejected device ini: {dev_ini}");
     }
     assert!(is_valid_ashita_boot_ini("retail.ini"));
+}
+
+fn plugin_folder_with_unicode_note(folder: &str) -> TestDir {
+    let dir = TestDir::new("plugin-unicode-note");
+    let plugins = dir.join(folder);
+    fs::create_dir_all(&plugins).unwrap();
+    fs::write(plugins.join("説明書.md"), "local notes").unwrap();
+    fs::write(plugins.join(".dll"), b"empty stem").unwrap();
+    fs::write(plugins.join("My.Plugin.DlL"), b"placeholder").unwrap();
+    dir
+}
+
+#[test]
+fn windower_ignores_unicode_plugin_notes() {
+    let dir = plugin_folder_with_unicode_note("plugins");
+    let items = scan_windower_inventory(&dir).0;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "My.Plugin");
+    assert_eq!(items[0].kind, HookItemKind::Plugin);
+}
+
+#[test]
+fn ashita_ignores_unicode_plugin_notes() {
+    for (folder, kind) in [("plugins", HookItemKind::Plugin), ("polplugins", HookItemKind::PolPlugin)] {
+        let dir = plugin_folder_with_unicode_note(folder);
+        let items = scan_ashita_inventory(&dir, None).3;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "My.Plugin");
+        assert_eq!(items[0].kind, kind);
+    }
 }
 
 #[test]
@@ -157,6 +233,8 @@ fn windower_inventory_merges_catalog_init_txt_hidden_and_custom_items() {
   <plugin><name>Config</name><version>1.2.0.0</version><description>Frame rate &amp; clipping</description></plugin>
   <plugin><name>SecretUninstalled</name><version>1.0.0.0</version><hidden>true</hidden></plugin>
   <plugin><name>SecretInstalled</name><version>1.1.0.0</version><hidden>true</hidden></plugin>
+  <plugin><name>Timers</name><version>3.8.3.7</version></plugin>
+  <plugin><name>Unknown</name><version>2.1.0.0</version></plugin>
 </plugins></manifest>"#,
     )
     .unwrap();
@@ -179,6 +257,8 @@ fn windower_inventory_merges_catalog_init_txt_hidden_and_custom_items() {
 
     fs::write(dir.join("plugins/LuaCore.dll"), fake_pe_with_version(4, 3, 2, 1)).unwrap();
     fs::write(dir.join("plugins/SecretInstalled.dll"), fake_pe_with_version(1, 1, 0, 5)).unwrap();
+    fs::write(dir.join("plugins/Timers.dll"), fake_pe_with_version(3, 8, 3, 6)).unwrap();
+    fs::write(dir.join("plugins/Unknown.dll"), b"no local version").unwrap();
     fs::write(dir.join("plugins/CustomPlug.dll"), fake_pe_with_version(9, 8, 7, 6)).unwrap();
     fs::write(dir.join("plugins/settings/CustomPlug.xml"), "<settings/>").unwrap();
     fs::write(dir.join("addons/libs/packets.lua"), "-- helper lib").unwrap();
@@ -212,6 +292,13 @@ fn windower_inventory_merges_catalog_init_txt_hidden_and_custom_items() {
     assert_eq!(luacore.source, HookItemSource::Required);
     assert!(luacore.installed && luacore.enabled);
     assert_eq!(luacore.version, "4.3.2.1");
+    assert_eq!(luacore.status, None);
+    let timers = items.iter().find(|i| i.id == "timers").unwrap();
+    assert_eq!(timers.version, "3.8.3.6");
+    assert_eq!(timers.status, Some(HookItemStatus::UpdateAvailable));
+    let unknown = items.iter().find(|i| i.id == "unknown").unwrap();
+    assert!(unknown.version.is_empty());
+    assert_eq!(unknown.status, None);
     assert!(!luacore.description.is_empty());
 
     let cfg = items.iter().find(|i| i.id == "config").unwrap();
@@ -232,6 +319,34 @@ fn windower_inventory_merges_catalog_init_txt_hidden_and_custom_items() {
     assert_eq!(local_a.source, HookItemSource::Custom);
     assert!(local_a.via_init_txt && local_a.installed);
     assert_eq!(local_a.author, "Taru");
+}
+
+#[test]
+fn windower_inventory_reports_protected_and_modified_without_guessing_from_partial_reads() {
+    let dir = TestDir::new("windower-addon-status");
+    let stock = dir.join("stock");
+    let local = dir.join("addons/MixedCase");
+    fs::create_dir_all(&stock).unwrap();
+    fs::write(stock.join("MIXEDCASE.lua"), "-- stock").unwrap();
+    crate::util::addons::protected_merge(&stock, &local, "windower:mixedcase", None, |_| true).unwrap();
+    let status = || scan_windower_inventory(&dir).0[0].status;
+    assert_eq!(status(), None);
+    let script = local.join("MIXEDCASE.lua");
+    fs::write(&script, vec![b'x'; LUA_META_MAX_BYTES + 1]).unwrap();
+    assert_eq!(status(), None, "a partial metadata read cannot prove a modification");
+    fs::write(dir.join(crate::tool_updates::WINDOWER_STAMP_FILE), r#"{"protected_addons":["mixedcase"]}"#).unwrap();
+    assert_eq!(status(), Some(HookItemStatus::Protected));
+    fs::write(&script, "-- local edit").unwrap();
+    assert_eq!(status(), Some(HookItemStatus::Modified));
+    #[cfg(unix)]
+    {
+        let renamed = local.join(".CRYSTAL-ADDON-FILES.JSON");
+        fs::rename(local.join(".crystal-addon-files.json"), &renamed).unwrap();
+        let before = fs::read(&renamed).unwrap();
+        assert_eq!(status(), Some(HookItemStatus::Modified), "marker case must match the updater");
+        assert_eq!(fs::read(renamed).unwrap(), before);
+    }
+    assert_eq!(fs::read_to_string(script).unwrap(), "-- local edit");
 }
 
 #[test]
@@ -1052,4 +1167,513 @@ fn windower_and_ashita_reorder_skips_via_init_txt_overlap_and_guards_ashita_depe
     .unwrap();
     assert!(reorder_ashita_item(&adir, "retail.ini", HookItemKind::Plugin, "addons", false).is_err());
     assert!(reorder_ashita_item(&adir, "retail.ini", HookItemKind::Plugin, "minimap", true).is_err());
+}
+
+#[test]
+fn windower_settings_preserve_a_read_only_profile() {
+    let root = TestDir::new("windower-settings-locked");
+    let path = root.join("SeTTings.XML");
+    let initial = "<settings><profile name=\"\"><width>1280</width></profile></settings>";
+    fs::write(&path, initial).unwrap();
+    let original = fs::metadata(&path).unwrap().permissions();
+    let mut locked = original.clone();
+    locked.set_readonly(true);
+    fs::set_permissions(&path, locked).unwrap();
+    let attempt = toggle_windower_autoload(&root, HookItemKind::Addon, "ChatLink", true);
+    let protected = fs::metadata(&path).unwrap().permissions().readonly();
+    fs::set_permissions(&path, original).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), initial);
+    assert!(attempt.is_err() && protected);
+    toggle_windower_autoload(&root, HookItemKind::Addon, "ChatLink", true).unwrap();
+    let current = fs::read_to_string(&path).unwrap();
+    assert!(current.contains("<addon>ChatLink</addon>"));
+    assert!(current.contains("<width>1280</width>"));
+}
+
+#[test]
+fn windower_settings_preserve_edits_removals_and_new_files_after_loading() {
+    use super::windower_scripts::load_or_seed_settings_xml;
+
+    let root = TestDir::new("windower-settings-conflict");
+    let path = root.join("settings.xml");
+    let open = || load_or_seed_settings_xml(&root).unwrap();
+    let pending = open();
+    fs::write(&path, "<settings>new</settings>").unwrap();
+    assert!(pending.save("first install").is_err());
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "<settings>new</settings>"
+    );
+
+    let pending = open();
+    fs::write(&path, "<settings>edited</settings>").unwrap();
+    assert!(pending.save("reorder").is_err());
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "<settings>edited</settings>"
+    );
+    let pending = open();
+    fs::remove_file(&path).unwrap();
+    assert!(pending.save("sync").is_err());
+    assert!(!path.exists());
+
+    toggle_windower_autoload(&root, HookItemKind::Addon, "ChatLink", true).unwrap();
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("<addon>ChatLink</addon>")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("settings.xml.crystal-orig")).unwrap(),
+        "<settings>new</settings>"
+    );
+}
+
+#[test]
+fn ashita_edits_respect_read_only_scripts_and_boot_configs() {
+    let root = TestDir::new("ashita-read-only");
+    fs::create_dir_all(root.join("config/boot")).unwrap();
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    let ini = root.join("config/boot/retail.ini");
+    let script = root.join("scripts/main.txt");
+    fs::write(
+        &ini,
+        "[ashita.boot]\nscript = main.txt\n[ashita.polplugins]\nsandbox = 0\n",
+    )
+    .unwrap();
+    fs::write(&script, "/load addons\n/addon load foo\n/addon load bar\n").unwrap();
+    for (path, kind, name) in [
+        (&script, HookItemKind::Addon, "fps"),
+        (&ini, HookItemKind::PolPlugin, "sandbox"),
+    ] {
+        let before = fs::read(path).unwrap();
+        let original = fs::metadata(path).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(path, locked).unwrap();
+        let enabled = toggle_ashita_item(&root, "retail.ini", kind, name, true);
+        let reordered = kind != HookItemKind::Addon
+            || reorder_ashita_item(&root, "retail.ini", kind, "bar", true).is_err();
+        let protected = fs::metadata(path).unwrap().permissions().readonly();
+        fs::set_permissions(path, original).unwrap();
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert!(enabled.is_err() && reordered && protected);
+        toggle_ashita_item(&root, "retail.ini", kind, name, true).unwrap();
+        assert_ne!(fs::read(path).unwrap(), before);
+    }
+}
+
+#[test]
+fn ashita_edits_preserve_legacy_bytes_and_boot_comments() {
+    let root = TestDir::new("ashita-encoding");
+    fs::create_dir_all(root.join("config/boot")).unwrap();
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    let ini = root.join("config/boot/retail.ini");
+    let script = root.join("scripts/main.txt");
+    let profile = "\u{FEFF}[ashita.boot]\r\nscript = main.txt\r\n[ashita.polplugins]\r\nsandbox = 0  ; keep this\r\n";
+    fs::write(&ini, profile).unwrap();
+    let original = b"# \x82\xa0\x82\xa2\r\n/load addons\r\n/addon load foo\r\n";
+    fs::write(&script, original).unwrap();
+    toggle_ashita_item(&root, "retail.ini", HookItemKind::Addon, "bar", true).unwrap();
+    assert!(fs::read(&script).unwrap().starts_with(original));
+    reorder_ashita_item(&root, "retail.ini", HookItemKind::Addon, "bar", true).unwrap();
+    assert_eq!(
+        fs::read(&script).unwrap(),
+        b"# \x82\xa0\x82\xa2\r\n/load addons\r\n/addon load bar\r\n/addon load foo\r\n"
+    );
+    toggle_ashita_item(
+        &root,
+        "retail.ini",
+        HookItemKind::PolPlugin,
+        "sandbox",
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&ini).unwrap(),
+        profile.replace("= 0", "= 1")
+    );
+}
+
+#[test]
+fn ashita_edits_do_not_redirect_unreadable_profiles_to_default_script() {
+    let root = TestDir::new("ashita-redirect");
+    fs::create_dir_all(root.join("config/boot")).unwrap();
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    fs::write(root.join("config/boot/custom.ini"), b"\xff\xfe[\0a\0s\0h\0").unwrap();
+    let default = root.join("scripts/default.txt");
+    let before = "/load addons\n/addon load foo\n/addon load bar\n";
+    fs::write(&default, before).unwrap();
+    let kind = HookItemKind::Addon;
+    let enabled = toggle_ashita_item(&root, "custom.ini", kind, "fps", true);
+    let reordered = reorder_ashita_item(&root, "custom.ini", kind, "bar", true);
+    assert_eq!(fs::read_to_string(&default).unwrap(), before);
+    assert!(enabled.is_err() && reordered.is_err());
+}
+
+#[test]
+fn ashita_edits_only_create_the_selected_script() {
+    let root = TestDir::new("ashita-new-script");
+    let enable = |ini: &str| toggle_ashita_item(&root, ini, HookItemKind::Addon, "fps", true);
+    assert!(enable("gone.ini").is_err());
+    assert!(!root.join("scripts").exists());
+    enable("").unwrap();
+    let default = root.join("scripts/default.txt");
+    let initial = fs::read_to_string(&default).unwrap();
+    assert_eq!(initial.matches("/addon load fps").count(), 1);
+    fs::create_dir_all(root.join("config/boot")).unwrap();
+    let ini = root.join("config/boot/custom.ini");
+    fs::write(&ini, "[ashita.boot]\nscript = extra/main.txt\n").unwrap();
+    assert!(enable("custom.ini").is_err());
+    fs::write(&ini, "[ashita.boot]\nscript = Main.txt\n").unwrap();
+    enable("custom.ini").unwrap();
+    let main = root.join("scripts/Main.txt");
+    assert_eq!(fs::read_to_string(&main).unwrap(), initial);
+    assert_eq!(fs::read_to_string(&default).unwrap(), initial);
+    #[cfg(target_os = "linux")]
+    {
+        let alias = root.join("scripts/MAIN.txt");
+        fs::write(&alias, "another script").unwrap();
+        assert!(
+            toggle_ashita_item(&root, "custom.ini", HookItemKind::Addon, "fps", false).is_err()
+        );
+        assert_eq!(fs::read_to_string(&main).unwrap(), initial);
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "another script");
+    }
+}
+
+#[test]
+fn windower_autoload_edits_preserve_player_xml_and_other_entries() {
+    let dir = TestDir::new("windower-autoload-player");
+    let path = dir.join("settings.xml");
+    let player_entries = [
+        "<autoload group=\"custom\">",
+        "<plugin note=\"save\">LuaCore</plugin>",
+        "<addon>My Local Addon</addon>",
+        "<addon>GearSwap<!-- local load note --></addon>",
+        "<local mode=\"keep\"/>",
+        "<!-- leave here -->",
+        "<addon custom=\"yes\">Send</addon>",
+    ];
+    let original = format!(
+        "<settings>\n{}\n<addon>Timers</addon>\n</autoload>\n</settings>",
+        player_entries.join("\n")
+    );
+    fs::write(&path, &original).unwrap();
+    let verify = || {
+        let xml = fs::read_to_string(&path).unwrap();
+        for entry in &player_entries {
+            assert_eq!(xml.matches(entry).count(), 1, "lost or duplicated {entry}");
+        }
+        xml
+    };
+    toggle_windower_autoload(&dir, HookItemKind::Addon, "ChatLink", true).unwrap();
+    assert!(verify().contains("<addon>ChatLink</addon>"));
+    reorder_windower_autoload(&dir, HookItemKind::Addon, "Timers", true).unwrap();
+    let xml = verify();
+    assert!(xml.find(">Timers<").unwrap() < xml.find(">Send<").unwrap());
+    fs::create_dir_all(dir.join("scripts")).unwrap();
+    fs::write(
+        dir.join("scripts/init.txt"),
+        "lua load Timers\nload LuaCore\n",
+    )
+    .unwrap();
+    assert_eq!(clean_windower_init_duplicates(&dir).unwrap(), 1);
+    assert!(!verify().contains("<addon>Timers</addon>"));
+    toggle_windower_autoload(&dir, HookItemKind::Addon, "ChatLink", false).unwrap();
+    assert!(!verify().contains("<addon>ChatLink</addon>"));
+    assert_eq!(
+        fs::read_to_string(dir.join("settings.xml.crystal-orig")).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn windower_autoload_edits_keep_luacore_for_an_unmanaged_addon() {
+    let dir = TestDir::new("windower-local-addon");
+    let path = dir.join("settings.xml");
+    let original = "<settings><autoload><plugin>LuaCore</plugin><addon>My Local Addon</addon></autoload></settings>";
+    fs::write(&path, original).unwrap();
+    assert!(toggle_windower_autoload(&dir, HookItemKind::Plugin, "LuaCore", false).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
+fn addon_uninstall_keeps_player_data_and_refuses_locked_autoload() {
+    for ashita in [true, false] {
+        let root = TestDir::new("hook-uninstall-data");
+        let dir = root.join("Addons/Local");
+        fs::create_dir_all(dir.join("DaTa")).unwrap();
+        fs::write(dir.join("Local.lua"), "-- script").unwrap();
+        fs::write(dir.join("DaTa/jobs.lua"), "-- character settings").unwrap();
+        fs::write(dir.join("Settings.XML"), "<settings/>").unwrap();
+        let startup = if ashita {
+            fs::create_dir_all(root.join("config/boot")).unwrap();
+            fs::create_dir_all(root.join("scripts")).unwrap();
+            fs::write(
+                root.join("config/boot/default.ini"),
+                "[ashita.boot]\nscript = default.txt\n",
+            )
+            .unwrap();
+            let path = root.join("scripts/default.txt");
+            fs::write(&path, "/load addons\n/addon load Local\n").unwrap();
+            path
+        } else {
+            let path = root.join("settings.xml");
+            fs::write(
+                &path,
+                "<settings><autoload><addon>Local</addon></autoload></settings>",
+            )
+            .unwrap();
+            path
+        };
+        let uninstall = || {
+            if ashita {
+                uninstall_ashita_item(&root, "default.ini", HookItemKind::Addon, "Local")
+            } else {
+                uninstall_windower_item(&root, HookItemKind::Addon, "Local")
+            }
+        };
+        let original = fs::metadata(&startup).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&startup, locked).unwrap();
+        let result = uninstall();
+        fs::set_permissions(&startup, original).unwrap();
+        assert!(result.is_err() && dir.join("Local.lua").is_file());
+        assert!(fs::read_to_string(&startup).unwrap().contains("Local"));
+        uninstall().unwrap();
+        assert!(!dir.join("Local.lua").exists());
+        assert!(!fs::read_to_string(&startup).unwrap().contains("Local"));
+        assert_eq!(
+            fs::read(dir.join("DaTa/jobs.lua")).unwrap(),
+            b"-- character settings"
+        );
+        assert_eq!(fs::read(dir.join("Settings.XML")).unwrap(), b"<settings/>");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn addon_uninstall_does_not_choose_between_case_aliases() {
+    for ashita in [true, false] {
+        let root = TestDir::new("hook-uninstall-case");
+        let scripts = ["addons/Local/Local.lua", "addons/local/local.lua"];
+        for name in scripts {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, name).unwrap();
+        }
+        let result = if ashita {
+            uninstall_ashita_item(&root, "default.ini", HookItemKind::Addon, "Local")
+        } else {
+            uninstall_windower_item(&root, HookItemKind::Addon, "Local")
+        };
+        assert!(result.is_err());
+        for name in scripts {
+            assert_eq!(fs::read_to_string(root.join(name)).unwrap(), name);
+        }
+    }
+}
+
+#[test]
+fn windower_direct_autoload_keeps_nested_items_comments_and_cdata_out_of_operations() {
+    use super::windower_scripts::parse_autoload_ordered;
+
+    let dir = TestDir::new("windower-nested-custom");
+    let path = dir.join("settings.xml");
+    let opaque = concat!(
+        "<group><group><addon>Nested</addon></group><plugin>Other</plugin></group>",
+        "<!-- <addon>Ghost</addon><plugin>Ghost</plugin> -->",
+        "<![CDATA[<addon>Example</addon></autoload><plugin>Other</plugin>]]>",
+    );
+    let branch = "<launcher><branch>preview/local</branch></launcher>";
+    let before = format!(
+        r#"<settings>{branch}<autoload note="2 > 1"><plugin>LuaCore</plugin>
+<addon note='b > a'>First</addon>{opaque}<addon>Second</addon>
+<addon>Keep</addon><addon>Keep</addon></autoload></settings>"#
+    );
+    fs::write(&path, &before).unwrap();
+    let actual = || fs::read_to_string(&path).unwrap();
+    let names = || parse_autoload_ordered(&actual());
+    assert_eq!(
+        names(),
+        (
+            vec!["luacore".into()],
+            vec!["first".into(), "second".into(), "keep".into()]
+        )
+    );
+    reorder_windower_autoload(&dir, HookItemKind::Addon, "Second", true).unwrap();
+    let current = actual();
+    assert!(current.find(">Second<").unwrap() < current.find(opaque).unwrap());
+    assert!(current.find(opaque).unwrap() < current.find(">First<").unwrap());
+    toggle_windower_autoload(&dir, HookItemKind::Addon, "Third", true).unwrap();
+    toggle_windower_autoload(&dir, HookItemKind::Addon, "Nested", false).unwrap();
+    fs::create_dir_all(dir.join("scripts")).unwrap();
+    fs::write(
+        dir.join("scripts/init.txt"),
+        "lua load First; lua load Nested; lua load Example; load Other",
+    )
+    .unwrap();
+    assert_eq!(windower_init_and_overlap_counts(&dir).1, 1);
+    assert_eq!(clean_windower_init_duplicates(&dir).unwrap(), 1);
+    let xml = actual();
+    assert!(
+        xml.contains(opaque) && xml.contains(branch) && xml.contains(r#"<autoload note="2 > 1">"#)
+    );
+    assert_eq!(xml.matches("<addon>Keep</addon>").count(), 2);
+    assert_eq!(names().1, ["second", "keep", "third"]);
+}
+
+#[test]
+fn windower_direct_autoload_skips_templates_when_seeding_or_expanding_a_block() {
+    use super::windower_scripts::{extract_default_init_command, parse_autoload_ordered};
+
+    let dir = TestDir::new("windower-template-autoload");
+    let path = dir.join("settings.xml");
+    let template = concat!(
+        "<!-- <autoload><addon>Example</addon></autoload> -->",
+        "<example><launcher/><autoload><addon>Ignored</addon></autoload></example>",
+        "<![CDATA[<profile name=\"\"><initcommand>lua load Real</initcommand></profile>",
+        "<autoload><addon>Example</addon></autoload>]]>",
+    );
+    for empty in ["", "<AUTOLOAD note='A > B' />"] {
+        let launcher = "<launcher><branch>test</branch></launcher>";
+        let text = format!("<settings>{template}{launcher}{empty}<profile name=\"\"/></settings>");
+        fs::write(&path, &text).unwrap();
+        assert_eq!(extract_default_init_command(&text), None);
+        assert_eq!(parse_autoload_ordered(&text), (vec![], vec![]));
+        toggle_windower_autoload(&dir, HookItemKind::Addon, "Real", true).unwrap();
+        let xml = fs::read_to_string(&path).unwrap();
+        assert!(xml.starts_with(&format!("<settings>{template}{launcher}")));
+        assert_eq!(parse_autoload_ordered(&xml).1, ["real"]);
+        if !empty.is_empty() {
+            assert!(xml.contains("<AUTOLOAD note='A > B'>") && xml.contains("</AUTOLOAD>"));
+        }
+        assert_eq!(clean_windower_init_duplicates(&dir).unwrap(), 0);
+    }
+}
+
+#[test]
+fn windower_direct_autoload_refuses_ambiguous_or_incomplete_sections() {
+    let dir = TestDir::new("windower-ambiguous-autoload");
+    let path = dir.join("settings.xml");
+    for sections in [
+        "<autoload/><autoload><addon>Second</addon></autoload>",
+        "<autoload><addon>Second</addon>",
+        "<autoload><custom><addon>Second</addon></autoload>",
+        "<autoload note='missing quote><addon>Second</addon></autoload>",
+        "<autoload><!-- <addon>Second</addon></autoload>",
+        "<autoload><![CDATA[<addon>Second</addon></autoload>",
+    ] {
+        let xml = format!("<settings>{sections}</settings>");
+        fs::write(&path, &xml).unwrap();
+        assert!(toggle_windower_autoload(&dir, HookItemKind::Addon, "Other", true).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), xml);
+    }
+}
+
+#[test]
+fn windower_direct_autoload_skips_init_templates_and_honors_wrapped_defaults() {
+    let dir = TestDir::new("windower-wrapped-default");
+    let path = dir.join("settings.xml");
+    let template = concat!(
+        "<profiles><profile label='8 > 2' name='Alt'><initcommand>lua load Other</initcommand></profile>",
+        "<profile name=''><initcommand>lua load First; <!-- ; lua load Keep; --> lua load Second</initcommand>",
+        "<initcommand>lua load Other</initcommand></profile></profiles>",
+    );
+    let items = "<addon>First</addon><addon>Second</addon><addon>Keep</addon><addon>Other</addon>";
+    fs::write(
+        &path,
+        format!("<settings><autoload>{items}</autoload>{template}</settings>"),
+    )
+    .unwrap();
+    assert_eq!(windower_init_and_overlap_counts(&dir), (2, 2));
+    assert_eq!(clean_windower_init_duplicates(&dir).unwrap(), 2);
+    let xml = fs::read_to_string(&path).unwrap();
+    assert!(
+        xml.contains(template)
+            && xml.contains("<addon>Keep</addon>")
+            && xml.contains("<addon>Other</addon>")
+    );
+    assert!(!xml.contains("<addon>First") && !xml.contains("<addon>Second"));
+}
+
+#[test]
+fn windower_profile_edits_never_touch_an_example_or_nested_addon() {
+    let dir = TestDir::new("windower-profile-example");
+    let path = dir.join("settings.xml");
+    let custom = concat!(
+        "<autoload><group><profile name='Alt'><addon>Nested</addon></profile></group></autoload>",
+        "<![CDATA[<profile name='Alt'><addon>Template</addon></profile>]]>",
+    );
+    let profile = "<profiles><profile label='3 > 1' name='Alt' /></profiles>";
+    fs::write(&path, format!("<settings>{custom}{profile}</settings>")).unwrap();
+    let real = WindowerProfileSummary {
+        name: "Renamed".into(),
+        ..Default::default()
+    };
+    save_windower_profile_with_rename(&dir, &real, Some("Alt")).unwrap();
+    let xml = fs::read_to_string(&path).unwrap();
+    assert!(xml.contains(custom));
+    assert!(xml.contains("<profile label='3 > 1' name='Renamed'>"));
+    delete_windower_profile(&dir, "Renamed").unwrap();
+    let xml = fs::read_to_string(&path).unwrap();
+    assert!(xml.contains(custom) && !xml.contains("Renamed"));
+    assert!(delete_windower_profile(&dir, "Alt").is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), xml);
+}
+
+#[test]
+fn windower_display_sync_preserves_user_templates_and_custom_elements() {
+    let dir = TestDir::new("windower-field-example");
+    let path = dir.join("settings.xml");
+    let opaque = concat!(
+        "<custom><width><addon>Nested</addon></width></custom>",
+        "<![CDATA[<height>900</height>]]><!-- <width>0</width> -->",
+    );
+    let before = format!(
+        "<settings><profile name=''>{opaque}<width note='2 > 1'>1920</width></profile></settings>"
+    );
+    fs::write(&path, before).unwrap();
+    sync_windower_profile_display(&dir, "", 1280, 720, 1).unwrap();
+    let xml = fs::read_to_string(&path).unwrap();
+    assert!(xml.contains(opaque));
+    assert!(
+        xml.contains("<width note='2 > 1'>1280</width>") && xml.contains("<height>720</height>")
+    );
+}
+
+#[test]
+fn windower_profile_duplicate_or_structured_fields_are_never_flattened() {
+    let dir = TestDir::new("windower-ambiguous-profiles");
+    let path = dir.join("settings.xml");
+    for content in [
+        "<profile name='Alt'/><profile name='alt'/>",
+        "<profile name='Alt'><width>800</width><width>1280</width></profile>",
+        "<profile name='Alt'><width><!-- owner -->1280</width></profile>",
+    ] {
+        let xml = format!("<settings>{content}</settings>");
+        fs::write(&path, &xml).unwrap();
+        assert!(sync_windower_profile_display(&dir, "Alt", 1920, 1080, 2).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), xml);
+    }
+    let xml = "<settings>\r\n  <profiles>\r\n    <profile name='Alt'><WIDTH note='2 > 1'/></profile>\r\n  </profiles>\r\n</settings>";
+    fs::write(&path, xml).unwrap();
+    sync_windower_profile_display(&dir, "Alt", 1920, 1080, 2).unwrap();
+    sync_windower_profile_display(&dir, "Other", 1280, 720, 1).unwrap();
+    let updated = fs::read_to_string(&path).unwrap();
+    assert!(updated.contains("<WIDTH note='2 > 1'>1920</WIDTH>"));
+    assert!(!updated.replace("\r\n", "").contains('\n'));
+    let profiles = parse_windower_profile_displays(&dir);
+    assert!(
+        profiles
+            .iter()
+            .any(|p| p.name == "Alt" && p.width == Some(1920))
+    );
+    assert!(
+        profiles
+            .iter()
+            .any(|p| p.name == "Other" && p.width == Some(1280))
+    );
 }

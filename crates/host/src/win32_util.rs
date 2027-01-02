@@ -162,10 +162,11 @@ pub mod win {
         if ok != 0 { hmod } else { std::ptr::null_mut() }
     }
 
-    /// Cached check for Wine/Proton (`ntdll!wine_get_version`).
+    /// Cached zero-allocation check for Wine/Proton (`ntdll!wine_get_version`).
     #[inline]
     pub fn is_running_under_wine() -> bool {
-        super::detect_wine_version().is_some()
+        static IS_WINE: OnceLock<bool> = OnceLock::new();
+        *IS_WINE.get_or_init(|| super::detect_wine_version().is_some())
     }
 
     /// Cached check for Wine running on native Wayland (`WAYLAND_DISPLAY` set).

@@ -12,11 +12,11 @@ use crate::layout::FfxiLayout;
 use crate::os_hooks::{
     encode_pool_size, evict_unloaded_module, install_loader_hooks_in_module, install_module_hooks,
     install_xiris_wine_helper_hook, try_claim_hooked_module, SessionAssetPoolGuard,
-    ACTIVE_XINPUT_SLOT, PRELOADED_FFXI_MAIN, SESSION_LOW_VA_COMPAT, SESSION_POOL_PREPARED,
-    SESSION_POOL_TARGET, XINPUT_RUMBLING,
+    ACTIVE_XINPUT_SLOT, PRELOADED_FFXI_MAIN, SESSION_POOL_PREPARED, SESSION_POOL_TARGET,
+    XINPUT_RUMBLING,
 };
 use crate::polcore_bridge::win32::PolCoreSession;
-use crate::win32_util::win::{path_to_wide_nul, resolve_system_proc};
+use crate::win32_util::win::resolve_system_proc;
 use crate::win32_util::x86::load_dll_altered_search;
 use crate::windower_mmf::win32::WindowerMmfGuard;
 use crate::windower_mmf::build_windower_mmf_with_sync;
@@ -27,7 +27,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::System::Com::CoFreeUnusedLibraries;
-use windows_sys::Win32::System::Environment::SetCurrentDirectoryW;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, PeekMessageW, SystemParametersInfoW, TranslateMessage, MSG, PM_REMOVE,
@@ -158,26 +157,24 @@ pub(crate) unsafe fn pump_win32_messages() {
     }
 }
 
-unsafe fn switch_cwd<FLog>(dir: &Path, label: &str, emit_log: &mut FLog)
+fn switch_cwd<FLog>(dir: &Path, label: &str, emit_log: &mut FLog) -> std::io::Result<()>
 where
     FLog: FnMut(LogLevel, &str, String),
 {
-    unsafe {
-        let w_dir = path_to_wide_nul(dir);
-        if SetCurrentDirectoryW(w_dir.as_ptr()) != 0 {
-            emit_log(
-                LogLevel::Info,
-                "com",
-                format!("Switched process CWD ({label}) -> '{}'", dir.display()),
-            );
-        } else {
-            emit_log(
-                LogLevel::Warn,
-                "com",
-                format!("SetCurrentDirectoryW('{}') failed ({label})", dir.display()),
-            );
-        }
+    let result = std::env::set_current_dir(dir);
+    match &result {
+        Ok(()) => emit_log(
+            LogLevel::Info,
+            "com",
+            format!("Switched process CWD ({label}) -> '{}'", dir.display()),
+        ),
+        Err(err) => emit_log(
+            LogLevel::Warn,
+            "com",
+            format!("Cannot switch to '{}' ({label}): {err}", dir.display()),
+        ),
     }
+    result
 }
 
 /// Arm registry virtualization, loader hooks, and atomic config guard for a loaded hook module.
@@ -229,12 +226,31 @@ where
                 }
                 let windower_dir = p.parent().unwrap_or_else(|| Path::new("."));
                 crate::config_guard::win32::init_root(windower_dir);
-                let (mmf, display_sync) = build_windower_mmf_with_sync(spec, windower_dir);
+                let (mut mmf, display_sync, startup) =
+                    build_windower_mmf_with_sync(spec, windower_dir);
+                if startup.fastcs_with_config {
+                    let (level, note) = if spec.native_fps.is_enabled() && spec.wrapper != GraphicsWrapper::XIris {
+                        (LogLevel::Warn, "FastCS and Config are in Windower startup. They can conflict with Crystal's FFXI game tick. Use one frame rate controller. Windower warns that uncapped FPS can cause zoning crashes.")
+                    } else {
+                        (LogLevel::Info, "FastCS and Config are in Windower startup. Stock FastCS can uncap NPC menus. Windower warns that uncapped FPS can cause zoning crashes.")
+                    };
+                    emit_log(level, "hook", note.into());
+                }
+                if let Some(deferred) = crate::windower_exit::native::prepare(
+                    windower_dir, &mut mmf, startup.check_config_start,
+                ) {
+                    emit_log(LogLevel::Info, "shutdown",
+                        "Prepared a temporary Windower addon for FFXI's shutdown countdown".into());
+                    if deferred {
+                        emit_log(LogLevel::Info, "hook",
+                            "Windower Config startup deferred until the local player is in the zone".into());
+                    }
+                }
                 crate::regvirt::sync_windower_display_to_virtual_registry(
                     &display_sync,
                     spec.block_unfocused_pad,
                 );
-                let (guard, h_hook) =
+                let (guard, h_hook, timing) =
                     WindowerMmfGuard::publish_and_load_hook(p, &mmf, display_sync)?;
                 arm_loaded_hook_module(h_hook, true);
                 *windower_guard = Some(guard);
@@ -242,7 +258,7 @@ where
                     LogLevel::Info,
                     "hook",
                     format!(
-                        "Published WindowerMMFSettingsHandler (profile='{}'), synced virtual registry, armed atomic config guard, and attached '{}'",
+                        "Published WindowerMMFSettingsHandler (profile='{}'), synced virtual registry, armed atomic config guard, and attached '{}' ({timing})",
                         spec.windower_profile.as_deref().unwrap_or("default"),
                         p.display()
                     ),
@@ -298,9 +314,7 @@ where
 }
 
 pub(crate) struct GameExitStatus {
-    pub pol_exit_code: i32,
-    pub pol_exit_msg: String,
-    pub is_error_exit: bool,
+    pub failure: Option<String>,
 }
 
 /// Load `FFXi.dll` + `FFXiMain.dll` after Windower/Ashita hook attachment, run one
@@ -361,17 +375,21 @@ where
     unsafe {
         crate::crash::set_shutdown_teardown(false);
         crate::crash::reset_wm_close_watchdog();
+        crate::crash::GAME_EXIT.reset();
+        crate::config_exit::reset();
         let _timer_guard = crate::enable_high_res_timer();
         let _exec_state_guard = ExecutionStateGuard::acquire();
         let _screensaver_guard = ScreensaverGuard::acquire();
         ACTIVE_XINPUT_SLOT.store(u8::MAX, Ordering::Relaxed);
         XINPUT_RUMBLING.store(false, Ordering::Relaxed);
         emit_stage(RuntimeStage::LoadingGame);
-        switch_cwd(ffxi_dir, "ffxi", emit_log);
+        switch_cwd(ffxi_dir, "ffxi", emit_log).map_err(|err| {
+            format!("{} could not open the game directory ({err})", crystal_ipc::GAME_DATA_ERROR)
+        })?;
 
         let h_ffxi = load_dll_altered_search(&ffxi_dll);
         if h_ffxi.is_null() {
-            switch_cwd(pol_dir, "pol-restore", emit_log);
+            let _ = switch_cwd(pol_dir, "pol-restore", emit_log);
             return Err(format!("LoadLibraryExW('{}') failed", ffxi_dll.display()));
         }
         let mut cleanup = ModuleCleanup {
@@ -388,25 +406,10 @@ where
 
         let mut _auto_login_guard = None;
         let mut _runtime_probe_guard = None;
-        let (effective_pool, clamped_for_low_va) =
-            crate::asset_pool_split::effective_pool_for_low_va_compat(
-                spec.asset_pool,
-                spec.low_va_compat,
-            );
-        if clamped_for_low_va {
-            emit_log(
-                LogLevel::Info,
-                "pool",
-                format!(
-                    "32-bit external tool compatibility (< 2 GiB VA guard) active: clamping {} asset pool to {} so all allocations stay below 0x80000000",
-                    spec.asset_pool.short_label(),
-                    effective_pool.short_label(),
-                ),
-            );
-        }
+        let effective_pool = spec.asset_pool;
         SESSION_POOL_TARGET.store(encode_pool_size(effective_pool), Ordering::Release);
-        SESSION_LOW_VA_COMPAT.store(spec.low_va_compat, Ordering::Release);
         SESSION_POOL_PREPARED.store(false, Ordering::Release);
+        crate::asset_pool_split::win32::set_limitbreak_verified_env(false);
         crate::asset_pool_split::win32::reset_split_init_complete();
         let _asset_pool_guard = SessionAssetPoolGuard;
         let ffxi_main_path = ffxi_dir.join("FFXiMain.dll");
@@ -431,41 +434,26 @@ where
             }
             if let Some(slice) = module_image_slice(h_main) {
                 let layout = FfxiLayout::scan(h_main as usize, slice);
+                crate::crash::shutdown_ranges::OBSERVED
+                    .note("FFXiMain.dll", layout.image_base, || layout.image_size);
                 emit_log(LogLevel::Info, "layout", layout.summary());
 
                 if effective_pool.is_extended()
                     || crate::asset_pool::win32_pool::was_module_patched(h_main as usize)
                 {
                     SESSION_POOL_PREPARED.store(true, Ordering::Release);
-                    match crate::asset_pool::win32_pool::prepare(
-                        h_main as usize,
-                        effective_pool,
-                        spec.low_va_compat,
-                    ) {
+                    match crate::asset_pool::win32_pool::prepare(h_main as usize, effective_pool) {
                         Ok(prepared) if effective_pool.is_extended() => {
                             crate::asset_pool::win32_pool::arm_probe(prepared);
-                            if prepared.split_mode {
-                                emit_log(
-                                    LogLevel::Info,
-                                    "pool",
-                                    format!(
-                                        "Armed {} FFXI split-pool allocator (GnN::MemManager::Init @ +0x{:X}; Class 0 prefers >= 2 GiB, Classes 1/4/5/6 < 2 GiB)",
-                                        effective_pool.short_label(),
-                                        prepared.init_rva,
-                                    ),
-                                );
-                            } else {
-                                let reused = if prepared.already_applied { ", reused" } else { "" };
-                                emit_log(
-                                    LogLevel::Info,
-                                    "pool",
-                                    format!(
-                                        "Armed {} FFXI low-VA asset pool (GnN::MemManager::Init @ +0x{:X}{reused}; < 2 GiB compat guard active)",
-                                        effective_pool.short_label(),
-                                        prepared.init_rva,
-                                    ),
-                                );
-                            }
+                            emit_log(
+                                LogLevel::Info,
+                                "pool",
+                                format!(
+                                    "Armed {} FFXI split-pool allocator (GnN::MemManager::Init @ +0x{:X}; Class 0 prefers >= 2 GiB, Classes 1/4/5/6 < 2 GiB)",
+                                    effective_pool.short_label(),
+                                    prepared.init_rva,
+                                ),
+                            );
                         }
                         Ok(prepared) => emit_log(
                             LogLevel::Info,
@@ -488,14 +476,13 @@ where
                 crate::asset_pool::win32_pool::note_session_module(h_main as usize);
 
                 _runtime_probe_guard = Some(crate::d3d8_hooks::arm_ffxi_runtime_probes(layout.runtime_probes));
-                if !gfx.is_passthrough_only() {
-                    emit_log(LogLevel::Info, "eco", format!(
-                        "Eco active (cutscene_probe={}, zone_probe={}, fps_probe={})",
-                        layout.runtime_probes.has_cutscene_probe(),
-                        layout.runtime_probes.has_zone_probe(),
-                        layout.runtime_probes.has_frame_rate_probe(),
-                    ));
-                }
+                emit_log(LogLevel::Info, "eco", format!(
+                    "Eco active (cutscene_probe={}, zone_probe={}, fps_probe={}, xiris={})",
+                    layout.runtime_probes.has_cutscene_probe(),
+                    layout.runtime_probes.has_zone_probe(),
+                    layout.runtime_probes.has_frame_rate_probe(),
+                    gfx.is_xiris_renderer(),
+                ));
 
                 if let Some(slot) = spec.auto_login_slot {
                     if layout.menu_ptrs.is_ready() {
@@ -516,6 +503,19 @@ where
                         ),
                     );
                 }
+            }
+        }
+
+        match crate::game_start::preflight(ffxi_dir, shutdown_requested) {
+            Ok(0) => {}
+            Ok(retries) => emit_log(
+                LogLevel::Info,
+                "ffxi",
+                format!("ROM/0/0.DAT became readable after {retries} retries"),
+            ),
+            Err(err) => {
+                let _ = switch_cwd(pol_dir, "pol-restore", emit_log);
+                return Err(err);
             }
         }
 
@@ -551,18 +551,43 @@ where
             ),
         );
 
+        crate::config_guard::win32::set_dat0_observation(true);
         let rc = com_call!(
             entry,
             3,
             (pol_session.p_polcore => *mut c_void, msg.as_mut_ptr() => *mut u32) -> i32
         );
+        crate::crash::GAME_EXIT.returned.store(true, Ordering::Release);
+        crate::config_guard::win32::set_dat0_observation(false);
+        if let Some((ms, unfinished)) = crate::config_exit::take_result() {
+            emit_log(
+                if unfinished == 0 { LogLevel::Info } else { LogLevel::Warn },
+                "shutdown",
+                format!("Waited {ms} ms for Windower Config settings before game teardown (unfinished={unfinished})"),
+            );
+        }
+        if crate::windower_exit::native::finish(gfx) {
+            shutdown_requested.store(true, Ordering::Release);
+        }
         let (pol_exit_code, pol_exit_msg) = pol_session.exit_status();
         let frames = gfx.frame_count.load(Ordering::Relaxed);
-        let is_error_exit = !pol_exit_msg.is_empty() || !matches!(pol_exit_code, 0 | -14 | -15);
-        cleanup.exited_with_error = is_error_exit;
+        let failure = crate::game_start::failure(rc, pol_exit_code, &pol_exit_msg);
+        cleanup.exited_with_error = failure.is_some();
 
+        // An external renderer can bypass Present. Keep a successful POL result
+        // intact, but explain an otherwise silent startup return in the log.
+        if frames == 0 && failure.is_none()
+            && !shutdown_requested.load(Ordering::Acquire)
+            && !crate::crash::GAME_EXIT.close_seen.load(Ordering::Acquire)
+        {
+            emit_log(
+                LogLevel::Warn,
+                "ffxi",
+                "FFXI returned before Crystal saw any frames. If the game didn’t open, check the installation and region. A custom renderer can also hide frames from Crystal.".into(),
+            );
+        }
         emit_log(
-            if is_error_exit { LogLevel::Warn } else { LogLevel::Info },
+            if failure.is_some() { LogLevel::Warn } else { LogLevel::Info },
             "com",
             format!(
                 "Returned from IFFXiEntry::GameStart (rc={rc}, pol_exit={pol_exit_code}, pol_msg='{pol_exit_msg}', frames={frames})"
@@ -575,13 +600,9 @@ where
         drop(_asset_pool_guard);
         drop(cleanup);
         gfx.reset_for_next_game();
-        switch_cwd(pol_dir, "pol-restore", emit_log);
+        let _ = switch_cwd(pol_dir, "pol-restore", emit_log);
         pump_win32_messages();
 
-        Ok(GameExitStatus {
-            pol_exit_code,
-            pol_exit_msg,
-            is_error_exit,
-        })
+        Ok(GameExitStatus { failure })
     }
 }

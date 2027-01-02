@@ -1,15 +1,16 @@
 use super::{dropdown_list_box, dropdown_setting_row, toggle_dd, SettingsDropdown};
+use crate::sanitize::display_reshade_preset;
 use crate::theme::SkylineTheme;
 use crate::widgets::{
     action_btn, bold_txt, card, hbetween, hstack, inline_confirm_bar, job_progress_box,
-    menu_check_item, pill_badge, redact_sensitive_text, redact_user_path, spawn_path_picker,
+    menu_check_item, pill_badge, redact_user_path, spawn_path_picker,
     toggle_switch, txt, vstack,
 };
-use crate::{open_url_in_browser, CrystalApp};
+use crate::{feedback::FeedbackTone, open_url_in_browser, CrystalApp};
 use crystal_core::locale::fmt;
 use crystal_core::{
-    t, AppSnapshot, EngineAction, Installation, XIrisUpdateState, RESHADE_OFFICIAL_URL,
-    XIRIS_OFFICIAL_URL,
+    t, AppSnapshot, EngineAction, Installation, ReShadeFiles, ReShadeState, XIrisUpdateState,
+    RESHADE_OFFICIAL_URL, XIRIS_OFFICIAL_URL,
 };
 use crystal_ipc::GraphicsWrapper;
 use gpui_kit::prelude::FluentBuilder;
@@ -31,14 +32,7 @@ pub(super) fn render_wrapper_card(
         .iter()
         .filter(|a| a.install_id == inst.id)
         .count();
-    let shared_badge = if shared_count == 1 {
-        format!("Shared by installation: {} (1 account)", inst.name)
-    } else {
-        format!(
-            "Shared by installation: {} ({shared_count} accounts)",
-            inst.name
-        )
-    };
+    let shared_badge = fmt::shared_installation(&inst.name, shared_count);
 
     #[cfg(target_os = "windows")]
     let (wrappers, wrapper_desc, default_wrapper_label) = (
@@ -70,7 +64,7 @@ pub(super) fn render_wrapper_card(
             ),
             (GraphicsWrapper::Native, t("Native DirectX 8")),
         ],
-        t("Draws DirectX 8 through Vulkan (DXVK), Direct3D 11 (dgVoodoo2), or experimental Direct3D 12 (XIris)."),
+        t("DXVK is the Linux default. Crystal installs dgVoodoo2 2.63 for Wine. XIris is experimental."),
         t("DXVK"),
     );
 
@@ -152,13 +146,6 @@ fn render_dgvoodoo_controls(
 ) -> Div {
     let dg_job = snap.dg_job.as_ref();
     let dg_busy = dg_job.is_some_and(|j| j.active);
-    let reshade_label = snap
-        .settings
-        .reshade_preset_name
-        .clone()
-        .or_else(|| snap.reshade_preset_staged.then(|| "CrystalPreset.ini".into()))
-        .unwrap_or_else(|| t("No preset staged").into());
-
     vstack(10.0)
         .pt(px(10.0))
         .border_t_1()
@@ -179,6 +166,7 @@ fn render_dgvoodoo_controls(
                     theme,
                     cx.listener(move |this, _, _, cx| {
                         if !dg_busy {
+                            this.confirm_remove_wrapper = None;
                             this.dispatch(EngineAction::InstallDgVoodoo, cx);
                         }
                     }),
@@ -194,18 +182,20 @@ fn render_dgvoodoo_controls(
                         }),
                     ))
                 })
-                .child(action_btn(
-                    "set-dgvoodoo-conf",
-                    t("Import dgVoodoo.conf…"),
-                    false,
-                    theme,
-                    cx.listener(|_, _, _, cx| {
-                        spawn_path_picker(true, false, t("Select dgVoodoo.conf"), cx, |app, p, cx| {
-                            app.dispatch(EngineAction::SetDgVoodooConfig(Some(p)), cx);
-                        });
-                    }),
-                ))
-                .when(snap.dgvoodoo_installed, |r| {
+                .when(!dg_busy, |r| {
+                    r.child(action_btn(
+                        "set-dgvoodoo-conf",
+                        t("Import dgVoodoo.conf…"),
+                        false,
+                        theme,
+                        cx.listener(|_, _, _, cx| {
+                            spawn_path_picker(true, false, t("Select dgVoodoo.conf"), cx, |app, p, cx| {
+                                app.dispatch(EngineAction::SetDgVoodooConfig(Some(p)), cx);
+                            });
+                        }),
+                    ))
+                })
+                .when(snap.dgvoodoo_installed && !dg_busy, |r| {
                     let r = r.child(action_btn(
                         "set-dgvoodoo-reset",
                         t("Reset config"),
@@ -255,70 +245,192 @@ fn render_dgvoodoo_controls(
                 theme,
             ))
         })
+        .when(snap.dgvoodoo_newer_config && !dg_busy, |col| {
+            col.child(txt(11.5, theme.warn, t("dgVoodoo2 2.63 may ignore your newer config. Reset config saves a backup first.")))
+        })
+        .when(!dg_busy, |col| {
+            col.child(render_reshade_controls(snap, GraphicsWrapper::DgVoodoo2, theme, cx))
+        })
+}
+
+fn reshade_check_feedback(
+    state: ReShadeState,
+    files: ReShadeFiles,
+) -> (FeedbackTone, &'static str) {
+    match state {
+        ReShadeState::Missing => return (FeedbackTone::Warn, t("ReShade DLL missing")),
+        ReShadeState::External => {
+            return (
+                FeedbackTone::Warn,
+                t("Check the ReShade DLL in the wrapper folder."),
+            );
+        }
+        ReShadeState::Disabled => return (FeedbackTone::Info, t("ReShade is off")),
+        ReShadeState::Enabled => {}
+    }
+    match files {
+        ReShadeFiles::SourcesFound => (FeedbackTone::Info, t("ReShade shader files found")),
+        ReShadeFiles::Unchecked => (FeedbackTone::Warn, t("Couldn’t verify ReShade files. Press Home in game to check.")),
+        _ => (FeedbackTone::Warn, t("Check the ReShade preset and its shaders.")),
+    }
+}
+
+fn render_reshade_controls(
+    snap: &AppSnapshot,
+    wrapper: GraphicsWrapper,
+    theme: SkylineTheme,
+    cx: &mut Context<CrystalApp>,
+) -> Div {
+    use ReShadeState::{Disabled, Enabled, External, Missing};
+
+    let xiris = wrapper == GraphicsWrapper::XIris;
+    let state = if xiris {
+        snap.xiris_reshade
+    } else {
+        snap.dg_reshade
+    };
+    let managed = matches!(state, Enabled | Disabled);
+    let enabled = state == Enabled;
+    let preset = if xiris { &snap.xiris_preset } else { &snap.dg_preset };
+    let hint = match preset.files {
+        ReShadeFiles::NoPreset => t("Choose a preset and add its shaders. Crystal imports the ReShade runtime separately."),
+        ReShadeFiles::MissingPreset => t("Preset file missing. Choose the preset again or restore its file."),
+        ReShadeFiles::NoTechniques => t("No effects selected. Press Home in game and enable a technique."),
+        ReShadeFiles::NoShaders => t("No shaders found. Put the preset’s .fx files in reshade-shaders/Shaders, then check files again."),
+        ReShadeFiles::MissingShader => t("A shader used by this preset is missing. Add its .fx file to reshade-shaders/Shaders."),
+        ReShadeFiles::SourcesFound => t("Shader files found. Press Home in game to confirm the effects are enabled."),
+        ReShadeFiles::Unchecked => t("Press Home in game to check the active preset, shaders and effects."),
+    };
+    let warn = !matches!(preset.files, ReShadeFiles::SourcesFound | ReShadeFiles::Unchecked);
+    let detail = match (xiris, state) {
+        (false, Missing) => {
+            t("Add 32-bit ReShade as dxgi.dll in the wrapper folder, then check files.").into()
+        }
+        (false, External) => t("Check the DXGI and D3D11 files in the dgVoodoo2 folder.").into(),
+        (true, Missing) => t("Download the standard setup from ReShade.me, then import it here.").into(),
+        (true, External) => t("Existing DXGI files kept. Import the matching ReShade DLL to manage it here.").into(),
+        _ if preset.startup_override => format!(
+            "{} · {}", t("Startup preset override"), display_reshade_preset(preset)
+        ),
+        _ if preset.name.is_some() => fmt::preset_label(&display_reshade_preset(preset)),
+        _ => display_reshade_preset(preset),
+    };
+    vstack(8.0)
+        .pt(px(10.0))
+        .border_t_1()
+        .border_color(theme.hairline)
         .child(
-            vstack(8.0)
-                .pt(px(10.0))
-                .border_t_1()
-                .border_color(theme.hairline)
+            hbetween(12.0)
                 .child(
-                    hbetween(12.0)
-                        .child(
-                            vstack(1.5)
-                                .child(bold_txt(13.0, theme.ink, t("ReShade")))
-                                .child(txt(11.5, theme.sub, fmt::preset_label(&reshade_label))),
-                        )
-                        .child(
-                            div()
-                                .id("set-reshade-toggle")
-                                .p(px(3.0))
-                                .rounded(px(14.0))
-                                .hover(move |s| s.bg(theme.fill2))
-                                .active(|s| s.opacity(0.82))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.dispatch(EngineAction::ToggleReShade, cx);
-                                }))
-                                .child(toggle_switch(snap.settings.reshade_enabled, theme)),
-                        ),
+                    vstack(1.5)
+                        .flex_1()
+                        .min_w_0()
+                        .child(bold_txt(13.0, theme.ink, t("ReShade")))
+                        .child(txt(11.5, theme.sub, detail).when(managed, |text| {
+                            text.overflow_hidden().whitespace_nowrap().text_ellipsis()
+                        })),
                 )
-                .child(
-                    hstack(8.0)
-                        .flex_wrap()
-                        .child(action_btn(
-                            "set-reshade-preset",
-                            t("Choose preset…"),
-                            false,
-                            theme,
-                            cx.listener(|_, _, _, cx| {
-                                spawn_path_picker(
-                                    true,
-                                    false,
-                                    t("Select ReShade .ini preset"),
-                                    cx,
-                                    |app, p, cx| {
-                                        app.dispatch(EngineAction::SetReShadePreset(p), cx);
-                                    },
-                                );
-                            }),
-                        ))
-                        .child(action_btn(
-                            "set-reshade-folder",
-                            t("Open wrapper folder"),
-                            false,
-                            theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.dispatch(EngineAction::OpenDgVoodooFolder, cx);
-                            }),
-                        ))
-                        .child(action_btn(
-                            "set-reshade-site",
-                            t("ReShade.me ↗"),
-                            false,
-                            theme,
-                            |_, _, cx| open_url_in_browser(RESHADE_OFFICIAL_URL, cx),
-                        )),
-                ),
+                .when(managed, |row| {
+                    row.child(
+                        div()
+                            .id("set-reshade-toggle")
+                            .p(px(3.0))
+                            .rounded(px(14.0))
+                            .hover(move |s| s.bg(theme.fill2))
+                            .active(|s| s.opacity(0.82))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dispatch(if xiris {
+                                    EngineAction::ToggleXIrisReShade
+                                } else {
+                                    EngineAction::ToggleReShade
+                                }, cx);
+                            }))
+                            .child(toggle_switch(enabled, theme)),
+                    )
+                }),
         )
+        .child(
+            hstack(8.0)
+                .flex_wrap()
+                .when(xiris, |row| {
+                    row.child(action_btn(
+                        "set-xiris-reshade-import",
+                        t(if managed { "Update ReShade…" } else { "Import ReShade…" }),
+                        !managed,
+                        theme,
+                        cx.listener(|_, _, _, cx| {
+                            spawn_path_picker(
+                                true,
+                                false,
+                                t("Select ReShade setup or ReShade32.dll"),
+                                cx,
+                                |app, p, cx| app.dispatch(EngineAction::InstallXIrisReShade(p), cx),
+                            );
+                        }),
+                    ))
+                })
+                .when(managed, |row| {
+                    row.child(action_btn(
+                        "set-reshade-preset",
+                        t("Choose preset…"),
+                        false,
+                        theme,
+                        cx.listener(move |_, _, _, cx| {
+                            spawn_path_picker(
+                                true,
+                                false,
+                                t("Select ReShade .ini preset"),
+                                cx,
+                                move |app, p, cx| {
+                                    app.dispatch(if xiris {
+                                        EngineAction::SetXIrisReShadePreset(p)
+                                    } else {
+                                        EngineAction::SetReShadePreset(p)
+                                    }, cx);
+                                },
+                            );
+                        }),
+                    ))
+                })
+                .child(action_btn(
+                    "set-reshade-check",
+                    t("Check files"),
+                    false,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        this.dispatch(EngineAction::CheckReShadeFiles, cx);
+                        let fresh = this.engine.snapshot();
+                        let (tone, message) = if xiris {
+                            reshade_check_feedback(fresh.xiris_reshade, fresh.xiris_preset.files)
+                        } else {
+                            reshade_check_feedback(fresh.dg_reshade, fresh.dg_preset.files)
+                        };
+                        this.flash_feedback(tone, message, cx);
+                    }),
+                ))
+                .when(!xiris, |row| {
+                    row.child(action_btn(
+                        "set-reshade-folder",
+                        t("Open wrapper folder"),
+                        false,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.dispatch(EngineAction::OpenDgVoodooFolder, cx);
+                        }),
+                    ))
+                })
+                .child(action_btn(
+                    "set-reshade-site",
+                    t("ReShade.me ↗"),
+                    false,
+                    theme,
+                    |_, _, cx| open_url_in_browser(RESHADE_OFFICIAL_URL, cx),
+                )),
+        )
+        .when(managed && enabled, |col| {
+            col.child(txt(11.5, if warn { theme.warn } else { theme.sub }, hint))
+        })
 }
 
 fn render_xiris_controls(
@@ -332,8 +444,8 @@ fn render_xiris_controls(
     let xi_checking = snap.xiris_update == XIrisUpdateState::Checking;
     let installed_ver = snap
         .xiris_version
-        .clone()
-        .unwrap_or_else(|| t("installed").into());
+        .as_deref()
+        .unwrap_or_else(|| t("(version unknown)"));
     let (available_tag, release_notes_url) = match &snap.xiris_update {
         XIrisUpdateState::Available(rel) => (Some(rel.tag.clone()), Some(rel.html_url.clone())),
         _ => (None, None),
@@ -353,21 +465,18 @@ fn render_xiris_controls(
     } else {
         match &snap.xiris_update {
             XIrisUpdateState::Available(rel) => {
-                (fmt::xiris_status_available(&installed_ver, &rel.tag), theme.ice)
+                (fmt::xiris_status_available(installed_ver, &rel.tag), theme.ice)
             }
             XIrisUpdateState::UpToDate { version } => {
                 (fmt::xiris_status_up_to_date(version), theme.sub)
             }
-            XIrisUpdateState::Checking => (fmt::xiris_status_checking(&installed_ver), theme.sub),
-            XIrisUpdateState::Failed(err) => (
-                fmt::xiris_status_failed(&installed_ver, &redact_sensitive_text(err, snap)),
-                theme.warn,
-            ),
-            XIrisUpdateState::Idle => (fmt::xiris_status_idle(&installed_ver), theme.sub),
+            XIrisUpdateState::Checking => (fmt::xiris_status_checking(installed_ver), theme.sub),
+            XIrisUpdateState::Failed(_) => (fmt::xiris_status_failed(installed_ver), theme.warn),
+            XIrisUpdateState::Idle => (fmt::xiris_status_idle(installed_ver), theme.sub),
         }
     };
     let primary_label = if xi_busy {
-        t("Installing XIris…").to_string()
+        t("Preparing graphics…").to_string()
     } else if let Some(ref tag) = available_tag {
         if snap.xiris_installed {
             fmt::update_to_tag(tag)
@@ -407,11 +516,11 @@ fn render_xiris_controls(
     let any_addon_installed =
         snap.xiris_addons.windower_installed || snap.xiris_addons.ashita_installed;
     let can_install_addons =
-        snap.xiris_installed && (snap.windower_detected || snap.ashita_detected);
+        snap.xiris_installed && !xi_busy && (snap.windower_detected || snap.ashita_detected);
     #[cfg(target_os = "windows")]
-    let platform_note = t("Experimental Direct3D 12 renderer by KraturLabs (GPL-3.0). Foreground/background FPS caps sync to xiris.ini.");
+    let platform_note = t("Experimental Direct3D 12 renderer by KraturLabs (GPL-3.0). Foreground FPS cap syncs to xiris.ini; Eco, 0-GPU, and Ghost run natively.");
     #[cfg(not(target_os = "windows"))]
-    let platform_note = t("Experimental Direct3D 12 renderer by KraturLabs (GPL-3.0) via VKD3D-Proton. Proton 11+ recommended.");
+    let platform_note = t("Experimental Direct3D 12 renderer by KraturLabs (GPL-3.0) via VKD3D-Proton. Foreground FPS cap syncs to xiris.ini; Eco, 0-GPU, and Ghost run natively.");
 
     vstack(10.0)
         .pt(px(10.0))
@@ -421,6 +530,8 @@ fn render_xiris_controls(
             hbetween(12.0)
                 .child(
                     vstack(1.5)
+                        .flex_1()
+                        .min_w_0()
                         .child(bold_txt(13.0, theme.ink, t("XIris by KraturLabs")))
                         .child(txt(11.5, status_color, status_line)),
                 )
@@ -583,4 +694,26 @@ fn render_xiris_controls(
                 )
                 .child(txt(11.0, theme.sub, platform_note)),
         )
+        .when(snap.xiris_installed && !xi_busy, |col| {
+            col.child(render_reshade_controls(snap, GraphicsWrapper::XIris, theme, cx))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn reshade_check_only_confirms_sources_it_found() {
+        use ReShadeState::{Disabled, Enabled, External, Missing};
+        let check = |state| reshade_check_feedback(state, ReShadeFiles::SourcesFound);
+        assert_eq!(check(Missing).0, FeedbackTone::Warn);
+        assert_eq!(check(External).0, FeedbackTone::Warn);
+        assert_ne!(check(Disabled).1, check(Enabled).1);
+        let feedback = |files| reshade_check_feedback(Enabled, files);
+        assert_eq!(feedback(ReShadeFiles::SourcesFound).0, FeedbackTone::Info);
+        assert_eq!(feedback(ReShadeFiles::Unchecked).0, FeedbackTone::Warn);
+        assert_eq!(feedback(ReShadeFiles::MissingShader).0, FeedbackTone::Warn);
+        assert_ne!(feedback(ReShadeFiles::Unchecked).1, feedback(ReShadeFiles::MissingShader).1);
+    }
 }

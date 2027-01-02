@@ -188,13 +188,12 @@ pub const fn classify_coop_level_hr(real_hr: i32, currently_virtualized: bool) -
 }
 
 /// Determine whether D3D8 draw calls / `Present` should be skipped for the current frame.
-/// Under XIris passthrough (`passthrough == true`), draw calls are unhooked (`inner_hooked == false`),
-/// so `ORIG_PRESENT` must ALWAYS execute even when `DeviceLostGuard` virtualizes an occlusion/device-lost
-/// HRESULT (`S_PRESENT_OCCLUDED`, Win+L, UAC) to prevent D3D12 command-list pileups.
-#[cfg(any(test, all(windows, target_arch = "x86")))]
+/// Under XIris (`xiris_renderer == true`), D3D8 device-lost virtualization is never used
+/// (D3D12 handles occlusion natively), while Eco/0-GPU/Ghost draw skipping (`eco_skip`)
+/// stays active on both outer and inner devices.
 #[inline]
-pub const fn effective_skip_gpu_draw(passthrough: bool, dev_lost: bool, eco_skip: bool) -> bool {
-    !passthrough && (dev_lost || eco_skip)
+pub const fn effective_skip_gpu_draw(xiris_renderer: bool, dev_lost: bool, eco_skip: bool) -> bool {
+    eco_skip || (!xiris_renderer && dev_lost)
 }
 
 /// Pure state machine governing D3D8 transient device-lost & occlusion survival
@@ -272,12 +271,11 @@ pub fn should_skip_d3d8_iat_module(basename: &str) -> bool {
 }
 
 /// Tracks whether Crystal modified `FFXiMain`'s `FrameRateDivisor` so `NativeFpsMode::Off` leaves
-/// stock / addon FPS plugins untouched while restoring stock `2` once when toggled back to `Off`,
-/// and detects if an external addon/plugin overwrites the divisor back to `0` (uncapped).
+/// addon settings alone. Restore stock `2` only while Crystal's live override is still in place.
 #[cfg(any(test, all(windows, target_arch = "x86")))]
 #[derive(Debug, Default)]
 pub struct FrameRateDivisorTracker {
-    crystal_wrote_divisor: bool,
+    restore_slot: Option<usize>,
     saw_target_divisor: bool,
     external_zero_warned: bool,
 }
@@ -286,7 +284,7 @@ pub struct FrameRateDivisorTracker {
 impl FrameRateDivisorTracker {
     pub const fn new() -> Self {
         Self {
-            crystal_wrote_divisor: false,
+            restore_slot: None,
             saw_target_divisor: false,
             external_zero_warned: false,
         }
@@ -294,61 +292,82 @@ impl FrameRateDivisorTracker {
 
     #[cfg(all(windows, target_arch = "x86"))]
     pub fn reset(&mut self) {
-        self.crystal_wrote_divisor = false;
-        self.saw_target_divisor = false;
-        self.external_zero_warned = false;
+        *self = Self::new();
     }
 
     #[cfg(all(windows, target_arch = "x86"))]
-    pub const fn has_written_divisor(&self) -> bool {
-        self.crystal_wrote_divisor
+    pub const fn has_pending_restore(&self) -> bool {
+        self.restore_slot.is_some()
     }
 
-    /// Evaluate the desired `FrameRateDivisor` write and report `(write_val, external_zero_overwrite)`.
-    /// `external_zero_overwrite` fires at most once per session when `current_divisor` is slammed
-    /// back to `0` (uncapped) after Crystal already established a non-zero target divisor.
-    pub fn sync_divisor(
+    pub fn forget_target(&mut self) {
+        self.restore_slot = None;
+        self.saw_target_divisor = false;
+    }
+
+    /// Remember only a successful 60 FPS override on this exact game object.
+    /// An addon can change the divisor between observation and the conditional write.
+    /// Return true for the first observed switch to uncapped after reaching our target.
+    pub fn sync_slot(
         &mut self,
         mode: NativeFpsMode,
         in_cutscene: bool,
-        current_divisor: Option<u32>,
-    ) -> (Option<u32>, bool) {
-        match mode {
-            NativeFpsMode::Off => {
-                self.saw_target_divisor = false;
-                if !self.crystal_wrote_divisor {
-                    return (None, false);
-                }
-                self.crystal_wrote_divisor = false;
-                let restore = current_divisor.filter(|&cur| cur <= 4 && cur != 2).map(|_| 2);
-                (restore, false)
-            }
-            NativeFpsMode::Fps30 | NativeFpsMode::Fps60SafeCutscenes | NativeFpsMode::Fps60All => {
-                let target = match mode {
-                    NativeFpsMode::Fps30 => 2,
-                    NativeFpsMode::Fps60SafeCutscenes if in_cutscene => 2,
-                    _ => 1,
-                };
-                let Some(cur) = current_divisor else {
-                    return (None, false);
-                };
-                let mut ext_zero = false;
-                if cur == 0 && self.saw_target_divisor && !self.external_zero_warned {
-                    self.external_zero_warned = true;
-                    ext_zero = true;
-                }
-                if cur <= 4 && cur != target {
-                    self.crystal_wrote_divisor = true;
-                    self.saw_target_divisor = true;
-                    (Some(target), ext_zero)
-                } else {
-                    if cur == target {
-                        self.saw_target_divisor = true;
-                    }
-                    (None, ext_zero)
-                }
-            }
+        slot: usize,
+        current: u32,
+        try_write: impl FnOnce(u32) -> bool,
+    ) -> bool {
+        if current > 4 {
+            self.forget_target();
+            return false;
         }
+        if self.restore_slot.is_some_and(|old| old != slot) {
+            self.forget_target();
+        }
+        let target = match mode {
+            NativeFpsMode::Off => {
+                if current == 1 && self.restore_slot == Some(slot) {
+                    try_write(2);
+                }
+                self.forget_target();
+                return false;
+            }
+            NativeFpsMode::Fps30 => 2,
+            NativeFpsMode::Fps60SafeCutscenes if in_cutscene => 2,
+            NativeFpsMode::Fps60SafeCutscenes | NativeFpsMode::Fps60All => 1,
+        };
+        let warn = current == 0 && self.saw_target_divisor && !self.external_zero_warned;
+        self.external_zero_warned |= warn;
+        if current != 1 {
+            self.restore_slot = None;
+        }
+        if current == target {
+            self.saw_target_divisor = true;
+        } else if try_write(target) {
+            self.restore_slot = (target == 1).then_some(slot);
+            self.saw_target_divisor = true;
+        } else {
+            self.forget_target();
+        }
+        warn
+    }
+
+    #[cfg(test)]
+    fn sync_divisor(
+        &mut self,
+        mode: NativeFpsMode,
+        in_cutscene: bool,
+        current: Option<u32>,
+    ) -> (Option<u32>, bool) {
+        let Some(current) = current else {
+            self.forget_target();
+            return (None, false);
+        };
+        let mut written = None;
+        let warn = self.sync_slot(mode, in_cutscene, 1, current, |new| {
+            written = Some(new);
+            true
+        });
+        (written, warn)
     }
 
     #[cfg(test)]
@@ -634,6 +653,53 @@ mod tests {
                 );
                 assert_eq!(action, fallback);
             }
+        }
+    }
+
+    #[test]
+    fn switching_off_preserves_a_newer_addon_divisor() {
+        use NativeFpsMode::{Fps30, Fps60SafeCutscenes, Off};
+        for recent in [0, 1, 3, 4] {
+            let mut tracker = FrameRateDivisorTracker::new();
+            assert_eq!(tracker.desired_write(Fps30, false, Some(1)), Some(2));
+            assert_eq!(tracker.desired_write(Off, false, Some(recent)), None);
+            assert_eq!(tracker.desired_write(Off, false, Some(2)), None);
+        }
+        let mut tracker = FrameRateDivisorTracker::new();
+        assert_eq!(tracker.desired_write(Fps60SafeCutscenes, false, Some(2)), Some(1));
+        assert_eq!(tracker.desired_write(Off, true, Some(0)), None);
+        assert_eq!(tracker.desired_write(Off, false, Some(1)), None);
+    }
+
+    #[test]
+    fn divisor_off_preserves_a_replacement_object_and_a_competing_update() {
+        use NativeFpsMode::{Fps60All, Off};
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        let mut tracker = FrameRateDivisorTracker::new();
+        let cell = AtomicU32::new(2);
+        let update = |old, new| cell.compare_exchange(old, new, Relaxed, Relaxed).is_ok();
+        tracker.sync_slot(Fps60All, false, 1, 2, |new| update(2, new));
+        assert_eq!(cell.load(Relaxed), 1);
+        tracker.sync_slot(Off, false, 2, 1, |_| panic!("new game object"));
+        // Config uncaps after Crystal took its sample. Off must never restore a lost write.
+        cell.store(0, Relaxed);
+        tracker.sync_slot(Fps60All, false, 2, 2, |new| update(2, new));
+        assert_eq!(cell.load(Relaxed), 0);
+        tracker.sync_slot(Off, false, 2, 1, |_| panic!("lost write"));
+        tracker.sync_slot(Fps60All, false, 2, 0, |new| update(0, new));
+        assert_eq!(cell.load(Relaxed), 1);
+        assert!(tracker.sync_slot(Fps60All, false, 2, 0, |_| false));
+        assert!(!tracker.sync_slot(Fps60All, false, 2, 0, |_| false));
+    }
+
+    #[test]
+    fn divisor_restore_requires_a_continuous_valid_target() {
+        use NativeFpsMode::{Fps60All, Off};
+        for lost in [None, Some(99)] {
+            let mut tracker = FrameRateDivisorTracker::new();
+            assert_eq!(tracker.desired_write(Fps60All, false, Some(2)), Some(1));
+            assert_eq!(tracker.desired_write(Fps60All, false, lost), None);
+            assert_eq!(tracker.desired_write(Off, false, Some(1)), None);
         }
     }
 

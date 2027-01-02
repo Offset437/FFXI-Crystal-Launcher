@@ -11,7 +11,6 @@ use crate::pol::{
     is_valid_pol_id, probe_playonline_endpoint, MailFolder, PolSocialState, PolSocialStore,
     PresenceMode,
 };
-use crate::vault::CredentialVault;
 use crate::windows_desktop;
 use crystal_ipc::HostCommand;
 use std::path::PathBuf;
@@ -86,7 +85,7 @@ impl Engine {
             };
             return;
         }
-        if !self.vault.has_credentials(&acc.id) {
+        if !self.vault.status(&acc.id).has_login(false) {
             self.social_state = PolSocialState::Error {
                 account_id: acc.id,
                 message: "Save PlayOnline & Square Enix credentials in the account editor before signing in.".into(),
@@ -418,25 +417,29 @@ impl Engine {
     }
 
     pub(super) fn unlock_vault(&mut self) {
-        match CredentialVault::load_or_default(&self.data_dir) {
-            Ok(mut loaded) => {
-                for (id, creds) in self.vault.take_temporary() {
-                    loaded.merge(id, creds);
+        match self.vault.retry_save(&self.data_dir) {
+            Ok(loaded) => {
+                self.lsb_state.check_login_after_retry(&self.vault, &loaded);
+                let previous = std::mem::replace(&mut self.vault, loaded);
+                let empty = crate::vault::AccountCredentials::default();
+                for idx in 0..self.config.accounts.len() {
+                    let acc = &self.config.accounts[idx];
+                    if let Some(before) = previous.get(&acc.id)
+                        && !before.same_login(
+                            self.vault.get(&acc.id).unwrap_or(&empty),
+                            acc.target.is_private(),
+                        )
+                    {
+                        self.sign_out_idle_host_for_index(idx);
+                    }
                 }
-                self.vault = loaded;
-                if let Err(err) = self.vault.save(&self.data_dir) {
-                    self.logs
-                        .warn("vault", format!("Unlocked keyring, save warning: {err}"));
-                } else {
-                    self.logs
-                        .info("vault", "Keyring unlocked and vault synchronized");
-                }
+                self.logs.info("vault", "Keyring unlocked and vault synchronized");
             }
             Err(err) => {
                 let msg = err.to_string();
                 self.vault.access_error = Some(msg.clone());
                 self.logs
-                    .warn("vault", format!("Keyring still locked or unavailable: {msg}"));
+                    .warn("vault", format!("Could not synchronize saved logins: {msg}"));
             }
         }
     }
